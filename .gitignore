@@ -1,0 +1,12 @@
+.build/
+build/
+.swiftpm/
+.bench-venv/
+*.mlpackage/
+*.mlmodelc/
+*.pt
+*.onnx
+testdata/generated/
+*.zip
+.DS_Store
+scratch/
