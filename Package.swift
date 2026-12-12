@@ -3,6 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "DustGone",
+    defaultLocalization: "en",
     platforms: [
         .macOS(.v15)
     ],
@@ -47,6 +48,11 @@ let package = Package(
             name: "DustGoneApp",
             dependencies: ["DustGoneCore"],
             path: "Sources/DustGoneApp",
+            exclude: ["Resources/Info.plist"],
+            resources: [
+                .process("Resources/en.lproj"),
+                .process("Resources/ru.lproj")
+            ],
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI")

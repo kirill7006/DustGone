@@ -1,0 +1,177 @@
+/* DustGone Russian Localization */
+
+"app.name" = "DustGone";
+"app.tagline" = "Точная 16-битная очистка пыли и ворсинок";
+
+/* Menu & File Actions */
+"menu.open_image" = "Открыть изображение…";
+"menu.open_folder" = "Открыть папку…";
+"menu.export" = "Экспортировать…";
+"menu.batch_export" = "Пакетный экспорт…";
+"menu.undo" = "Отменить";
+"menu.redo" = "Повторить";
+"menu.reset" = "Сбросить к оригиналу";
+"menu.rerun_clean" = "Повторить автоочистку";
+"menu.zoom_fit" = "По размеру окна";
+"menu.zoom_100" = "Реальный размер (100%)";
+"menu.zoom_200" = "Масштаб 200%";
+"menu.toggle_before_after" = "До / После";
+"menu.toggle_mask_overlay" = "Показать маску";
+"menu.brush_smaller" = "Уменьшить кисть";
+"menu.brush_larger" = "Увеличить кисть";
+
+/* Sidebar / Gallery */
+"sidebar.title" = "Рабочая область";
+"sidebar.open_files" = "Добавить";
+"sidebar.open_folder" = "Папка";
+"sidebar.empty_title" = "Нет открытых фото";
+"sidebar.empty_subtitle" = "Перетащите сюда 16-битные TIFF, PNG или JPEG либо откройте папку.";
+"sidebar.items_count" = "Файлов: %d";
+"sidebar.bit_depth_badge" = "%d бит";
+"sidebar.defects_badge" = "убрано: %d";
+
+/* Empty Canvas */
+"canvas.empty.title" = "Перетащите фото товара для очистки";
+"canvas.empty.subtitle" = "Неразрушающая 16-битная ретушь с сохранением ICC-профиля и мгновенным сравнением До/После.";
+"canvas.empty.open_button" = "Открыть изображение…";
+"canvas.empty.open_folder_button" = "Открыть папку…";
+
+/* Tools */
+"tool.pan" = "Просмотр / Панорама";
+"tool.brush" = "Кисть маски";
+"tool.eraser" = "Ластик";
+"tool.spot_heal" = "Точечная коррекция";
+"tool.hair_trace" = "Трассировка ворсинки";
+"tool.brush_size" = "Размер кисти";
+
+/* View Modes */
+"view.result" = "Результат";
+"view.original" = "Оригинал";
+"view.split" = "До / После";
+"view.mask" = "Маска";
+"split.before" = "ДО";
+"split.after" = "ПОСЛЕ";
+
+/* Zoom */
+"zoom.fit" = "Вписать";
+"zoom.pixel_grid" = "Сетка пикселей";
+
+/* Processing Modes */
+"mode.label" = "Режим";
+"mode.automatic" = "Авто";
+"mode.semi_automatic" = "Полуавто";
+"mode.manual" = "Ручной";
+
+/* Material Profiles */
+"profile.label" = "Профиль материала";
+"profile.mattePlastic" = "Матовый пластик";
+"profile.glossyPlastic" = "Глянцевый пластик";
+"profile.metal" = "Анодированный металл";
+"profile.brushedMetal" = "Шлифованный металл";
+"profile.fdmPrint" = "FDM 3D-печать";
+"profile.complexTexture" = "Сложная текстура";
+"profile.custom" = "Пользовательский";
+
+/* Inspector Sections */
+"inspector.title" = "Параметры ретуши";
+"inspector.section.workflow" = "Режим и материал";
+"inspector.section.primary" = "Детекция и смешивание";
+"inspector.section.defect_types" = "Типы дефектов";
+"inspector.section.advanced" = "Расширенные настройки";
+"inspector.section.summary" = "Сводка сессии";
+"inspector.section.uncertain" = "Спорные дефекты";
+
+/* Primary Controls */
+"control.sensitivity" = "Чувствительность";
+"control.restoration_intensity" = "Интенсивность";
+"control.bright_dust" = "Светлая пыль";
+"control.dark_dust" = "Тёмная пыль";
+"control.hairs" = "Ворсинки и волокна";
+"control.smudges" = "Пятна и разводы";
+
+/* Advanced Controls */
+"control.min_area" = "Мин. площадь";
+"control.max_area" = "Макс. площадь";
+"control.min_contrast_sigma" = "Порог контраста (σ)";
+"control.preserve_ridges" = "Сохранять полосы текстуры";
+"control.ridge_suppression" = "Защита текстуры";
+"control.specular_protection" = "Защита бликов";
+"control.edge_protection" = "Защита границ и текста";
+"control.hair_sensitivity" = "Чувствительность ворсинок";
+"control.smudge_sensitivity" = "Чувствительность пятен";
+"control.mask_expansion" = "Расширение маски";
+"control.feather_radius" = "Радиус растушёвки";
+"control.confidence_threshold" = "Порог автоуверенности";
+"control.algorithm" = "Алгоритм";
+"control.allow_ml" = "Разрешить Core ML (LaMa)";
+"control.ml_ready" = "Модель готова";
+"control.ml_not_installed" = "Не установлена";
+
+/* Algorithms */
+"algo.adaptive" = "Адаптивный (реком.)";
+"algo.harmonic" = "Гармонический (16 бит)";
+"algo.directional" = "Направленный";
+"algo.telea" = "Быстрый марш (Telea)";
+"algo.navierStokes" = "Навье — Стокс";
+"algo.patchTexture" = "Текстурные патчи";
+"algo.lamaCoreML" = "LaMa Core ML";
+
+/* Summary & Review */
+"summary.confirmed" = "Подтверждено";
+"summary.uncertain" = "Спорные";
+"summary.enabled" = "Применено";
+"summary.changed_pixels" = "Изменено пикселей";
+"summary.elapsed" = "Время прохода";
+"review.title" = "Проверка спорных дефектов";
+"review.remaining" = "Спорных: %d";
+"review.approve" = "Принять";
+"review.reject" = "Отклонить";
+"review.approve_all" = "Принять все";
+"review.reject_all" = "Отклонить все";
+"review.previous" = "Назад";
+"review.next" = "Далее";
+"review.empty" = "Спорных кандидатов не найдено.";
+"defect.brightDust" = "Светлая пыль";
+"defect.darkDust" = "Тёмная пыль";
+"defect.hairOrLint" = "Ворсинка";
+"defect.smudge" = "Пятно";
+
+/* Status & Actions */
+"action.clean" = "Очистить";
+"action.cancel" = "Отмена";
+"action.export" = "Экспорт…";
+"action.batch" = "Пакет…";
+"action.reset" = "Сброс";
+"status.ready" = "Готово";
+"status.loading" = "Загрузка 16-битного фото…";
+"status.detecting" = "Поиск пыли и ворсинок…";
+"status.restoring" = "Восстановление дефектов…";
+"status.exporting" = "Неразрушающий экспорт…";
+"status.cancelled" = "Отменено";
+"status.done" = "Исправлено дефектов: %d";
+"error.title" = "Ошибка операции";
+
+/* Batch Sheet */
+"batch.title" = "Пакетная обработка и экспорт";
+"batch.subtitle" = "Обработка и экспорт серии снимков с контролем памяти.";
+"batch.output_folder" = "Папка экспорта";
+"batch.choose_folder" = "Выбрать…";
+"batch.format" = "Формат экспорта";
+"batch.format.tiff_lzw" = "16-бит TIFF (LZW без потерь)";
+"batch.format.tiff_uncompressed" = "16-бит TIFF (без сжатия)";
+"batch.format.png16" = "16-бит PNG";
+"batch.format.jpeg95" = "JPEG (качество 95%)";
+"batch.include_uncertain" = "Автоматически включать спорные дефекты";
+"batch.col.file" = "Файл";
+"batch.col.status" = "Статус";
+"batch.col.defects" = "Исправлено";
+"batch.col.time" = "Время";
+"batch.status.pending" = "В очереди";
+"batch.status.processing" = "Обработка";
+"batch.status.completed" = "Готово";
+"batch.status.failed" = "Ошибка";
+"batch.status.cancelled" = "Отменено";
+"batch.export_selected" = "Экспорт выбранных";
+"batch.export_all" = "Экспорт всех";
+"batch.close" = "Закрыть";
+"batch.progress_summary" = "Завершено: %d из %d (ошибок: %d)";

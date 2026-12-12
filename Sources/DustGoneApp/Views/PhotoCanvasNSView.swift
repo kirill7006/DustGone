@@ -1,0 +1,975 @@
+import AppKit
+import CoreGraphics
+import DustGoneCore
+import SwiftUI
+
+public struct PhotoCanvasNSView: NSViewRepresentable {
+    @Bindable var viewModel: AppViewModel
+
+    public init(viewModel: AppViewModel) {
+        self.viewModel = viewModel
+    }
+
+    public func makeNSView(context: Context) -> PhotoCanvasAppKitView {
+        let view = PhotoCanvasAppKitView()
+        view.coordinator = context.coordinator
+        context.coordinator.attachCallbacks(to: view)
+        return view
+    }
+
+    public func updateNSView(_ nsView: PhotoCanvasAppKitView, context: Context) {
+        context.coordinator.viewModel = viewModel
+        context.coordinator.attachCallbacks(to: nsView)
+
+        nsView.resultImage = viewModel.previewResultCGImage
+        nsView.originalImage = viewModel.previewOriginalCGImage
+        nsView.imagePixelWidth = viewModel.snapshot?.width ?? viewModel.previewResultCGImage?.width ?? 0
+        nsView.imagePixelHeight = viewModel.snapshot?.height ?? viewModel.previewResultCGImage?.height ?? 0
+        nsView.viewMode = viewModel.viewMode
+        nsView.activeTool = viewModel.activeTool
+        nsView.processingMode = viewModel.mode
+        nsView.splitPosition = viewModel.splitPosition
+        nsView.brushRadius = viewModel.brushRadius
+        nsView.zoomMode = viewModel.zoomMode
+        nsView.panOffset = viewModel.panOffset
+        nsView.showPixelGrid = viewModel.showPixelGridAtHighZoom
+        nsView.candidates = viewModel.candidates
+        nsView.selectedCandidateID = viewModel.selectedCandidateID
+        nsView.manualBrushMask = viewModel.manualBrushMask
+        nsView.manualEraserMask = viewModel.manualEraserMask
+        nsView.mergedMask = viewModel.mergedMask
+        nsView.beforeBadgeTitle = L("split.before")
+        nsView.afterBadgeTitle = L("split.after")
+
+        if let focusID = viewModel.focusRequestID, focusID != context.coordinator.lastHandledFocusID {
+            context.coordinator.lastHandledFocusID = focusID
+            if let cand = viewModel.candidates.first(where: { $0.id == focusID }) {
+                nsView.focus(on: cand.bounds)
+            }
+        }
+
+        nsView.recomputeMetricsAndOverlay()
+        nsView.needsDisplay = true
+    }
+
+    public func makeCoordinator() -> Coordinator {
+        Coordinator(viewModel: viewModel)
+    }
+
+    @MainActor
+    public final class Coordinator {
+        var viewModel: AppViewModel
+        var lastHandledFocusID: UUID?
+
+        init(viewModel: AppViewModel) {
+            self.viewModel = viewModel
+        }
+
+        func attachCallbacks(to view: PhotoCanvasAppKitView) {
+            view.onZoomChanged = { [weak self] mode, effective, fit in
+                guard let self else { return }
+                self.viewModel.zoomMode = mode
+                self.viewModel.effectiveZoom = effective
+                self.viewModel.fitZoom = fit
+            }
+            view.onPanChanged = { [weak self] newPan in
+                self?.viewModel.panOffset = newPan
+            }
+            view.onSplitPositionChanged = { [weak self] pos in
+                self?.viewModel.splitPosition = pos
+            }
+            view.onBrushStroke = { [weak self] points in
+                self?.viewModel.applyBrushStroke(points: points)
+            }
+            view.onEraserStroke = { [weak self] points in
+                self?.viewModel.applyEraserStroke(points: points)
+            }
+            view.onSpotHeal = { [weak self] pt in
+                self?.viewModel.applySpotHeal(at: pt)
+            }
+            view.onHairTrace = { [weak self] points in
+                self?.viewModel.applyHairTrace(guidePoints: points)
+            }
+            view.onToggleCandidate = { [weak self] id in
+                self?.viewModel.toggleCandidate(id: id)
+            }
+            view.onFilesDropped = { [weak self] urls in
+                self?.viewModel.openURLs(urls)
+            }
+        }
+    }
+}
+
+// MARK: - Custom AppKit Canvas View
+
+public final class PhotoCanvasAppKitView: NSView {
+    weak var coordinator: PhotoCanvasNSView.Coordinator?
+
+    // Data Inputs
+    var resultImage: CGImage? {
+        didSet {
+            if resultImage !== oldValue {
+                invalidateHighResTiles()
+                needsDisplay = true
+            }
+        }
+    }
+    var originalImage: CGImage? {
+        didSet {
+            if originalImage !== oldValue {
+                invalidateHighResTiles()
+                needsDisplay = true
+            }
+        }
+    }
+    var imagePixelWidth: Int = 0
+    var imagePixelHeight: Int = 0
+    var viewMode: CanvasViewMode = .result {
+        didSet {
+            updatePulseTimerState()
+            needsDisplay = true
+        }
+    }
+    var activeTool: WorkspaceTool = .panInspect
+    var processingMode: ProcessingMode = .automatic {
+        didSet { updatePulseTimerState() }
+    }
+    var splitPosition: Double = 0.5
+    var brushRadius: Float = 8.0
+    var zoomMode: ZoomMode = .fit
+    var panOffset: CGSize = .zero
+    var showPixelGrid: Bool = true
+    var candidates: [DefectCandidate] = [] {
+        didSet {
+            updatePulseTimerState()
+            maskOverlayDirty = true
+        }
+    }
+    var selectedCandidateID: UUID?
+    var manualBrushMask: BitMask? { didSet { maskOverlayDirty = true } }
+    var manualEraserMask: BitMask? { didSet { maskOverlayDirty = true } }
+    var mergedMask: BitMask? { didSet { maskOverlayDirty = true } }
+    var beforeBadgeTitle: String = "BEFORE"
+    var afterBadgeTitle: String = "AFTER"
+
+    // Callbacks
+    var onZoomChanged: ((ZoomMode, CGFloat, CGFloat) -> Void)?
+    var onPanChanged: ((CGSize) -> Void)?
+    var onSplitPositionChanged: ((Double) -> Void)?
+    var onBrushStroke: (([MaskPoint]) -> Void)?
+    var onEraserStroke: (([MaskPoint]) -> Void)?
+    var onSpotHeal: ((MaskPoint) -> Void)?
+    var onHairTrace: (([MaskPoint]) -> Void)?
+    var onToggleCandidate: ((UUID) -> Void)?
+    var onFilesDropped: (([URL]) -> Void)?
+
+    // Internal Interaction State
+    private var isSpacebarDown: Bool = false
+    private var isDraggingSplitHandle: Bool = false
+    private var isPanDragging: Bool = false
+    private var lastDragPoint: CGPoint = .zero
+    private var activeStrokeImagePoints: [MaskPoint] = []
+    private var hoverViewPoint: CGPoint?
+    private var trackingArea: NSTrackingArea?
+    nonisolated(unsafe) private var keyMonitor: Any?
+
+    // Cached Mask Overlay CGImage
+    private var cachedMaskOverlayImage: CGImage?
+    private var maskOverlayDirty: Bool = true
+
+    // Pulsing animation for uncertain defects in Semi-Auto mode
+    nonisolated(unsafe) private var pulseTimer: Timer?
+    private var pulsePhase: Double = 0.0
+
+    // Optional high-res tile cache for >3200px images zoomed >= 1.5x
+    private var highResTileImage: CGImage?
+    private var highResTileOriginalImage: CGImage?
+    private var highResTileRect: PixelRect = .zero
+    private var highResTileTask: Task<Void, Never>?
+
+    public override var isFlipped: Bool { true }
+    public override var acceptsFirstResponder: Bool { true }
+
+    public override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        commonInit()
+    }
+
+    public required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        commonInit()
+    }
+
+    deinit {
+        pulseTimer?.invalidate()
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+        }
+    }
+
+    private func commonInit() {
+        wantsLayer = true
+        registerForDraggedTypes([.fileURL])
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
+            guard let self, event.window === self.window else { return event }
+            if event.keyCode == 49 { // Spacebar
+                if let responder = self.window?.firstResponder, responder is NSTextView {
+                    return event
+                }
+                let down = (event.type == .keyDown)
+                if self.isSpacebarDown != down {
+                    self.isSpacebarDown = down
+                    self.window?.invalidateCursorRects(for: self)
+                    self.needsDisplay = true
+                }
+                return nil
+            }
+            return event
+        }
+    }
+
+    private func invalidateHighResTiles() {
+        highResTileTask?.cancel()
+        highResTileImage = nil
+        highResTileOriginalImage = nil
+        highResTileRect = .zero
+    }
+
+    private func updatePulseTimerState() {
+        let shouldPulse = viewMode == .maskOverlay && candidates.contains(where: { $0.tier == .uncertain })
+        if shouldPulse && pulseTimer == nil {
+            pulseTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 20.0, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.pulsePhase += 0.18
+                    self.needsDisplay = true
+                }
+            }
+        } else if !shouldPulse, let timer = pulseTimer {
+            timer.invalidate()
+            pulseTimer = nil
+        }
+    }
+
+    public override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.activeInKeyWindow, .mouseMoved, .mouseEnteredAndExited, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    public override func resetCursorRects() {
+        discardCursorRects()
+        if isSpacebarDown || isPanDragging {
+            addCursorRect(bounds, cursor: isPanDragging ? .closedHand : .openHand)
+        } else if activeTool == .panInspect {
+            addCursorRect(bounds, cursor: .arrow)
+        } else {
+            addCursorRect(bounds, cursor: .crosshair)
+        }
+    }
+
+    public override func layout() {
+        super.layout()
+        recomputeMetricsAndOverlay()
+    }
+
+    func recomputeMetricsAndOverlay() {
+        let fit = computeFitScale()
+        let eff = computeEffectiveScale(fitScale: fit)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.onZoomChanged?(self.zoomMode, eff, fit)
+        }
+        if maskOverlayDirty {
+            rebuildMaskOverlayImage()
+        }
+    }
+
+    func focus(on rect: PixelRect) {
+        guard imagePixelWidth > 0, imagePixelHeight > 0 else { return }
+        let fit = computeFitScale()
+        let currentEff = computeEffectiveScale(fitScale: fit)
+        let targetScale = max(currentEff, min(4.0, max(1.0, fit * 2.5)))
+        let cx = CGFloat(rect.x) + CGFloat(rect.width) * 0.5
+        let cy = CGFloat(rect.y) + CGFloat(rect.height) * 0.5
+        let imgCenterX = CGFloat(imagePixelWidth) * 0.5
+        let imgCenterY = CGFloat(imagePixelHeight) * 0.5
+        let newPan = CGSize(
+            width: (imgCenterX - cx) * targetScale,
+            height: (imgCenterY - cy) * targetScale
+        )
+        zoomMode = .custom(targetScale)
+        panOffset = newPan
+        onZoomChanged?(.custom(targetScale), targetScale, fit)
+        onPanChanged?(newPan)
+        needsDisplay = true
+    }
+
+    // MARK: - Coordinate Geometry
+
+    private func computeFitScale() -> CGFloat {
+        guard imagePixelWidth > 0, imagePixelHeight > 0, bounds.width > 40, bounds.height > 40 else {
+            return 1.0
+        }
+        let availW = max(1.0, bounds.width - 48.0)
+        let availH = max(1.0, bounds.height - 48.0)
+        return min(availW / CGFloat(imagePixelWidth), availH / CGFloat(imagePixelHeight))
+    }
+
+    private func computeEffectiveScale(fitScale: CGFloat? = nil) -> CGFloat {
+        switch zoomMode {
+        case .fit:
+            return fitScale ?? computeFitScale()
+        case .custom(let z):
+            return max(0.05, min(8.0, z))
+        }
+    }
+
+    private func imageDisplayRect() -> CGRect {
+        guard imagePixelWidth > 0, imagePixelHeight > 0 else { return .zero }
+        let scale = computeEffectiveScale()
+        let drawW = CGFloat(imagePixelWidth) * scale
+        let drawH = CGFloat(imagePixelHeight) * scale
+        let originX = (bounds.width - drawW) * 0.5 + panOffset.width
+        let originY = (bounds.height - drawH) * 0.5 + panOffset.height
+        return CGRect(x: originX, y: originY, width: drawW, height: drawH)
+    }
+
+    private func viewPointToImagePoint(_ pt: CGPoint) -> MaskPoint? {
+        let rect = imageDisplayRect()
+        guard rect.width > 0, rect.height > 0, imagePixelWidth > 0, imagePixelHeight > 0 else { return nil }
+        let ix = Float((pt.x - rect.minX) / rect.width) * Float(imagePixelWidth)
+        let iy = Float((pt.y - rect.minY) / rect.height) * Float(imagePixelHeight)
+        return MaskPoint(
+            x: min(max(ix, 0.0), Float(imagePixelWidth - 1)),
+            y: min(max(iy, 0.0), Float(imagePixelHeight - 1))
+        )
+    }
+
+    private func rebuildMaskOverlayImage() {
+        maskOverlayDirty = false
+        guard imagePixelWidth > 0, imagePixelHeight > 0 else {
+            cachedMaskOverlayImage = nil
+            return
+        }
+        // Build compact RGBA overlay (capped to <= 1600px max dim for fast GPU compositing)
+        let maxDim = 1600
+        let scale = min(1.0, Double(maxDim) / Double(max(imagePixelWidth, imagePixelHeight)))
+        let ovW = max(1, Int((Double(imagePixelWidth) * scale).rounded()))
+        let ovH = max(1, Int((Double(imagePixelHeight) * scale).rounded()))
+        var rgba = [UInt8](repeating: 0, count: ovW * ovH * 4)
+
+        let confirmedMask = mergedMask
+        let uncertain = candidates.filter { $0.tier == .uncertain }
+
+        for dy in 0..<ovH {
+            let sy = min(imagePixelHeight - 1, (dy * imagePixelHeight) / ovH)
+            let rowBase = dy * ovW
+            for dx in 0..<ovW {
+                let sx = min(imagePixelWidth - 1, (dx * imagePixelWidth) / ovW)
+                let idx = (rowBase + dx) * 4
+
+                let isErased = manualEraserMask?[sx, sy] == true
+                let isBrush = manualBrushMask?[sx, sy] == true
+                let isConfirmed = confirmedMask?[sx, sy] == true
+
+                if !isErased && (isConfirmed || isBrush) {
+                    // Crimson tint
+                    rgba[idx] = 235
+                    rgba[idx + 1] = 59
+                    rgba[idx + 2] = 90
+                    rgba[idx + 3] = 128
+                }
+            }
+        }
+
+        // Paint uncertain candidates in amber/gold (or emerald if approved)
+        for cand in uncertain {
+            let color: (UInt8, UInt8, UInt8, UInt8) = cand.isEnabled
+                ? (48, 209, 88, 120)
+                : (255, 179, 0, 145)
+            let bx0 = max(0, (cand.bounds.x * ovW) / imagePixelWidth)
+            let bx1 = min(ovW - 1, ((cand.bounds.maxX) * ovW) / imagePixelWidth)
+            let by0 = max(0, (cand.bounds.y * ovH) / imagePixelHeight)
+            let by1 = min(ovH - 1, ((cand.bounds.maxY) * ovH) / imagePixelHeight)
+            for dy in by0...by1 {
+                let sy = min(imagePixelHeight - 1, (dy * imagePixelHeight) / ovH)
+                for dx in bx0...bx1 {
+                    let sx = min(imagePixelWidth - 1, (dx * imagePixelWidth) / ovW)
+                    let lx = sx - cand.bounds.x
+                    let ly = sy - cand.bounds.y
+                    if lx >= 0, ly >= 0, lx < cand.localMask.width, ly < cand.localMask.height, cand.localMask[lx, ly] {
+                        let idx = (dy * ovW + dx) * 4
+                        rgba[idx] = color.0
+                        rgba[idx + 1] = color.1
+                        rgba[idx + 2] = color.2
+                        rgba[idx + 3] = color.3
+                    }
+                }
+            }
+        }
+
+        let data = Data(rgba)
+        if let provider = CGDataProvider(data: data as CFData),
+           let cs = CGColorSpace(name: CGColorSpace.sRGB) {
+            cachedMaskOverlayImage = CGImage(
+                width: ovW,
+                height: ovH,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: ovW * 4,
+                space: cs,
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+            )
+        }
+    }
+
+    // MARK: - Drawing
+
+    public override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+
+        // Studio neutral backdrop
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let backdropColor = isDark
+            ? NSColor(srgbRed: 0.11, green: 0.11, blue: 0.12, alpha: 1.0)
+            : NSColor(srgbRed: 0.90, green: 0.90, blue: 0.92, alpha: 1.0)
+        ctx.setFillColor(backdropColor.cgColor)
+        ctx.fill(bounds)
+
+        guard let resImg = resultImage else { return }
+        let origImg = originalImage ?? resImg
+        let imgRect = imageDisplayRect()
+        let scale = computeEffectiveScale()
+
+        // Drop shadow behind canvas image
+        ctx.saveGState()
+        ctx.setShadow(
+            offset: CGSize(width: 0, height: -2),
+            blur: 14,
+            color: NSColor.black.withAlphaComponent(isDark ? 0.45 : 0.18).cgColor
+        )
+        ctx.setFillColor(NSColor.black.cgColor)
+        ctx.fill(imgRect)
+        ctx.restoreGState()
+
+        // High-quality vs crisp nearest-neighbor pixel inspection
+        ctx.interpolationQuality = scale >= 1.0 ? .none : .high
+
+        switch viewMode {
+        case .result:
+            drawImageFlippedAware(resImg, in: imgRect, context: ctx)
+            drawHighResTileIfApplicable(showOriginal: false, imgRect: imgRect, scale: scale, context: ctx)
+
+        case .original:
+            drawImageFlippedAware(origImg, in: imgRect, context: ctx)
+            drawHighResTileIfApplicable(showOriginal: true, imgRect: imgRect, scale: scale, context: ctx)
+
+        case .splitBeforeAfter:
+            let clampedSplit = max(0.0, min(1.0, splitPosition))
+            let splitX = imgRect.minX + imgRect.width * CGFloat(clampedSplit)
+
+            // Left: Original
+            ctx.saveGState()
+            ctx.clip(to: CGRect(x: imgRect.minX, y: imgRect.minY, width: max(0, splitX - imgRect.minX), height: imgRect.height))
+            drawImageFlippedAware(origImg, in: imgRect, context: ctx)
+            drawHighResTileIfApplicable(showOriginal: true, imgRect: imgRect, scale: scale, context: ctx)
+            ctx.restoreGState()
+
+            // Right: Result
+            ctx.saveGState()
+            ctx.clip(to: CGRect(x: splitX, y: imgRect.minY, width: max(0, imgRect.maxX - splitX), height: imgRect.height))
+            drawImageFlippedAware(resImg, in: imgRect, context: ctx)
+            drawHighResTileIfApplicable(showOriginal: false, imgRect: imgRect, scale: scale, context: ctx)
+            ctx.restoreGState()
+
+            drawSplitDivider(at: splitX, imgRect: imgRect, context: ctx)
+
+        case .maskOverlay:
+            drawImageFlippedAware(resImg, in: imgRect, context: ctx)
+            drawHighResTileIfApplicable(showOriginal: false, imgRect: imgRect, scale: scale, context: ctx)
+            if let overlay = cachedMaskOverlayImage {
+                ctx.saveGState()
+                ctx.interpolationQuality = .none
+                drawImageFlippedAware(overlay, in: imgRect, context: ctx)
+                ctx.restoreGState()
+            }
+            drawUncertainCandidateRings(imgRect: imgRect, scale: scale, context: ctx)
+        }
+
+        // Pixel grid at >= 400% zoom
+        if showPixelGrid && scale >= 4.0 {
+            drawPixelGrid(imgRect: imgRect, scale: scale, context: ctx)
+        }
+
+        // Active manual stroke preview & hover brush ring
+        drawActiveStrokePreview(imgRect: imgRect, scale: scale, context: ctx)
+        drawBrushHoverCursor(scale: scale, context: ctx)
+    }
+
+    private func drawImageFlippedAware(_ cgImage: CGImage, in rect: CGRect, context ctx: CGContext) {
+        ctx.saveGState()
+        // NSView isFlipped == true flips Y downward, while CGContext.draw draws images upside-down unless flipped back locally.
+        ctx.translateBy(x: rect.minX, y: rect.maxY)
+        ctx.scaleBy(x: 1.0, y: -1.0)
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: rect.width, height: rect.height))
+        ctx.restoreGState()
+    }
+
+    private func drawHighResTileIfApplicable(showOriginal: Bool, imgRect: CGRect, scale: CGFloat, context ctx: CGContext) {
+        let maxSrcDim = max(imagePixelWidth, imagePixelHeight)
+        guard maxSrcDim > 3200, scale >= 1.5 else { return }
+
+        // Compute visible pixel rect
+        let visView = imgRect.intersection(bounds)
+        guard !visView.isEmpty else { return }
+        let px0 = max(0, Int(floor((visView.minX - imgRect.minX) / scale)) - 8)
+        let py0 = max(0, Int(floor((visView.minY - imgRect.minY) / scale)) - 8)
+        let px1 = min(imagePixelWidth, Int(ceil((visView.maxX - imgRect.minX) / scale)) + 8)
+        let py1 = min(imagePixelHeight, Int(ceil((visView.maxY - imgRect.minY) / scale)) + 8)
+        let reqRect = PixelRect(x: px0, y: py0, width: max(0, px1 - px0), height: max(0, py1 - py0))
+        guard !reqRect.isEmpty, reqRect.area <= 4_000_000 else { return }
+
+        let tileImg = showOriginal ? highResTileOriginalImage : highResTileImage
+        if let tileImg, highResTileRect == reqRect {
+            let drawRect = CGRect(
+                x: imgRect.minX + CGFloat(reqRect.x) * scale,
+                y: imgRect.minY + CGFloat(reqRect.y) * scale,
+                width: CGFloat(reqRect.width) * scale,
+                height: CGFloat(reqRect.height) * scale
+            )
+            drawImageFlippedAware(tileImg, in: drawRect, context: ctx)
+            return
+        }
+
+        if highResTileTask == nil || highResTileRect != reqRect {
+            highResTileTask?.cancel()
+            highResTileRect = reqRect
+            highResTileTask = Task { @MainActor [weak self] in
+                guard let self, let vm = self.coordinator?.viewModel else { return }
+                let resTile = await vm.makeViewportTileCGImage(rect: reqRect, showOriginal: false)
+                let origTile = await vm.makeViewportTileCGImage(rect: reqRect, showOriginal: true)
+                if !Task.isCancelled {
+                    self.highResTileImage = resTile
+                    self.highResTileOriginalImage = origTile
+                    self.needsDisplay = true
+                }
+            }
+        }
+    }
+
+    private func drawSplitDivider(at splitX: CGFloat, imgRect: CGRect, context ctx: CGContext) {
+        let clampedX = max(imgRect.minX, min(imgRect.maxX, splitX))
+        ctx.saveGState()
+
+        // Vertical divider line with subtle shadow
+        ctx.setShadow(offset: .zero, blur: 4, color: NSColor.black.withAlphaComponent(0.55).cgColor)
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.95).cgColor)
+        ctx.setLineWidth(1.5)
+        ctx.move(to: CGPoint(x: clampedX, y: imgRect.minY))
+        ctx.addLine(to: CGPoint(x: clampedX, y: imgRect.maxY))
+        ctx.strokePath()
+
+        // Center draggable pill handle
+        let midY = imgRect.midY
+        let handleRect = CGRect(x: clampedX - 13, y: midY - 22, width: 26, height: 44)
+        let handlePath = CGPath(roundedRect: handleRect, cornerWidth: 13, cornerHeight: 13, transform: nil)
+        ctx.setFillColor(NSColor.controlBackgroundColor.withAlphaComponent(0.92).cgColor)
+        ctx.addPath(handlePath)
+        ctx.fillPath()
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.85).cgColor)
+        ctx.setLineWidth(1.2)
+        ctx.addPath(handlePath)
+        ctx.strokePath()
+
+        // Chevron arrows inside handle
+        ctx.setShadow(offset: .zero, blur: 0, color: nil)
+        ctx.setStrokeColor(NSColor.labelColor.cgColor)
+        ctx.setLineWidth(1.6)
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+        // Left chevron
+        ctx.move(to: CGPoint(x: clampedX - 4, y: midY - 4))
+        ctx.addLine(to: CGPoint(x: clampedX - 8, y: midY))
+        ctx.addLine(to: CGPoint(x: clampedX - 4, y: midY + 4))
+        // Right chevron
+        ctx.move(to: CGPoint(x: clampedX + 4, y: midY - 4))
+        ctx.addLine(to: CGPoint(x: clampedX + 8, y: midY))
+        ctx.addLine(to: CGPoint(x: clampedX + 4, y: midY + 4))
+        ctx.strokePath()
+
+        // BEFORE / AFTER pill labels near top of image
+        let badgeY = max(bounds.minY + 12, imgRect.minY + 12)
+        drawBadge(text: beforeBadgeTitle, rightAlignedTo: clampedX - 10, topY: badgeY)
+        drawBadge(text: afterBadgeTitle, leftAlignedTo: clampedX + 10, topY: badgeY)
+
+        ctx.restoreGState()
+    }
+
+    private func drawBadge(text: String, leftAlignedTo lx: CGFloat? = nil, rightAlignedTo rx: CGFloat? = nil, topY: CGFloat) {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 10, weight: .semibold),
+            .foregroundColor: NSColor.white
+        ]
+        let size = (text as NSString).size(withAttributes: attrs)
+        let padX: CGFloat = 8
+        let padY: CGFloat = 3
+        let w = size.width + padX * 2
+        let h = size.height + padY * 2
+        let bx = lx ?? ((rx ?? 0) - w)
+        let rect = CGRect(x: bx, y: topY, width: w, height: h)
+        let path = NSBezierPath(roundedRect: rect, xRadius: h * 0.5, yRadius: h * 0.5)
+        NSColor.black.withAlphaComponent(0.62).setFill()
+        path.fill()
+        (text as NSString).draw(at: CGPoint(x: bx + padX, y: topY + padY), withAttributes: attrs)
+    }
+
+    private func drawUncertainCandidateRings(imgRect: CGRect, scale: CGFloat, context ctx: CGContext) {
+        let pulse = 0.55 + 0.45 * sin(pulsePhase)
+        ctx.saveGState()
+        for cand in candidates where cand.tier == .uncertain {
+            let cx = imgRect.minX + (CGFloat(cand.bounds.x) + CGFloat(cand.bounds.width) * 0.5) * scale
+            let cy = imgRect.minY + (CGFloat(cand.bounds.y) + CGFloat(cand.bounds.height) * 0.5) * scale
+            let r = max(10.0, max(CGFloat(cand.bounds.width), CGFloat(cand.bounds.height)) * scale * 0.65 + 4.0)
+            let ringRect = CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2)
+
+            let isSelected = (cand.id == selectedCandidateID)
+            let baseColor: NSColor = cand.isEnabled
+                ? NSColor(srgbRed: 0.19, green: 0.82, blue: 0.35, alpha: 0.95)
+                : NSColor(srgbRed: 1.0, green: 0.70, blue: 0.0, alpha: CGFloat(pulse))
+
+            ctx.setStrokeColor(baseColor.cgColor)
+            ctx.setLineWidth(isSelected ? 2.6 : 1.8)
+            ctx.strokeEllipse(in: ringRect)
+
+            if isSelected {
+                let outer = ringRect.insetBy(dx: -4, dy: -4)
+                ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.9).cgColor)
+                ctx.setLineWidth(1.2)
+                ctx.strokeEllipse(in: outer)
+            }
+        }
+        ctx.restoreGState()
+    }
+
+    private func drawPixelGrid(imgRect: CGRect, scale: CGFloat, context ctx: CGContext) {
+        let vis = imgRect.intersection(bounds)
+        guard !vis.isEmpty else { return }
+
+        let xStart = max(0, Int(floor((vis.minX - imgRect.minX) / scale)))
+        let xEnd = min(imagePixelWidth, Int(ceil((vis.maxX - imgRect.minX) / scale)))
+        let yStart = max(0, Int(floor((vis.minY - imgRect.minY) / scale)))
+        let yEnd = min(imagePixelHeight, Int(ceil((vis.maxY - imgRect.minY) / scale)))
+
+        ctx.saveGState()
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.14).cgColor)
+        ctx.setLineWidth(0.5)
+        for px in xStart...xEnd {
+            let x = imgRect.minX + CGFloat(px) * scale
+            ctx.move(to: CGPoint(x: x, y: vis.minY))
+            ctx.addLine(to: CGPoint(x: x, y: vis.maxY))
+        }
+        for py in yStart...yEnd {
+            let y = imgRect.minY + CGFloat(py) * scale
+            ctx.move(to: CGPoint(x: vis.minX, y: y))
+            ctx.addLine(to: CGPoint(x: vis.maxX, y: y))
+        }
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
+    private func drawActiveStrokePreview(imgRect: CGRect, scale: CGFloat, context ctx: CGContext) {
+        guard !activeStrokeImagePoints.isEmpty else { return }
+        ctx.saveGState()
+        let strokeColor: NSColor
+        let lineW: CGFloat
+        switch activeTool {
+        case .maskBrush:
+            strokeColor = NSColor(srgbRed: 0.92, green: 0.23, blue: 0.35, alpha: 0.65)
+            lineW = max(2.0, CGFloat(brushRadius) * 2.0 * scale)
+        case .maskEraser:
+            strokeColor = NSColor(srgbRed: 0.25, green: 0.78, blue: 0.96, alpha: 0.65)
+            lineW = max(2.0, CGFloat(brushRadius) * 2.0 * scale)
+        case .hairTrace:
+            strokeColor = NSColor(srgbRed: 1.0, green: 0.72, blue: 0.0, alpha: 0.85)
+            lineW = max(2.0, CGFloat(max(1.5, brushRadius * 0.35)) * scale)
+        default:
+            ctx.restoreGState()
+            return
+        }
+
+        ctx.setStrokeColor(strokeColor.cgColor)
+        ctx.setLineWidth(lineW)
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+
+        let first = activeStrokeImagePoints[0]
+        ctx.move(to: CGPoint(x: imgRect.minX + CGFloat(first.x) * scale, y: imgRect.minY + CGFloat(first.y) * scale))
+        for pt in activeStrokeImagePoints.dropFirst() {
+            ctx.addLine(to: CGPoint(x: imgRect.minX + CGFloat(pt.x) * scale, y: imgRect.minY + CGFloat(pt.y) * scale))
+        }
+        if activeStrokeImagePoints.count == 1 {
+            ctx.addLine(to: CGPoint(x: imgRect.minX + CGFloat(first.x) * scale + 0.01, y: imgRect.minY + CGFloat(first.y) * scale))
+        }
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
+    private func drawBrushHoverCursor(scale: CGFloat, context ctx: CGContext) {
+        guard !isSpacebarDown,
+              activeTool != .panInspect,
+              let pt = hoverViewPoint,
+              bounds.contains(pt) else { return }
+
+        let radiusPts: CGFloat
+        switch activeTool {
+        case .maskBrush, .maskEraser:
+            radiusPts = max(3.0, CGFloat(brushRadius) * scale)
+        case .spotHeal:
+            radiusPts = max(6.0, CGFloat(brushRadius) * 1.4 * scale)
+        case .hairTrace:
+            radiusPts = max(3.0, CGFloat(max(2.0, brushRadius * 0.5)) * scale)
+        case .panInspect:
+            return
+        }
+
+        let rect = CGRect(x: pt.x - radiusPts, y: pt.y - radiusPts, width: radiusPts * 2, height: radiusPts * 2)
+        ctx.saveGState()
+        ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.55).cgColor)
+        ctx.setLineWidth(2.2)
+        ctx.strokeEllipse(in: rect)
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.95).cgColor)
+        ctx.setLineWidth(1.1)
+        ctx.strokeEllipse(in: rect)
+        ctx.restoreGState()
+    }
+
+    // MARK: - Mouse, Trackpad & Gesture Handling
+
+    public override func mouseMoved(with event: NSEvent) {
+        hoverViewPoint = convert(event.locationInWindow, from: nil)
+        if activeTool != .panInspect {
+            needsDisplay = true
+        }
+    }
+
+    public override func mouseExited(with event: NSEvent) {
+        hoverViewPoint = nil
+        needsDisplay = true
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        let pt = convert(event.locationInWindow, from: nil)
+        lastDragPoint = pt
+        hoverViewPoint = pt
+
+        let imgRect = imageDisplayRect()
+
+        // 1. Check split divider handle drag
+        if viewMode == .splitBeforeAfter && !imgRect.isEmpty {
+            let splitX = imgRect.minX + imgRect.width * CGFloat(splitPosition)
+            if abs(pt.x - splitX) <= 16.0 {
+                isDraggingSplitHandle = true
+                return
+            }
+        }
+
+        // 2. Spacebar pan or Pan tool
+        if isSpacebarDown || activeTool == .panInspect {
+            // In maskOverlay mode, clicking an uncertain ring toggles approve/reject
+            if !isSpacebarDown, viewMode == .maskOverlay, let imgPt = viewPointToImagePoint(pt) {
+                if let hitID = hitTestUncertainCandidate(at: imgPt) {
+                    onToggleCandidate?(hitID)
+                    return
+                }
+            }
+            isPanDragging = true
+            window?.invalidateCursorRects(for: self)
+            return
+        }
+
+        // 3. Manual Tools
+        guard let imgPt = viewPointToImagePoint(pt) else { return }
+        switch activeTool {
+        case .spotHeal:
+            onSpotHeal?(imgPt)
+        case .maskBrush, .maskEraser, .hairTrace:
+            activeStrokeImagePoints = [imgPt]
+            needsDisplay = true
+        case .panInspect:
+            break
+        }
+    }
+
+    public override func mouseDragged(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        hoverViewPoint = pt
+
+        if isDraggingSplitHandle {
+            let imgRect = imageDisplayRect()
+            if imgRect.width > 1 {
+                let norm = Double((pt.x - imgRect.minX) / imgRect.width)
+                let clamped = max(0.0, min(1.0, norm))
+                splitPosition = clamped
+                onSplitPositionChanged?(clamped)
+                needsDisplay = true
+            }
+            return
+        }
+
+        if isPanDragging {
+            let dx = pt.x - lastDragPoint.x
+            let dy = pt.y - lastDragPoint.y
+            lastDragPoint = pt
+            panOffset = CGSize(width: panOffset.width + dx, height: panOffset.height + dy)
+            onPanChanged?(panOffset)
+            needsDisplay = true
+            return
+        }
+
+        if let imgPt = viewPointToImagePoint(pt) {
+            switch activeTool {
+            case .maskBrush, .maskEraser, .hairTrace:
+                if let prev = activeStrokeImagePoints.last {
+                    let dist = hypot(imgPt.x - prev.x, imgPt.y - prev.y)
+                    if dist >= 0.75 {
+                        activeStrokeImagePoints.append(imgPt)
+                        needsDisplay = true
+                    }
+                } else {
+                    activeStrokeImagePoints.append(imgPt)
+                    needsDisplay = true
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    public override func mouseUp(with event: NSEvent) {
+        if isDraggingSplitHandle {
+            isDraggingSplitHandle = false
+            return
+        }
+
+        if isPanDragging {
+            isPanDragging = false
+            window?.invalidateCursorRects(for: self)
+            return
+        }
+
+        guard !activeStrokeImagePoints.isEmpty else { return }
+        let points = activeStrokeImagePoints
+        activeStrokeImagePoints.removeAll()
+        needsDisplay = true
+
+        switch activeTool {
+        case .maskBrush:
+            onBrushStroke?(points)
+        case .maskEraser:
+            onEraserStroke?(points)
+        case .hairTrace:
+            onHairTrace?(points)
+        case .spotHeal, .panInspect:
+            break
+        }
+    }
+
+    public override func magnify(with event: NSEvent) {
+        let anchor = convert(event.locationInWindow, from: nil)
+        let currentScale = computeEffectiveScale()
+        let nextScale = max(0.05, min(8.0, currentScale * (1.0 + event.magnification)))
+        applyZoom(nextScale, anchoredAt: anchor)
+    }
+
+    public override func scrollWheel(with event: NSEvent) {
+        if event.modifierFlags.contains(.option) || event.modifierFlags.contains(.command) {
+            let anchor = convert(event.locationInWindow, from: nil)
+            let currentScale = computeEffectiveScale()
+            let factor = exp(event.scrollingDeltaY * 0.012)
+            let nextScale = max(0.05, min(8.0, currentScale * factor))
+            applyZoom(nextScale, anchoredAt: anchor)
+        } else {
+            let dx = event.hasPreciseScrollingDeltas ? event.scrollingDeltaX : event.scrollingDeltaX * 12.0
+            let dy = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 12.0
+            panOffset = CGSize(width: panOffset.width + dx, height: panOffset.height + dy)
+            onPanChanged?(panOffset)
+            needsDisplay = true
+        }
+    }
+
+    private func applyZoom(_ newScale: CGFloat, anchoredAt viewAnchor: CGPoint) {
+        let oldScale = computeEffectiveScale()
+        guard oldScale > 0 else { return }
+
+        let oldRect = imageDisplayRect()
+        let relX = (viewAnchor.x - oldRect.midX) / oldScale
+        let relY = (viewAnchor.y - oldRect.midY) / oldScale
+
+        let newCenterX = viewAnchor.x - relX * newScale
+        let newCenterY = viewAnchor.y - relY * newScale
+
+        let newPan = CGSize(
+            width: newCenterX - bounds.width * 0.5,
+            height: newCenterY - bounds.height * 0.5
+        )
+        zoomMode = .custom(newScale)
+        panOffset = newPan
+        onZoomChanged?(.custom(newScale), newScale, computeFitScale())
+        onPanChanged?(newPan)
+        needsDisplay = true
+    }
+
+    private func hitTestUncertainCandidate(at point: MaskPoint) -> UUID? {
+        let px = Int(point.x.rounded())
+        let py = Int(point.y.rounded())
+        let pad = max(8, Int((12.0 / max(0.25, computeEffectiveScale())).rounded()))
+        var bestID: UUID?
+        var bestDistSq = Int.max
+        for cand in candidates where cand.tier == .uncertain {
+            let expanded = cand.bounds.expanded(by: pad, clampedToWidth: max(1, imagePixelWidth), height: max(1, imagePixelHeight))
+            if expanded.contains(x: px, y: py) {
+                let cx = cand.bounds.x + cand.bounds.width / 2
+                let cy = cand.bounds.y + cand.bounds.height / 2
+                let d2 = (px - cx) * (px - cx) + (py - cy) * (py - cy)
+                if d2 < bestDistSq {
+                    bestDistSq = d2
+                    bestID = cand.id
+                }
+            }
+        }
+        return bestID
+    }
+
+    // MARK: - Drag and Drop
+
+    public override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self]) as? [URL], !urls.isEmpty {
+            return .copy
+        }
+        return []
+    }
+
+    public override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self]) as? [URL], !urls.isEmpty else {
+            return false
+        }
+        onFilesDropped?(urls)
+        return true
+    }
+}

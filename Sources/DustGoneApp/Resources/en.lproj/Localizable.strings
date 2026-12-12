@@ -1,0 +1,177 @@
+/* DustGone English Localization */
+
+"app.name" = "DustGone";
+"app.tagline" = "Precision 16-bit Dust & Hair Removal";
+
+/* Menu & File Actions */
+"menu.open_image" = "Open Image…";
+"menu.open_folder" = "Open Folder…";
+"menu.export" = "Export Image…";
+"menu.batch_export" = "Batch Export…";
+"menu.undo" = "Undo";
+"menu.redo" = "Redo";
+"menu.reset" = "Reset to Original";
+"menu.rerun_clean" = "Re-run Auto Clean";
+"menu.zoom_fit" = "Zoom to Fit";
+"menu.zoom_100" = "Actual Size (100%)";
+"menu.zoom_200" = "Zoom 200%";
+"menu.toggle_before_after" = "Toggle Before / After";
+"menu.toggle_mask_overlay" = "Toggle Mask Overlay";
+"menu.brush_smaller" = "Decrease Brush Size";
+"menu.brush_larger" = "Increase Brush Size";
+
+/* Sidebar / Gallery */
+"sidebar.title" = "Workspace";
+"sidebar.open_files" = "Add Images";
+"sidebar.open_folder" = "Open Folder";
+"sidebar.empty_title" = "No Images Open";
+"sidebar.empty_subtitle" = "Drop 16-bit TIFF, PNG, or JPEG files here, or open a folder.";
+"sidebar.items_count" = "%d items";
+"sidebar.bit_depth_badge" = "%d-bit";
+"sidebar.defects_badge" = "%d fixed";
+
+/* Empty Canvas */
+"canvas.empty.title" = "Drop Product Photos to Clean";
+"canvas.empty.subtitle" = "Non-destructive 16-bit retouching with ICC profile preservation and instant Before/After inspection.";
+"canvas.empty.open_button" = "Open Image…";
+"canvas.empty.open_folder_button" = "Open Folder…";
+
+/* Tools */
+"tool.pan" = "Pan / Inspect";
+"tool.brush" = "Mask Brush";
+"tool.eraser" = "Mask Eraser";
+"tool.spot_heal" = "Spot Heal";
+"tool.hair_trace" = "Hair Trace";
+"tool.brush_size" = "Brush Size";
+
+/* View Modes */
+"view.result" = "Result";
+"view.original" = "Original";
+"view.split" = "Split";
+"view.mask" = "Mask";
+"split.before" = "BEFORE";
+"split.after" = "AFTER";
+
+/* Zoom */
+"zoom.fit" = "Fit";
+"zoom.pixel_grid" = "Pixel Grid";
+
+/* Processing Modes */
+"mode.label" = "Mode";
+"mode.automatic" = "Auto";
+"mode.semi_automatic" = "Semi-Auto";
+"mode.manual" = "Manual";
+
+/* Material Profiles */
+"profile.label" = "Material Profile";
+"profile.mattePlastic" = "Matte Plastic";
+"profile.glossyPlastic" = "Glossy Plastic";
+"profile.metal" = "Anodized / Smooth Metal";
+"profile.brushedMetal" = "Brushed Metal";
+"profile.fdmPrint" = "FDM 3D Print";
+"profile.complexTexture" = "Complex Texture";
+"profile.custom" = "Custom";
+
+/* Inspector Sections */
+"inspector.title" = "Retouch Inspector";
+"inspector.section.workflow" = "Workflow & Material";
+"inspector.section.primary" = "Detection & Blend";
+"inspector.section.defect_types" = "Defect Types";
+"inspector.section.advanced" = "Advanced Settings";
+"inspector.section.summary" = "Session Summary";
+"inspector.section.uncertain" = "Uncertain Defects";
+
+/* Primary Controls */
+"control.sensitivity" = "Sensitivity";
+"control.restoration_intensity" = "Restoration Intensity";
+"control.bright_dust" = "Bright Dust";
+"control.dark_dust" = "Dark Dust";
+"control.hairs" = "Hairs & Lint";
+"control.smudges" = "Smudges";
+
+/* Advanced Controls */
+"control.min_area" = "Min Defect Area";
+"control.max_area" = "Max Defect Area";
+"control.min_contrast_sigma" = "Contrast Threshold (σ)";
+"control.preserve_ridges" = "Preserve Periodic Ridges";
+"control.ridge_suppression" = "Texture Protection";
+"control.specular_protection" = "Specular Protection";
+"control.edge_protection" = "Edge & Text Protection";
+"control.hair_sensitivity" = "Hair Sensitivity";
+"control.smudge_sensitivity" = "Smudge Sensitivity";
+"control.mask_expansion" = "Mask Expansion";
+"control.feather_radius" = "Feather Radius";
+"control.confidence_threshold" = "Auto Confidence";
+"control.algorithm" = "Algorithm";
+"control.allow_ml" = "Allow Core ML (LaMa)";
+"control.ml_ready" = "Model Ready";
+"control.ml_not_installed" = "Not Installed";
+
+/* Algorithms */
+"algo.adaptive" = "Adaptive (Recommended)";
+"algo.harmonic" = "Harmonic (16-bit)";
+"algo.directional" = "Directional Anisotropic";
+"algo.telea" = "Fast Marching (Telea)";
+"algo.navierStokes" = "Navier-Stokes";
+"algo.patchTexture" = "Patch Texture";
+"algo.lamaCoreML" = "LaMa Core ML";
+
+/* Summary & Review */
+"summary.confirmed" = "Confirmed";
+"summary.uncertain" = "Uncertain";
+"summary.enabled" = "Applied";
+"summary.changed_pixels" = "Changed Pixels";
+"summary.elapsed" = "Last Pass";
+"review.title" = "Review Uncertain Defects";
+"review.remaining" = "%d uncertain";
+"review.approve" = "Approve";
+"review.reject" = "Reject";
+"review.approve_all" = "Approve All";
+"review.reject_all" = "Reject All";
+"review.previous" = "Previous";
+"review.next" = "Next";
+"review.empty" = "No uncertain candidates in this image.";
+"defect.brightDust" = "Bright Dust";
+"defect.darkDust" = "Dark Dust";
+"defect.hairOrLint" = "Hair / Lint";
+"defect.smudge" = "Smudge";
+
+/* Status & Actions */
+"action.clean" = "Clean Image";
+"action.cancel" = "Cancel";
+"action.export" = "Export…";
+"action.batch" = "Batch…";
+"action.reset" = "Reset";
+"status.ready" = "Ready";
+"status.loading" = "Loading 16-bit image…";
+"status.detecting" = "Detecting dust and hairs…";
+"status.restoring" = "Restoring defects…";
+"status.exporting" = "Exporting non-destructively…";
+"status.cancelled" = "Cancelled";
+"status.done" = "Cleaned %d defects";
+"error.title" = "Operation Failed";
+
+/* Batch Sheet */
+"batch.title" = "Batch Queue & Export";
+"batch.subtitle" = "Process and export multiple product photos with bounded memory.";
+"batch.output_folder" = "Output Folder";
+"batch.choose_folder" = "Choose…";
+"batch.format" = "Export Format";
+"batch.format.tiff_lzw" = "16-bit TIFF (LZW Lossless)";
+"batch.format.tiff_uncompressed" = "16-bit TIFF (Uncompressed)";
+"batch.format.png16" = "16-bit PNG";
+"batch.format.jpeg95" = "JPEG (95% Quality)";
+"batch.include_uncertain" = "Include uncertain defects automatically";
+"batch.col.file" = "File";
+"batch.col.status" = "Status";
+"batch.col.defects" = "Fixed";
+"batch.col.time" = "Time";
+"batch.status.pending" = "Pending";
+"batch.status.processing" = "Processing";
+"batch.status.completed" = "Completed";
+"batch.status.failed" = "Failed";
+"batch.status.cancelled" = "Cancelled";
+"batch.export_selected" = "Export Selected";
+"batch.export_all" = "Export All";
+"batch.close" = "Close";
+"batch.progress_summary" = "%d of %d finished (%d failed)";
