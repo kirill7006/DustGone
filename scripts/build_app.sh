@@ -39,12 +39,28 @@ chmod +x "$MACOS_DIR/DustGone" "$HELPERS_DIR/dustgone"
 cp -f "$ROOT_DIR/Sources/DustGoneApp/Resources/Info.plist" "$CONTENTS_DIR/Info.plist"
 printf "APPL????" > "$CONTENTS_DIR/PkgInfo"
 
-echo "[3/6] Copying localization and SwiftPM resource bundles..."
+echo "[3/6] Copying localization, SwiftPM resource bundles, and compiling DustClassifierANE.mlpackage..."
 cp -R "$ROOT_DIR/Sources/DustGoneApp/Resources/en.lproj" "$RESOURCES_DIR/"
 cp -R "$ROOT_DIR/Sources/DustGoneApp/Resources/ru.lproj" "$RESOURCES_DIR/"
 
 if [[ -d "$BIN_DIR/DustGone_DustGoneApp.bundle" ]]; then
     cp -R "$BIN_DIR/DustGone_DustGoneApp.bundle" "$RESOURCES_DIR/"
+fi
+
+MLPACKAGE_SRC="$ROOT_DIR/Sources/DustGoneCore/Resources/DustClassifierANE.mlpackage"
+if [[ -d "$MLPACKAGE_SRC" ]]; then
+    xcrun coremlcompiler compile "$MLPACKAGE_SRC" "$RESOURCES_DIR"
+fi
+
+if [[ -d "$BIN_DIR/DustGone_DustGoneCore.bundle" ]]; then
+    cp -R "$BIN_DIR/DustGone_DustGoneCore.bundle" "$RESOURCES_DIR/"
+    CORE_BUNDLE_RES="$RESOURCES_DIR/DustGone_DustGoneCore.bundle/Contents/Resources"
+    if [[ -d "$RESOURCES_DIR/DustClassifierANE.mlmodelc" && -d "$CORE_BUNDLE_RES" ]]; then
+        rm -rf "$CORE_BUNDLE_RES/DustClassifierANE.mlpackage"
+        cp -R "$RESOURCES_DIR/DustClassifierANE.mlmodelc" "$CORE_BUNDLE_RES/"
+    fi
+    # Allow Contents/Helpers/dustgone to resolve SwiftPM Bundle.module without fatalError
+    ln -s ../Resources/DustGone_DustGoneCore.bundle "$HELPERS_DIR/DustGone_DustGoneCore.bundle"
 fi
 
 echo "[4/6] Generating AppIcon.icns via CoreGraphics + sips + iconutil..."

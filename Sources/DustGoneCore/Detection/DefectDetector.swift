@@ -40,6 +40,8 @@ public enum DefectDetector: Sendable {
     private static let singleTileMaxPixels = 4_500_000
     private static let tileCoreSize = 1536
     private static let tileOverlap = 80
+    public static let defaultMaxProposalsPerTile = 800
+    private static let detectMaxProposalsPerTile = 450
 
     public static func detect(
         in buffer: ImageBuffer16,
@@ -64,55 +66,112 @@ public enum DefectDetector: Sendable {
             )
         }
 
+        let highRecallMode = effectiveSettings.useANECascade && DustPatchClassifier.isCoreMLAvailable()
         let totalPixels = width * height
         if totalPixels <= singleTileMaxPixels {
             let fullRect = PixelRect(x: 0, y: 0, width: width, height: height)
+            let needMapsForHalo = effectiveSettings.haloRefinementStrength > 0.01
             let tileOut = try detectInTile(
                 buffer: buffer,
                 tileRect: fullRect,
                 coreRect: fullRect,
                 profile: profile,
                 settings: effectiveSettings,
-                retainProtectionMaps: includeProtectionMaps
+                retainProtectionMaps: includeProtectionMaps || needMapsForHalo,
+                highRecallMode: highRecallMode,
+                maxProposalsPerTile: defaultMaxProposalsPerTile
             )
-            let finalized = finalizeCandidates(
+            var finalized = finalizeCandidates(
                 tileOut.candidates,
+                buffer: buffer,
                 imageWidth: width,
                 imageHeight: height,
+                settings: effectiveSettings
+            )
+            finalized = try refineCandidatesWithHaloRefiner(
+                finalized,
+                buffer: buffer,
+                tileMaps: tileOut.protectionMaps,
                 settings: effectiveSettings
             )
             return buildResult(
                 width: width,
                 height: height,
                 candidates: finalized,
-                protectionMaps: tileOut.protectionMaps
+                protectionMaps: includeProtectionMaps ? tileOut.protectionMaps : nil
             )
         }
 
-        // Tiled processing for 12-60 MP frames to keep peak memory strictly bounded
-        var rawTileCandidates: [TileCandidate] = []
+        // Tiled processing for 12-60 MP frames (bounded concurrency keeps peak memory < 1.8 GB)
+        var tileSpecs: [(index: Int, coreRect: PixelRect, tileRect: PixelRect)] = []
         var y = 0
         while y < height {
             var x = 0
             let coreH = min(tileCoreSize, height - y)
             while x < width {
-                try Task.checkCancellation()
                 let coreW = min(tileCoreSize, width - x)
                 let coreRect = PixelRect(x: x, y: y, width: coreW, height: coreH)
                 let tileRect = coreRect.expanded(by: tileOverlap, clampedToWidth: width, height: height)
-
-                let tileOut = try detectInTile(
-                    buffer: buffer,
-                    tileRect: tileRect,
-                    coreRect: coreRect,
-                    profile: profile,
-                    settings: effectiveSettings,
-                    retainProtectionMaps: false
-                )
-                rawTileCandidates.append(contentsOf: tileOut.candidates)
+                tileSpecs.append((tileSpecs.count, coreRect, tileRect))
                 x += tileCoreSize
             }
             y += tileCoreSize
+        }
+
+        let tileCount = tileSpecs.count
+        let maxConcurrent = min(3, max(1, ProcessInfo.processInfo.activeProcessorCount / 2))
+        var tileResults = [[TileCandidate]](repeating: [], count: tileCount)
+
+        try await withThrowingTaskGroup(of: (Int, [TileCandidate]).self) { group in
+            var nextIdx = 0
+            let initial = min(maxConcurrent, tileCount)
+            for _ in 0..<initial {
+                let spec = tileSpecs[nextIdx]
+                nextIdx += 1
+                group.addTask {
+                    let out = try autoreleasepool {
+                        try detectInTile(
+                            buffer: buffer,
+                            tileRect: spec.tileRect,
+                            coreRect: spec.coreRect,
+                            profile: profile,
+                            settings: effectiveSettings,
+                            retainProtectionMaps: false,
+                            highRecallMode: highRecallMode,
+                            maxProposalsPerTile: detectMaxProposalsPerTile
+                        )
+                    }
+                    return (spec.index, out.candidates)
+                }
+            }
+            for try await (idx, cands) in group {
+                tileResults[idx] = cands
+                if nextIdx < tileCount {
+                    let spec = tileSpecs[nextIdx]
+                    nextIdx += 1
+                    group.addTask {
+                        let out = try autoreleasepool {
+                            try detectInTile(
+                                buffer: buffer,
+                                tileRect: spec.tileRect,
+                                coreRect: spec.coreRect,
+                                profile: profile,
+                                settings: effectiveSettings,
+                                retainProtectionMaps: false,
+                                highRecallMode: highRecallMode,
+                                maxProposalsPerTile: detectMaxProposalsPerTile
+                            )
+                        }
+                        return (spec.index, out.candidates)
+                    }
+                }
+            }
+        }
+
+        var rawTileCandidates: [TileCandidate] = []
+        rawTileCandidates.reserveCapacity(tileResults.reduce(0) { $0 + $1.count })
+        for list in tileResults {
+            rawTileCandidates.append(contentsOf: list)
         }
 
         try Task.checkCancellation()
@@ -122,10 +181,17 @@ public enum DefectDetector: Sendable {
             imageHeight: height,
             settings: effectiveSettings
         )
-        let finalized = finalizeCandidates(
+        var finalized = finalizeCandidates(
             merged,
+            buffer: buffer,
             imageWidth: width,
             imageHeight: height,
+            settings: effectiveSettings
+        )
+        finalized = try refineCandidatesWithHaloRefiner(
+            finalized,
+            buffer: buffer,
+            tileMaps: nil,
             settings: effectiveSettings
         )
 
@@ -139,6 +205,104 @@ public enum DefectDetector: Sendable {
             candidates: finalized,
             protectionMaps: globalMaps
         )
+    }
+
+    /// Runs Stage 1 High-Recall Proposal Mode and extracts `[8, 64, 64]` dual-scale patches
+    /// and 16 normalized classical features for every proposal (used by CLI / ANE trainer).
+    public static func extractProposalPatches(
+        in buffer: ImageBuffer16,
+        profile: MaterialProfile,
+        settings: RetouchSettings? = nil,
+        maxProposalsPerTile: Int = defaultMaxProposalsPerTile
+    ) async throws -> [ProposalDumpItem] {
+        try Task.checkCancellation()
+
+        var effectiveSettings = settings ?? profile.defaultSettings
+        effectiveSettings.useANECascade = true
+
+        let width = buffer.width
+        let height = buffer.height
+        guard width > 0, height > 0 else { return [] }
+
+        let rawProposals: [TileCandidate]
+        if width * height <= singleTileMaxPixels {
+            let fullRect = PixelRect(x: 0, y: 0, width: width, height: height)
+            let tileOut = try detectInTile(
+                buffer: buffer,
+                tileRect: fullRect,
+                coreRect: fullRect,
+                profile: profile,
+                settings: effectiveSettings,
+                retainProtectionMaps: false,
+                highRecallMode: true,
+                maxProposalsPerTile: maxProposalsPerTile
+            )
+            rawProposals = tileOut.candidates
+        } else {
+            var collected: [TileCandidate] = []
+            var y = 0
+            while y < height {
+                var x = 0
+                let coreH = min(tileCoreSize, height - y)
+                while x < width {
+                    try Task.checkCancellation()
+                    let coreW = min(tileCoreSize, width - x)
+                    let coreRect = PixelRect(x: x, y: y, width: coreW, height: coreH)
+                    let tileRect = coreRect.expanded(by: tileOverlap, clampedToWidth: width, height: height)
+                    let tileOut = try detectInTile(
+                        buffer: buffer,
+                        tileRect: tileRect,
+                        coreRect: coreRect,
+                        profile: profile,
+                        settings: effectiveSettings,
+                        retainProtectionMaps: false,
+                        highRecallMode: true,
+                        maxProposalsPerTile: maxProposalsPerTile
+                    )
+                    collected.append(contentsOf: tileOut.candidates)
+                    x += tileCoreSize
+                }
+                y += tileCoreSize
+            }
+            rawProposals = mergeSeamTouchingCandidates(
+                collected,
+                imageWidth: width,
+                imageHeight: height,
+                settings: effectiveSettings
+            )
+        }
+
+        var items: [ProposalDumpItem] = []
+        items.reserveCapacity(rawProposals.count)
+        for (idx, item) in rawProposals.enumerated() {
+            try Task.checkCancellation()
+            guard item.area >= effectiveSettings.minDefectArea && item.area <= effectiveSettings.maxDefectArea else {
+                continue
+            }
+            let eval = evaluateTileCandidate(
+                item,
+                imageWidth: width,
+                imageHeight: height,
+                settings: effectiveSettings
+            )
+            let patch = DustPatchClassifier.extractDualScalePatch(
+                from: buffer,
+                bounds: eval.clampedBounds,
+                localMask: item.localMask
+            )
+            items.append(ProposalDumpItem(
+                candidateIndex: idx,
+                bounds: eval.clampedBounds,
+                area: item.area,
+                stage1Type: eval.defectType,
+                features: eval.features,
+                patch8x64x64: patch,
+                stage1Confidence: eval.stage1Confidence,
+                stage1SemanticGuess: DustPatchClassifier.semanticClass(from: eval.defectType),
+                localMask: item.localMask
+            ))
+        }
+        return items
     }
 
     // MARK: - Internal Tile Structures & Pipeline
@@ -162,6 +326,9 @@ public enum DefectDetector: Sendable {
         var sumSpecular: Float
         var sumCrossTexture: Float
         var sumRawContrast: Float
+        var sumChromaContrast: Float
+        var sumBilateralSym: Float
+        var sumBgNoise: Float
         var sumTexTanX: Float
         var sumTexTanY: Float
         var touchesInternalSeam: Bool
@@ -178,7 +345,9 @@ public enum DefectDetector: Sendable {
         coreRect: PixelRect,
         profile: MaterialProfile,
         settings: RetouchSettings,
-        retainProtectionMaps: Bool
+        retainProtectionMaps: Bool,
+        highRecallMode: Bool,
+        maxProposalsPerTile: Int
     ) throws -> TileDetectionOutput {
         try Task.checkCancellation()
 
@@ -186,7 +355,7 @@ public enum DefectDetector: Sendable {
         let h = tileRect.height
         let count = w * h
 
-        let (luma, chroma) = MorphologyEngine.extractLuminanceAndChroma(from: buffer, rect: tileRect)
+        let (luma, chroma, labA, labB) = MorphologyEngine.extractLuminanceChromaAndLabAB(from: buffer, rect: tileRect)
 
         try Task.checkCancellation()
         let maps = ProtectionMaps.compute(
@@ -209,35 +378,113 @@ public enum DefectDetector: Sendable {
         let bgNoise = MorphologyEngine.erode(hfNoise, width: w, height: h, radius: 18, usePyramidForLargeRadii: false)
 
         try Task.checkCancellation()
+        let effectiveHairSens = highRecallMode ? max(0.72, min(1.0, settings.hairSensitivity + 0.12)) : settings.hairSensitivity
         let hair = HairDetector.detect(
             luma: analysisLuma,
             width: w,
             height: h,
             scales: [1.0, 2.0, 3.2],
-            sensitivity: settings.hairSensitivity,
-            localNoiseSigma: bgNoise
+            sensitivity: effectiveHairSens,
+            localNoiseSigma: bgNoise,
+            highRecall: highRecallMode
         )
 
         try Task.checkCancellation()
 
-        // Multi-scale White & Black Top-Hat on destriped luma for bright/dark dust
-        let wth4 = MorphologyEngine.whiteTopHat(analysisLuma, width: w, height: h, radius: 4, usePyramidForLargeRadii: false)
-        let wth10 = MorphologyEngine.whiteTopHat(analysisLuma, width: w, height: h, radius: 10, usePyramidForLargeRadii: false)
-        let wth18 = MorphologyEngine.whiteTopHat(analysisLuma, width: w, height: h, radius: 18, usePyramidForLargeRadii: false)
+        // Multi-scale White & Black Top-Hat on destriped luma for bright/dark dust (scoped to free temp buffers)
+        let down2x = highRecallMode ? MorphologyEngine.downsample2xMean(analysisLuma, width: w, height: h) : (data: [Float](), width: 0, height: 0)
+        let (wthMax, bthMax, wth4): ([Float], [Float], [Float]) = {
+            let w4 = MorphologyEngine.whiteTopHat(analysisLuma, width: w, height: h, radius: 4, usePyramidForLargeRadii: false)
+            let wth10 = MorphologyEngine.whiteTopHat(analysisLuma, width: w, height: h, radius: 10, usePyramidForLargeRadii: false)
+            let wth18 = MorphologyEngine.whiteTopHat(analysisLuma, width: w, height: h, radius: 18, usePyramidForLargeRadii: false)
 
-        let bth4 = MorphologyEngine.blackTopHat(analysisLuma, width: w, height: h, radius: 4, usePyramidForLargeRadii: false)
-        let bth10 = MorphologyEngine.blackTopHat(analysisLuma, width: w, height: h, radius: 10, usePyramidForLargeRadii: false)
-        let bth18 = MorphologyEngine.blackTopHat(analysisLuma, width: w, height: h, radius: 18, usePyramidForLargeRadii: false)
+            let bth4 = MorphologyEngine.blackTopHat(analysisLuma, width: w, height: h, radius: 4, usePyramidForLargeRadii: false)
+            let bth10 = MorphologyEngine.blackTopHat(analysisLuma, width: w, height: h, radius: 10, usePyramidForLargeRadii: false)
+            let bth18 = MorphologyEngine.blackTopHat(analysisLuma, width: w, height: h, radius: 18, usePyramidForLargeRadii: false)
 
-        var wthMax = [Float](repeating: 0, count: count)
-        var bthMax = [Float](repeating: 0, count: count)
-        for i in 0..<count {
-            wthMax[i] = max(wth4[i], max(wth10[i], wth18[i]))
-            bthMax[i] = max(bth4[i], max(bth10[i], bth18[i]))
-        }
+            var wm = [Float](repeating: 0, count: count)
+            var bm = [Float](repeating: 0, count: count)
+            if highRecallMode {
+                let wth26 = MorphologyEngine.whiteTopHat(analysisLuma, width: w, height: h, radius: 26, usePyramidForLargeRadii: false)
+                let bth26 = MorphologyEngine.blackTopHat(analysisLuma, width: w, height: h, radius: 26, usePyramidForLargeRadii: false)
+                for i in 0..<count {
+                    wm[i] = max(max(w4[i], wth10[i]), max(wth18[i], wth26[i]))
+                    bm[i] = max(max(bth4[i], bth10[i]), max(bth18[i], bth26[i]))
+                }
+            } else {
+                for i in 0..<count {
+                    wm[i] = max(w4[i], max(wth10[i], wth18[i]))
+                    bm[i] = max(bth4[i], max(bth10[i], bth18[i]))
+                }
+            }
+            return (wm, bm, highRecallMode ? [] : w4)
+        }()
 
-        let zWhite = robustZWithNoiseCap(wthMax, hfNoise: bgNoise, edgeShield: nil, width: w, height: h, windowRadius: 48, sigmaFloor: 0.0038)
-        let zBlack = robustZWithNoiseCap(bthMax, hfNoise: bgNoise, edgeShield: nil, width: w, height: h, windowRadius: 48, sigmaFloor: 0.0038)
+        let zWhite = robustZWithNoiseCap(
+            wthMax,
+            hfNoise: bgNoise,
+            edgeShield: nil,
+            width: w,
+            height: h,
+            windowRadius: 48,
+            sigmaFloor: 0.0038,
+            minNoiseCap: highRecallMode ? 0.0085 : nil
+        )
+        let zBlack = robustZWithNoiseCap(
+            bthMax,
+            hfNoise: bgNoise,
+            edgeShield: nil,
+            width: w,
+            height: h,
+            windowRadius: 48,
+            sigmaFloor: 0.0038,
+            minNoiseCap: highRecallMode ? 0.0085 : nil
+        )
+
+        // Opponent-chroma (CIE Lab a*, b*) local top-hat anomaly (2x downsampled for r=14, scoped to free temp buffers)
+        let (chromaAnomaly, chromaDomChannel, zChroma): ([Float], [UInt8], [Float]) = {
+            let wthA4 = MorphologyEngine.whiteTopHat(labA, width: w, height: h, radius: 4, usePyramidForLargeRadii: false)
+            let bthA4 = MorphologyEngine.blackTopHat(labA, width: w, height: h, radius: 4, usePyramidForLargeRadii: false)
+            let wthB4 = MorphologyEngine.whiteTopHat(labB, width: w, height: h, radius: 4, usePyramidForLargeRadii: false)
+            let bthB4 = MorphologyEngine.blackTopHat(labB, width: w, height: h, radius: 4, usePyramidForLargeRadii: false)
+
+            let dA = MorphologyEngine.downsample2xMean(labA, width: w, height: h)
+            let dB = MorphologyEngine.downsample2xMean(labB, width: w, height: h)
+            let wA14d = MorphologyEngine.whiteTopHat(dA.data, width: dA.width, height: dA.height, radius: 7, usePyramidForLargeRadii: false)
+            let bA14d = MorphologyEngine.blackTopHat(dA.data, width: dA.width, height: dA.height, radius: 7, usePyramidForLargeRadii: false)
+            let wB14d = MorphologyEngine.whiteTopHat(dB.data, width: dB.width, height: dB.height, radius: 7, usePyramidForLargeRadii: false)
+            let bB14d = MorphologyEngine.blackTopHat(dB.data, width: dB.width, height: dB.height, radius: 7, usePyramidForLargeRadii: false)
+
+            var cAnom = [Float](repeating: 0, count: count)
+            var cDom = [UInt8](repeating: 0, count: count)
+            let dw = dA.width
+            let dh = dA.height
+            for y in 0..<h {
+                let dy = min(y >> 1, dh - 1)
+                let dRow = dy * dw
+                let row = y * w
+                for x in 0..<w {
+                    let i = row + x
+                    let di = dRow + min(x >> 1, dw - 1)
+                    let pa = max(wthA4[i], wA14d[di])
+                    let na = max(bthA4[i], bA14d[di])
+                    let pb = max(wthB4[i], wB14d[di])
+                    let nb = max(bthB4[i], bB14d[di])
+                    let ma = max(pa, na)
+                    let mb = max(pb, nb)
+                    cAnom[i] = hypot(ma, mb)
+                    if ma >= mb {
+                        cDom[i] = (pa >= na) ? 0 : 1
+                    } else {
+                        cDom[i] = (pb >= nb) ? 2 : 3
+                    }
+                }
+            }
+            let chromaHf = HairDetector.estimateHighFreqNoise(luma: cAnom, width: w, height: h)
+            let chromaBgNoise = MorphologyEngine.erode(chromaHf, width: w, height: h, radius: 18, usePyramidForLargeRadii: false)
+            let zC = robustZWithNoiseCap(cAnom, hfNoise: chromaBgNoise, edgeShield: nil, width: w, height: h, windowRadius: 48, sigmaFloor: 0.012)
+            return (cAnom, cDom, zC)
+        }()
 
         let zDir: [Float]
         if settings.preservePeriodicRidges {
@@ -291,8 +538,22 @@ public enum DefectDetector: Sendable {
         var pixelContrast = [Float](repeating: 0, count: coreCount)
 
         let sens = min(max(settings.sensitivity, 0.0), 1.0)
-        let zDustThresh = max(2.2, settings.minContrastSigma * (1.25 - 0.45 * sens))
-        let zSmudgeThresh = max(2.3, settings.minContrastSigma * (1.05 - 0.45 * settings.smudgeSensitivity))
+        let zDustThresh: Float = highRecallMode
+            ? min(2.45, max(1.90, settings.minContrastSigma * (0.95 - 0.38 * sens)))
+            : max(2.2, settings.minContrastSigma * (1.25 - 0.45 * sens))
+        let zSmudgeThresh: Float = highRecallMode
+            ? min(2.45, max(1.90, settings.minContrastSigma * (0.85 - 0.38 * settings.smudgeSensitivity)))
+            : max(2.3, settings.minContrastSigma * (1.05 - 0.45 * settings.smudgeSensitivity))
+        let zChromaThresh: Float = highRecallMode
+            ? max(2.1, zDustThresh)
+            : max(3.0, zDustThresh + 0.5)
+        let edgeGate: Float = highRecallMode ? 0.68 : 0.42
+        let textGate: Float = highRecallMode ? 0.88 : 0.42
+        let hardEdgeGate: Float = highRecallMode ? 0.82 : 0.65
+        let hairEdgeGate: Float = highRecallMode ? 0.45 : 0.24
+        let hairShieldGate: Float = highRecallMode ? 0.52 : 0.30
+        let hairTextGate: Float = highRecallMode ? 0.85 : 0.65
+        let dustScales: [Float] = highRecallMode ? [5.0, 11.0, 19.0, 28.0, 38.0, 48.0] : [5.0, 11.0, 19.0, 28.0, 38.0]
         let hasDir = !zDir.isEmpty
         let hasSmudge = !zSmudge.isEmpty
 
@@ -312,34 +573,47 @@ public enum DefectDetector: Sendable {
                 let texStrength = maps.textureShield[tIdx]
 
                 // Common hard shield reject for structural edges/bevels on dust & smudges
-                if edgePen >= 0.65 {
+                if edgePen >= hardEdgeGate {
                     continue
                 }
 
                 let texSuppression = settings.preservePeriodicRidges
                     ? texStrength * settings.ridgeSuppressionStrength
                     : 0.0
-                let minDustAmp: Float = 0.014 + 0.016 * texSuppression
+                let baseDustAmp: Float = highRecallMode
+                    ? (analysisLuma[tIdx] < 0.14 ? 0.0065 : 0.009)
+                    : 0.014
+                let texDustSlope: Float = highRecallMode ? 0.005 : 0.016
+                let minDustAmp: Float = baseDustAmp + texDustSlope * texSuppression
+                let minChromaAmp: Float = (highRecallMode ? 0.038 : 0.055) + 0.018 * texSuppression
+
+                // Near strong text/bevel zones in highRecallMode, require crisp SNR/contrast so markings/bevels don't bridge,
+                // while allowing embossed low-contrast darkDust near text/logos (`textPen >= 0.52 && edgePen < 0.48`).
+                let inShieldZone = highRecallMode && (textPen >= 0.52 || edgePen >= 0.48)
+                let localZDust = inShieldZone ? max(zDustThresh, 2.40) : zDustThresh
+                let localAmpDust = inShieldZone ? max(minDustAmp, 0.018) : minDustAmp
+                let localZDarkDust = (highRecallMode && textPen >= 0.52 && edgePen < 0.48) ? max(zDustThresh, 2.25) : localZDust
+                let localAmpDarkDust = (highRecallMode && textPen >= 0.52 && edgePen < 0.48) ? max(minDustAmp, 0.012) : localAmpDust
 
                 var role: UInt8 = 0
                 var zBest: Float = 0
                 var cBest: Float = 0
 
-                // Bright dust (verified against 4-axis ramp-invariant baseline to reject opposite-polarity halos).
-                // Smooth optical highlights are blocked by specularShield; only crisp high-freq bright dust
-                // particles (wth4 >= 0.065) can bypass specular halo shielding.
-                let specBlockedBright = (specPen >= 0.30 || (maps.specularShield[tIdx] >= 0.55 && settings.specularHighlightProtection >= 0.30))
+                // Bright dust (verified against 4-axis ramp-invariant baseline)
+                let specBlockedBright = !highRecallMode
+                    && (specPen >= 0.30 || (maps.specularShield[tIdx] >= 0.55 && settings.specularHighlightProtection >= 0.30))
                     && wth4[tIdx] < 0.065
-                if edgePen < 0.42
-                    && textPen < 0.42
-                    && zWhite[tIdx] >= zDustThresh
-                    && wthMax[tIdx] >= minDustAmp
+                if edgePen < edgeGate
+                    && textPen < textGate
                     && !specBlockedBright
+                    && zWhite[tIdx] >= localZDust
+                    && wthMax[tIdx] >= localAmpDust
                     && passesSymmetricBaselineCheck(
                         luma: analysisLuma, width: w, height: h,
                         x: tx, y: ty, isBright: true,
-                        scales: [5.0, 11.0, 19.0, 28.0, 38.0],
-                        minContrast: minDustAmp * 0.55
+                        scales: dustScales,
+                        minContrast: localAmpDust * 0.55,
+                        minRequiredAxes: 3
                     )
                 {
                     role |= 1
@@ -348,15 +622,16 @@ public enum DefectDetector: Sendable {
                 }
 
                 // Dark dust (never suppressed by specular highlight shield)
-                if edgePen < 0.42
-                    && textPen < 0.42
-                    && zBlack[tIdx] >= zDustThresh
-                    && bthMax[tIdx] >= minDustAmp
+                if edgePen < edgeGate
+                    && textPen < textGate
+                    && zBlack[tIdx] >= localZDarkDust
+                    && bthMax[tIdx] >= localAmpDarkDust
                     && passesSymmetricBaselineCheck(
                         luma: analysisLuma, width: w, height: h,
                         x: tx, y: ty, isBright: false,
-                        scales: [5.0, 11.0, 19.0, 28.0, 38.0],
-                        minContrast: minDustAmp * 0.55
+                        scales: dustScales,
+                        minContrast: localAmpDarkDust * 0.55,
+                        minRequiredAxes: 3
                     )
                 {
                     role |= 2
@@ -369,11 +644,35 @@ public enum DefectDetector: Sendable {
                     cBest = max(cBest, darkContrast)
                 }
 
-                // Curvilinear hair/lint (bilateral symmetry already rejects step edges; block edge/bevel shoulders and dense text cores)
+                // Opponent-chroma anomaly cue for colored lint/fibers matching background luminance
+                if role == 0
+                    && edgePen < edgeGate
+                    && textPen < textGate
+                    && specPen < 0.40
+                    && zChroma[tIdx] >= zChromaThresh
+                    && chromaAnomaly[tIdx] >= minChromaAmp
+                {
+                    let dom = chromaDomChannel[tIdx]
+                    let domField = (dom <= 1) ? labA : labB
+                    let domPos = (dom == 0 || dom == 2)
+                    if passesSymmetricBaselineCheck(
+                        luma: domField, width: w, height: h,
+                        x: tx, y: ty, isBright: domPos,
+                        scales: [5.0, 11.0, 19.0, 28.0],
+                        minContrast: minChromaAmp * 0.45,
+                        minRequiredAxes: 3
+                    ) {
+                        role |= (analysisLuma[tIdx] >= 0.5 ? 2 : 1)
+                        zBest = max(zBest, zChroma[tIdx])
+                        cBest = max(cBest, chromaAnomaly[tIdx] * 0.65)
+                    }
+                }
+
+                // Curvilinear hair/lint
                 let isBrightHair = hair.brightHairMask[tx, ty]
                 let isDarkHair = hair.darkHairMask[tx, ty]
-                if (isBrightHair || isDarkHair) && edgePen < 0.24 && maps.edgeShield[tIdx] < 0.30 && textPen < 0.65 {
-                    let alignedWithTex = settings.preservePeriodicRidges
+                if (isBrightHair || isDarkHair) && edgePen < hairEdgeGate && maps.edgeShield[tIdx] < hairShieldGate && textPen < hairTextGate {
+                    let alignedWithTex = !highRecallMode && settings.preservePeriodicRidges
                         && maps.isAlignedWithTexture(
                             tx: hair.orientationX[tIdx],
                             ty: hair.orientationY[tIdx],
@@ -381,7 +680,7 @@ public enum DefectDetector: Sendable {
                             toleranceDegrees: 15.0,
                             minTextureShield: 0.35
                         )
-                    let alignedWithBevel = settings.edgeProtectionStrength >= 0.25
+                    let alignedWithBevel = !highRecallMode && settings.edgeProtectionStrength >= 0.25
                         && maps.isAlignedWithEdge(
                             tx: hair.orientationX[tIdx],
                             ty: hair.orientationY[tIdx],
@@ -389,7 +688,7 @@ public enum DefectDetector: Sendable {
                             toleranceDegrees: 32.0,
                             minEdgeBand: 0.15
                         )
-                    let hairSpecBlocked = isBrightHair && !isDarkHair && specPen >= 0.45
+                    let hairSpecBlocked = !highRecallMode && isBrightHair && !isDarkHair && specPen >= 0.45
                     if !alignedWithTex && !alignedWithBevel && !hairSpecBlocked {
                         role |= 4
                         role |= (isBrightHair ? 1 : 2)
@@ -399,25 +698,26 @@ public enum DefectDetector: Sendable {
                     }
                 }
 
-                // Semi-transparent smudge (never bridge across multi-stroke text/barcode blocks or specular/shadow cavities)
-                let smudgeMinAmp = 0.013 + 0.010 * texSuppression
+                // Semi-transparent smudge (always guard bevels, glare, and text blocks so r=32 top-hat never bridges)
+                let smudgeMinAmp = (highRecallMode ? 0.010 : 0.013) + 0.010 * texSuppression
                 if hasSmudge
-                    && edgePen < 0.42
-                    && maps.edgeBand16[tIdx] < 0.35
+                    && edgePen < (highRecallMode ? 0.50 : edgeGate)
+                    && maps.edgeBand16[tIdx] < (highRecallMode ? 0.45 : 0.35)
                     && zSmudge[tIdx] >= zSmudgeThresh
                     && smudgeResp[tIdx] >= smudgeMinAmp
                     && smudgeResp[tIdx] <= 0.25
-                    && specPen < 0.22
-                    && maps.specularShield[tIdx] < 0.22
-                    && textPen < 0.35
-                    && smudgeTextZone[tIdx] < 0.35
+                    && specPen < (highRecallMode ? 0.30 : 0.22)
+                    && maps.specularShield[tIdx] < (highRecallMode ? 0.30 : 0.22)
+                    && textPen < (highRecallMode ? 0.50 : 0.35)
+                    && smudgeTextZone[tIdx] < (highRecallMode ? 0.50 : 0.35)
                 {
                     let smudgeBright = smudgeBrightMap[tIdx]
                     if passesSymmetricBaselineCheck(
                         luma: analysisLuma, width: w, height: h,
                         x: tx, y: ty, isBright: smudgeBright,
                         scales: [22.0, 34.0, 48.0],
-                        minContrast: smudgeMinAmp * 0.55
+                        minContrast: smudgeMinAmp * 0.55,
+                        minRequiredAxes: 3
                     ) {
                         role |= 8
                         role |= (smudgeBright ? 1 : 2)
@@ -450,7 +750,7 @@ public enum DefectDetector: Sendable {
         while dHead < dustQueue.count {
             let entry = dustQueue[dHead]
             dHead += 1
-            guard entry.dist < 18 else { continue }
+            guard entry.dist < (highRecallMode ? 14 : 18) else { continue }
             let cIdx = entry.idx
             let cx = cIdx % cw
             let cy = cIdx / cw
@@ -471,21 +771,25 @@ public enum DefectDetector: Sendable {
                     let tIdx = ty * w + tx
                     let edgePen = maps.edgeShield[tIdx] * settings.edgeProtectionStrength
                     let textPen = maps.textShield[tIdx]
-                    guard edgePen < 0.36 && textPen < 0.42 else { continue }
+                    let growEdgeGate: Float = highRecallMode ? 0.46 : 0.36
+                    let growTextGate: Float = highRecallMode ? 0.52 : 0.42
+                    guard edgePen < growEdgeGate && textPen < growTextGate else { continue }
                     let texStrength = maps.textureShield[tIdx]
                     let texSupp = settings.preservePeriodicRidges ? texStrength * settings.ridgeSuppressionStrength : 0.0
-                    let minAmp: Float = 0.014 + 0.016 * texSupp
+                    let minAmp: Float = (highRecallMode ? 0.012 : 0.014) + (highRecallMode ? 0.008 : 0.016) * texSupp
+                    let growZThresh: Float = highRecallMode ? max(2.15, zDustThresh) : zDustThresh
                     let specPen = maps.specularShield[tIdx] * settings.specularHighlightProtection
-                    let specBlocked = (specPen >= 0.30 || (maps.specularShield[tIdx] >= 0.55 && settings.specularHighlightProtection >= 0.30))
+                    let specBlocked = !highRecallMode
+                        && (specPen >= 0.30 || (maps.specularShield[tIdx] >= 0.55 && settings.specularHighlightProtection >= 0.30))
                         && wth4[tIdx] < 0.065
 
-                    if wantBright && !specBlocked && zWhite[tIdx] >= zDustThresh && wthMax[tIdx] >= minAmp {
+                    if wantBright && !specBlocked && zWhite[tIdx] >= growZThresh && wthMax[tIdx] >= minAmp {
                         fgMask.set(nx, ny, true)
                         pixelRole[nCore] = 1
                         pixelZ[nCore] = zWhite[tIdx]
                         pixelContrast[nCore] = wthMax[tIdx]
                         dustQueue.append((nCore, entry.dist + 1))
-                    } else if wantDark && zBlack[tIdx] >= zDustThresh && bthMax[tIdx] >= minAmp {
+                    } else if wantDark && zBlack[tIdx] >= growZThresh && bthMax[tIdx] >= minAmp {
                         fgMask.set(nx, ny, true)
                         pixelRole[nCore] = 2
                         pixelZ[nCore] = zBlack[tIdx]
@@ -498,6 +802,8 @@ public enum DefectDetector: Sendable {
 
         // Contrast-gated 1-pixel rim recovery so soft anti-aliased defect borders aren't clipped
         let seedRole = pixelRole
+        let rimEdgeGate: Float = highRecallMode ? 0.55 : 0.42
+        let rimTextGate: Float = highRecallMode ? 0.60 : 0.42
         for cy in 1..<(ch - 1) {
             let ty = coreLocalY0 + cy
             let tileRow = ty * w
@@ -509,7 +815,7 @@ public enum DefectDetector: Sendable {
                 let tIdx = tileRow + tx
                 let edgePen = maps.edgeShield[tIdx] * settings.edgeProtectionStrength
                 let textPen = maps.textShield[tIdx]
-                guard textPen < 0.42 && edgePen < 0.42 else { continue }
+                guard textPen < rimTextGate && edgePen < rimEdgeGate else { continue }
 
                 var neighborRole: UInt8 = 0
                 for dy in -1...1 {
@@ -548,6 +854,187 @@ public enum DefectDetector: Sendable {
                         pixelRole[cIdx] = neighborRole
                         pixelZ[cIdx] = zMax
                         pixelContrast[cIdx] = amp
+                    }
+                }
+            }
+        }
+
+        // Pass B (High-Recall mode only): 2x-downsampled coarse smoothed-luma (sigma = 1.1 @ 2x, r = 6, 12)
+        // rescuing >= 24 px dust on 2D knurled weave / defocused optical blur at 4x speed/memory
+        // without smearing Pass A sharp specks (enforced via a 4 px moat around all Pass A pixels).
+        if highRecallMode, down2x.width >= 8, down2x.height >= 8 {
+            try Task.checkCancellation()
+            let dw = down2x.width
+            let dh = down2x.height
+            let dCount = dw * dh
+            let coarseLuma = MorphologyEngine.gaussianBlur(down2x.data, width: dw, height: dh, sigma: 1.1)
+            let hfCoarse = HairDetector.estimateHighFreqNoise(luma: coarseLuma, width: dw, height: dh)
+            let bgCoarse = MorphologyEngine.erode(hfCoarse, width: dw, height: dh, radius: 9, usePyramidForLargeRadii: false)
+            let wc6 = MorphologyEngine.whiteTopHat(coarseLuma, width: dw, height: dh, radius: 6, usePyramidForLargeRadii: false)
+            let wc12 = MorphologyEngine.whiteTopHat(coarseLuma, width: dw, height: dh, radius: 12, usePyramidForLargeRadii: false)
+            let bc6 = MorphologyEngine.blackTopHat(coarseLuma, width: dw, height: dh, radius: 6, usePyramidForLargeRadii: false)
+            let bc12 = MorphologyEngine.blackTopHat(coarseLuma, width: dw, height: dh, radius: 12, usePyramidForLargeRadii: false)
+
+            var wthCoarse = [Float](repeating: 0, count: dCount)
+            var bthCoarse = [Float](repeating: 0, count: dCount)
+            for i in 0..<dCount {
+                wthCoarse[i] = max(wc6[i], wc12[i])
+                bthCoarse[i] = max(bc6[i], bc12[i])
+            }
+            let zWC = robustZWithNoiseCap(wthCoarse, hfNoise: bgCoarse, edgeShield: nil, width: dw, height: dh, windowRadius: 24, sigmaFloor: 0.0030, minNoiseCap: 0.0050)
+            let zBC = robustZWithNoiseCap(bthCoarse, hfNoise: bgCoarse, edgeShield: nil, width: dw, height: dh, windowRadius: 24, sigmaFloor: 0.0030, minNoiseCap: 0.0050)
+
+            var passAMoat = [Bool](repeating: false, count: coreCount)
+            for cy in 0..<ch {
+                let row = cy * cw
+                for cx in 0..<cw where pixelRole[row + cx] != 0 {
+                    let y0 = max(0, cy - 4), y1 = min(ch - 1, cy + 4)
+                    let x0 = max(0, cx - 4), x1 = min(cw - 1, cx + 4)
+                    for ny in y0...y1 {
+                        let nRow = ny * cw
+                        for nx in x0...x1 {
+                            passAMoat[nRow + nx] = true
+                        }
+                    }
+                }
+            }
+
+            var coarseRole = [UInt8](repeating: 0, count: coreCount)
+            var coarseZ = [Float](repeating: 0, count: coreCount)
+            var coarseAmp = [Float](repeating: 0, count: coreCount)
+            var coarseQueue: [(idx: Int, dist: Int)] = []
+            coarseQueue.reserveCapacity(512)
+
+            for cy in 0..<ch {
+                let ty = coreLocalY0 + cy
+                let dy2 = min(ty >> 1, dh - 1)
+                let tileRow = ty * w
+                let dRow = dy2 * dw
+                let coreRow = cy * cw
+                for cx in 0..<cw {
+                    let cIdx = coreRow + cx
+                    guard !passAMoat[cIdx] else { continue }
+                    let tx = coreLocalX0 + cx
+                    let tIdx = tileRow + tx
+                    let edgePen = maps.edgeShield[tIdx] * settings.edgeProtectionStrength
+                    let textPen = maps.textShield[tIdx]
+                    guard edgePen < 0.50 && textPen < 0.55 else { continue }
+
+                    let dx2 = min(tx >> 1, dw - 1)
+                    let dIdx = dRow + dx2
+                    var roleC: UInt8 = 0
+                    var zC: Float = 0
+                    var aC: Float = 0
+                    if zWC[dIdx] >= 2.55 && wthCoarse[dIdx] >= 0.014
+                        && passesSymmetricBaselineCheck(
+                            luma: coarseLuma, width: dw, height: dh,
+                            x: dx2, y: dy2, isBright: true,
+                            scales: [5.0, 9.0, 14.0, 19.0],
+                            minContrast: 0.010,
+                            minRequiredAxes: 3
+                        )
+                    {
+                        roleC = 1
+                        zC = zWC[dIdx]
+                        aC = wthCoarse[dIdx]
+                    } else if zBC[dIdx] >= 2.55 && bthCoarse[dIdx] >= 0.014
+                        && passesSymmetricBaselineCheck(
+                            luma: coarseLuma, width: dw, height: dh,
+                            x: dx2, y: dy2, isBright: false,
+                            scales: [5.0, 9.0, 14.0, 19.0],
+                            minContrast: 0.010,
+                            minRequiredAxes: 3
+                        )
+                    {
+                        roleC = 2
+                        zC = zBC[dIdx]
+                        aC = bthCoarse[dIdx]
+                    }
+
+                    if roleC != 0 {
+                        coarseRole[cIdx] = roleC
+                        coarseZ[cIdx] = zC
+                        coarseAmp[cIdx] = aC
+                        coarseQueue.append((cIdx, 0))
+                    }
+                }
+            }
+
+            var cHead = 0
+            while cHead < coarseQueue.count {
+                let entry = coarseQueue[cHead]
+                cHead += 1
+                guard entry.dist < 22 else { continue }
+                let cIdx = entry.idx
+                let cx = cIdx % cw
+                let cy = cIdx / cw
+                let sRole = coarseRole[cIdx]
+                for dy in -1...1 {
+                    let ny = cy + dy
+                    guard ny >= 0, ny < ch else { continue }
+                    for dx in -1...1 where (dx != 0 || dy != 0) {
+                        let nx = cx + dx
+                        guard nx >= 0, nx < cw else { continue }
+                        let nCore = ny * cw + nx
+                        guard !passAMoat[nCore], coarseRole[nCore] == 0 else { continue }
+                        let tx = coreLocalX0 + nx
+                        let ty = coreLocalY0 + ny
+                        let tIdx = ty * w + tx
+                        let edgePen = maps.edgeShield[tIdx] * settings.edgeProtectionStrength
+                        let textPen = maps.textShield[tIdx]
+                        guard edgePen < 0.48 && textPen < 0.52 else { continue }
+                        let dIdx = min(ty >> 1, dh - 1) * dw + min(tx >> 1, dw - 1)
+                        if sRole == 1 && zWC[dIdx] >= 2.10 && wthCoarse[dIdx] >= 0.011 {
+                            coarseRole[nCore] = 1
+                            coarseZ[nCore] = zWC[dIdx]
+                            coarseAmp[nCore] = wthCoarse[dIdx]
+                            coarseQueue.append((nCore, entry.dist + 1))
+                        } else if sRole == 2 && zBC[dIdx] >= 2.10 && bthCoarse[dIdx] >= 0.011 {
+                            coarseRole[nCore] = 2
+                            coarseZ[nCore] = zBC[dIdx]
+                            coarseAmp[nCore] = bthCoarse[dIdx]
+                            coarseQueue.append((nCore, entry.dist + 1))
+                        }
+                    }
+                }
+            }
+
+            // Commit only Pass B components with area >= 24
+            var cVisited = [UInt8](repeating: 0, count: coreCount)
+            var cQueue = [Int]()
+            var cComp = [Int]()
+            for startIdx in 0..<coreCount where cVisited[startIdx] == 0 && coarseRole[startIdx] != 0 {
+                cVisited[startIdx] = 1
+                cQueue.removeAll(keepingCapacity: true)
+                cComp.removeAll(keepingCapacity: true)
+                cQueue.append(startIdx)
+                var qHead = 0
+                while qHead < cQueue.count {
+                    let cur = cQueue[qHead]
+                    qHead += 1
+                    cComp.append(cur)
+                    let cx = cur % cw
+                    let cy = cur / cw
+                    for dy in -1...1 {
+                        let ny = cy + dy
+                        guard ny >= 0, ny < ch else { continue }
+                        for dx in -1...1 where (dx != 0 || dy != 0) {
+                            let nx = cx + dx
+                            guard nx >= 0, nx < cw else { continue }
+                            let nIdx = ny * cw + nx
+                            if cVisited[nIdx] == 0 && coarseRole[nIdx] != 0 {
+                                cVisited[nIdx] = 1
+                                cQueue.append(nIdx)
+                            }
+                        }
+                    }
+                }
+                if cComp.count >= 24 && cComp.count <= settings.maxDefectArea {
+                    for p in cComp {
+                        fgMask.set(p % cw, p / cw, true)
+                        pixelRole[p] = coarseRole[p]
+                        pixelZ[p] = coarseZ[p]
+                        pixelContrast[p] = coarseAmp[p]
                     }
                 }
             }
@@ -604,6 +1091,9 @@ public enum DefectDetector: Sendable {
             var sumSpecular: Float = 0
             var sumCrossTex: Float = 0
             var sumRawContrast: Float = 0
+            var sumChromaContrast: Float = 0
+            var sumBilateralSym: Float = 0
+            var sumBgNoise: Float = 0
             var sumTexTanX: Float = 0
             var sumTexTanY: Float = 0
             var refTexTanX: Float = 0
@@ -644,6 +1134,22 @@ public enum DefectDetector: Sendable {
                 let tx = coreLocalX0 + cx
                 let ty = coreLocalY0 + cy
                 let tIdx = ty * w + tx
+                sumChromaContrast += chromaAnomaly[tIdx]
+                sumBgNoise += bgNoise[tIdx]
+                let isBrightSym = (role & 1) != 0 && (role & 2) == 0
+                let lumaSym = symmetricBaselineRatio(
+                    luma: analysisLuma, width: w, height: h,
+                    x: tx, y: ty, isBright: isBrightSym,
+                    scales: [5.0, 11.0, 19.0, 28.0]
+                )
+                let chromaSym: Float = chromaAnomaly[tIdx] >= 0.04
+                    ? symmetricBaselineRatio(
+                        luma: chromaAnomaly, width: w, height: h,
+                        x: tx, y: ty, isBright: true,
+                        scales: [5.0, 11.0, 19.0, 28.0]
+                    )
+                    : 0.0
+                sumBilateralSym += max(lumaSym, chromaSym)
                 sumEdge += maps.edgeShield[tIdx]
                 let eb16 = maps.edgeBand16[tIdx]
                 sumEdgeBand16 += eb16
@@ -734,16 +1240,92 @@ public enum DefectDetector: Sendable {
                 sumSpecular: sumSpecular,
                 sumCrossTexture: sumCrossTex,
                 sumRawContrast: sumRawContrast,
+                sumChromaContrast: sumChromaContrast,
+                sumBilateralSym: sumBilateralSym,
+                sumBgNoise: sumBgNoise,
                 sumTexTanX: sumTexTanX,
                 sumTexTanY: sumTexTanY,
                 touchesInternalSeam: touchesSeam
             ))
         }
 
+        if highRecallMode && candidates.count > maxProposalsPerTile {
+            candidates.sort { lhs, rhs in
+                if lhs.touchesInternalSeam != rhs.touchesInternalSeam {
+                    return lhs.touchesInternalSeam && !rhs.touchesInternalSeam
+                }
+                let pL = proposalProminence(lhs)
+                let pR = proposalProminence(rhs)
+                if abs(pL - pR) > 1e-5 { return pL > pR }
+                if lhs.bounds.y != rhs.bounds.y { return lhs.bounds.y < rhs.bounds.y }
+                return lhs.bounds.x < rhs.bounds.x
+            }
+            candidates.removeSubrange(maxProposalsPerTile..<candidates.count)
+        }
+
         return TileDetectionOutput(
             candidates: candidates,
             protectionMaps: retainProtectionMaps ? maps : nil
         )
+    }
+
+    @inline(__always)
+    private static func proposalProminence(_ c: TileCandidate) -> Float {
+        let fArea = Float(max(1, c.area))
+        let meanZ = c.sumZ / fArea
+        let meanChroma = c.sumChromaContrast / fArea
+        let meanText = c.sumText / fArea
+        let meanEdge = c.sumEdge / fArea
+        let shieldWeight = max(0.25, 1.0 - 0.50 * meanText - 0.40 * meanEdge)
+        return (meanZ * sqrt(Float(min(c.area, 400))) + meanChroma * 15.0 + c.maxZ * 0.5) * shieldWeight
+    }
+
+    @inline(__always)
+    private static func symmetricBaselineRatio(
+        luma: [Float],
+        width: Int,
+        height: Int,
+        x: Int,
+        y: Int,
+        isBright: Bool,
+        scales: [Float]
+    ) -> Float {
+        let center = luma[y * width + x]
+        let sign: Float = isBright ? 1.0 : -1.0
+        let fx = Float(x)
+        let fy = Float(y)
+        var bestRatio: Float = 0.0
+
+        for d in scales {
+            let diag = d * 0.70710677
+            @inline(__always)
+            func sample(_ sx: Float, _ sy: Float) -> Float {
+                let ix = min(max(Int(sx.rounded()), 0), width - 1)
+                let iy = min(max(Int(sy.rounded()), 0), height - 1)
+                return luma[iy * width + ix]
+            }
+            @inline(__always)
+            func axis(_ dx: Float, _ dy: Float) -> Float {
+                let dp = sign * (center - sample(fx + dx, fy + dy))
+                let dn = sign * (center - sample(fx - dx, fy - dy))
+                guard dp > 0.002 && dn > 0.002 else { return 0.0 }
+                return 0.5 * (dp + dn)
+            }
+            var c0 = axis(d, 0)
+            var c1 = axis(0, d)
+            var c2 = axis(diag, diag)
+            var c3 = axis(-diag, diag)
+            if c0 > c1 { swap(&c0, &c1) }
+            if c2 > c3 { swap(&c2, &c3) }
+            if c0 > c2 { swap(&c0, &c2) }
+            if c1 > c3 { swap(&c1, &c3) }
+            if c1 > c2 { swap(&c1, &c2) }
+            if c3 > 1e-5 {
+                let ratio = c1 / c3
+                if ratio > bestRatio { bestRatio = ratio }
+            }
+        }
+        return min(max(bestRatio, 0.0), 1.0)
     }
 
     /// 4-axis bipolar ramp-invariant contrast check.
@@ -758,7 +1340,8 @@ public enum DefectDetector: Sendable {
         y: Int,
         isBright: Bool,
         scales: [Float],
-        minContrast: Float
+        minContrast: Float,
+        minRequiredAxes: Int = 3
     ) -> Bool {
         let center = luma[y * width + x]
         let sign: Float = isBright ? 1.0 : -1.0
@@ -820,14 +1403,15 @@ public enum DefectDetector: Sendable {
             var c2 = axisScore(diag, diag)
             var c3 = axisScore(-diag, diag)
 
-            // Sort 4 floats in-place using a minimal sorting network to read 2nd smallest
+            // Sort 4 floats in-place using a minimal sorting network
             if c0 > c1 { swap(&c0, &c1) }
             if c2 > c3 { swap(&c2, &c3) }
             if c0 > c2 { swap(&c0, &c2) }
             if c1 > c3 { swap(&c1, &c3) }
             if c1 > c2 { swap(&c1, &c2) }
 
-            if c1 >= minContrast {
+            let axisVal = minRequiredAxes <= 2 ? c2 : c1
+            if axisVal >= minContrast {
                 return true
             }
         }
@@ -841,7 +1425,8 @@ public enum DefectDetector: Sendable {
         width: Int,
         height: Int,
         windowRadius: Int,
-        sigmaFloor: Float
+        sigmaFloor: Float,
+        minNoiseCap: Float? = nil
     ) -> [Float] {
         let count = width * height
         guard count > 0 else { return [] }
@@ -892,7 +1477,8 @@ public enum DefectDetector: Sendable {
                             for i in 0..<count {
                                 // Cap local MAD using high-frequency noise & local mean so isolated large specks
                                 // do not self-mask while repeating knurled/periodic textures retain full variance.
-                                let baseNoiseFloor: Float = (windowRadius <= 48 && hf[i] < 0.0012 && m[i] < 0.010) ? 0.006 : 0.014
+                                let defaultFloor: Float = (windowRadius <= 48 && hf[i] < 0.0012 && m[i] < 0.010) ? 0.006 : 0.014
+                                let baseNoiseFloor: Float = minNoiseCap ?? defaultFloor
                                 let noiseCap = max(baseNoiseFloor, max(2.4 * hf[i], 0.95 * m[i]))
                                 let localSig = min(s[i], noiseCap)
                                 let denom = localSig > floorVal ? localSig : floorVal
@@ -996,6 +1582,9 @@ public enum DefectDetector: Sendable {
             var sumSpecular: Float = 0
             var sumCrossTex: Float = 0
             var sumRawContrast: Float = 0
+            var sumChromaContrast: Float = 0
+            var sumBilateralSym: Float = 0
+            var sumBgNoise: Float = 0
             var sumTexTanX: Float = 0
             var sumTexTanY: Float = 0
             var refTexTanX: Float = 0
@@ -1037,6 +1626,9 @@ public enum DefectDetector: Sendable {
                 sumSpecular += item.sumSpecular
                 sumCrossTex += item.sumCrossTexture
                 sumRawContrast += item.sumRawContrast
+                sumChromaContrast += item.sumChromaContrast
+                sumBilateralSym += item.sumBilateralSym
+                sumBgNoise += item.sumBgNoise
                 var ttx = item.sumTexTanX
                 var tty = item.sumTexTanY
                 let tMag = hypot(ttx, tty)
@@ -1073,6 +1665,9 @@ public enum DefectDetector: Sendable {
                 sumSpecular: sumSpecular,
                 sumCrossTexture: sumCrossTex,
                 sumRawContrast: sumRawContrast,
+                sumChromaContrast: sumChromaContrast,
+                sumBilateralSym: sumBilateralSym,
+                sumBgNoise: sumBgNoise,
                 sumTexTanX: sumTexTanX,
                 sumTexTanY: sumTexTanY,
                 touchesInternalSeam: false
@@ -1108,197 +1703,418 @@ public enum DefectDetector: Sendable {
 
     // MARK: - Geometry, Classification & Calibrated Confidence
 
-    private static func finalizeCandidates(
-        _ raw: [TileCandidate],
+    private struct EvaluatedProposal: Sendable {
+        let clampedBounds: PixelRect
+        let area: Int
+        let aspectRatio: Float
+        let meanZ: Float
+        let meanRawContrast: Float
+        let meanChromaContrast: Float
+        let meanTexture: Float
+        let texAlignDot: Float
+        let defectType: DefectType
+        let stage1Confidence: Float
+        let passesClassicalGuards: Bool
+        let features: [Float]
+        let recommendedAlgorithm: RestorationAlgorithm
+    }
+
+    private static func evaluateTileCandidate(
+        _ item: TileCandidate,
         imageWidth: Int,
         imageHeight: Int,
         settings: RetouchSettings
-    ) -> [DefectCandidate] {
-        var out: [DefectCandidate] = []
-        out.reserveCapacity(raw.count)
+    ) -> EvaluatedProposal {
+        let geom = measureShapeGeometry(mask: item.localMask, area: item.area)
+        let fArea = Float(max(1, item.area))
 
-        for item in raw {
-            guard item.area >= settings.minDefectArea && item.area <= settings.maxDefectArea else { continue }
+        let hairFrac = Float(item.hairVotes) / fArea
+        let smudgeFrac = Float(item.smudgeVotes) / fArea
+        let meanZ = item.sumZ / fArea
+        let meanEdge = item.sumEdge / fArea
+        let meanEdgeBand16 = item.sumEdgeBand16 / fArea
+        let meanText = item.sumText / fArea
+        let meanTexture = item.sumTexture / fArea
+        let meanSpecular = item.sumSpecular / fArea
+        let crossTexFrac = item.sumCrossTexture / fArea
+        let meanRawContrast = item.sumRawContrast / fArea
+        let meanChromaContrast = item.sumChromaContrast / fArea
+        let meanBilateralSym = item.sumBilateralSym / fArea
+        let meanBgNoise = item.sumBgNoise / fArea
 
-            let geom = measureShapeGeometry(mask: item.localMask, area: item.area)
-            let fArea = Float(max(1, item.area))
+        let texLen = hypot(item.sumTexTanX, item.sumTexTanY)
+        let texAlignDot: Float
+        if texLen > 1e-4 {
+            let ttx = item.sumTexTanX / texLen
+            let tty = item.sumTexTanY / texLen
+            texAlignDot = abs(geom.majorAxisX * ttx + geom.majorAxisY * tty)
+        } else {
+            texAlignDot = 0.0
+        }
 
-            let hairFrac = Float(item.hairVotes) / fArea
-            let smudgeFrac = Float(item.smudgeVotes) / fArea
-            let meanZ = item.sumZ / fArea
-            let meanEdge = item.sumEdge / fArea
-            let meanEdgeBand16 = item.sumEdgeBand16 / fArea
-            let meanText = item.sumText / fArea
-            let meanTexture = item.sumTexture / fArea
-            let meanSpecular = item.sumSpecular / fArea
-            let crossTexFrac = item.sumCrossTexture / fArea
-            let meanRawContrast = item.sumRawContrast / fArea
+        var passesClassical = true
 
-            // Reject elongated FDM ridge chips & brushed-metal striations aligned with periodic texture tangent
-            if settings.preservePeriodicRidges && meanTexture >= 0.28 {
-                let texLen = hypot(item.sumTexTanX, item.sumTexTanY)
-                if texLen > 1e-4 {
-                    let ttx = item.sumTexTanX / texLen
-                    let tty = item.sumTexTanY / texLen
-                    let alignDot = abs(geom.majorAxisX * ttx + geom.majorAxisY * tty)
-                    if geom.aspectRatio >= 2.0 && alignDot >= 0.927 && (hairFrac < 0.50 || item.area < 30 || meanRawContrast < 0.12) { // +-22 deg
-                        continue
+        if settings.preservePeriodicRidges && meanTexture >= 0.28 {
+            if texLen > 1e-4 && geom.aspectRatio >= 2.0 && texAlignDot >= 0.927
+                && (hairFrac < 0.50 || item.area < 30 || meanRawContrast < 0.12) {
+                passesClassical = false
+            }
+            if item.hairVotes == 0 && meanRawContrast < 0.048 && crossTexFrac < 0.15 && meanChromaContrast < 0.055 {
+                passesClassical = false
+            }
+            if meanTexture >= 0.35 && item.hairVotes == 0 && item.area <= 24 && meanRawContrast < 0.10 && meanChromaContrast < 0.055 {
+                passesClassical = false
+            }
+        }
+
+        let maxSpan = max(item.bounds.width, item.bounds.height)
+        let defectType: DefectType
+        if hairFrac >= 0.28 || (geom.aspectRatio >= 3.2 && geom.skeletonLength >= 12.0 && geom.meanWidth <= 7.5) {
+            defectType = .hairOrLint
+        } else if (smudgeFrac >= 0.55 && item.area >= 120) || (smudgeFrac >= 0.42 && item.area >= 250) {
+            if item.area > 4500 || meanRawContrast > 0.24 || (meanEdge >= 0.12 && geom.aspectRatio >= 2.5) {
+                passesClassical = false
+            }
+            defectType = .smudge
+        } else if item.brightVotes >= item.darkVotes {
+            defectType = .brightDust
+        } else {
+            defectType = .darkDust
+        }
+
+        if defectType == .hairOrLint && maxSpan < 10 {
+            if item.area < 14 && (meanText >= 0.08 || meanEdgeBand16 >= 0.30 || meanTexture >= 0.25) {
+                passesClassical = false
+            }
+            if item.area < 28 && meanEdgeBand16 >= 0.85 && meanTexture >= 0.75 {
+                passesClassical = false
+            }
+        }
+
+        if settings.edgeProtectionStrength >= 0.25 && meanEdgeBand16 >= 0.72 {
+            let edgeLen = hypot(item.sumEdgeTanX, item.sumEdgeTanY)
+            if edgeLen > 1e-4 {
+                let etx = item.sumEdgeTanX / edgeLen
+                let ety = item.sumEdgeTanY / edgeLen
+                let edgeAlignDot = abs(geom.majorAxisX * etx + geom.majorAxisY * ety)
+                if defectType != .hairOrLint || item.hairVotes == 0 {
+                    if geom.aspectRatio >= 2.6 && edgeAlignDot >= 0.94 {
+                        passesClassical = false
                     }
-                }
-                if item.hairVotes == 0 && meanRawContrast < 0.048 && crossTexFrac < 0.15 {
-                    continue
-                }
-                if meanTexture >= 0.35 && item.hairVotes == 0 && item.area <= 24 && meanRawContrast < 0.10 {
-                    continue
+                } else if meanEdgeBand16 >= 0.92 && geom.aspectRatio >= 2.5 && edgeAlignDot >= 0.97 && meanZ < 6.5 {
+                    passesClassical = false
                 }
             }
-
-            // Classify defect type from shape, skeleton length/width, and cue votes
-            let maxSpan = max(item.bounds.width, item.bounds.height)
-            let defectType: DefectType
-            if hairFrac >= 0.28 || (geom.aspectRatio >= 3.2 && geom.skeletonLength >= 12.0 && geom.meanWidth <= 7.5) {
-                defectType = .hairOrLint
-            } else if (smudgeFrac >= 0.55 && item.area >= 120) || (smudgeFrac >= 0.42 && item.area >= 250) {
-                // Reject structural recessed shadow cavities / broad lighting patches or elongated bevel ramps
-                if item.area > 4500 || meanRawContrast > 0.24 || (meanEdge >= 0.12 && geom.aspectRatio >= 2.5) {
-                    continue
-                }
-                defectType = .smudge
-            } else if item.brightVotes >= item.darkVotes {
-                defectType = .brightDust
-            } else {
-                defectType = .darkDust
+            if settings.preservePeriodicRidges && meanEdgeBand16 >= 0.75 && meanTexture >= 0.65 && item.hairVotes == 0 && meanRawContrast < 0.25 {
+                passesClassical = false
             }
-
-            // Reject tiny isolated hair-detector chips from text/barcode/ridge/bevel tips
-            if defectType == .hairOrLint && maxSpan < 10 {
-                if item.area < 14 && (meanText >= 0.08 || meanEdgeBand16 >= 0.30 || meanTexture >= 0.25) {
-                    continue
-                }
-                if item.area < 28 && meanEdgeBand16 >= 0.85 && meanTexture >= 0.75 {
-                    continue
-                }
+            if settings.preservePeriodicRidges && meanEdgeBand16 >= 0.85 && meanTexture >= 0.75 && hairFrac < 0.35 && meanRawContrast < 0.22 {
+                passesClassical = false
             }
+        }
 
-            // Reject product bevel rims & edge-parallel crease strips inside the 22px edge band
-            if settings.edgeProtectionStrength >= 0.25 && meanEdgeBand16 >= 0.72 {
+        // Classical alignment guards for hairs on periodic ridges or bevel edges (for pure-Swift fallback)
+        if defectType == .hairOrLint {
+            if settings.preservePeriodicRidges && meanTexture >= 0.35 && texAlignDot >= 0.966 {
+                passesClassical = false
+            }
+            if settings.edgeProtectionStrength >= 0.25 && meanEdgeBand16 >= 0.15 {
                 let edgeLen = hypot(item.sumEdgeTanX, item.sumEdgeTanY)
                 if edgeLen > 1e-4 {
                     let etx = item.sumEdgeTanX / edgeLen
                     let ety = item.sumEdgeTanY / edgeLen
                     let edgeAlignDot = abs(geom.majorAxisX * etx + geom.majorAxisY * ety)
-                    if defectType != .hairOrLint || item.hairVotes == 0 {
-                        if geom.aspectRatio >= 2.6 && edgeAlignDot >= 0.94 {
-                            continue
-                        }
-                    } else if meanEdgeBand16 >= 0.92 && geom.aspectRatio >= 2.5 && edgeAlignDot >= 0.97 && meanZ < 6.5 {
-                        continue
+                    if edgeAlignDot >= 0.848 {
+                        passesClassical = false
                     }
                 }
-                if settings.preservePeriodicRidges && meanEdgeBand16 >= 0.75 && meanTexture >= 0.65 && item.hairVotes == 0 && meanRawContrast < 0.25 {
-                    continue
-                }
-                if settings.preservePeriodicRidges && meanEdgeBand16 >= 0.85 && meanTexture >= 0.75 && hairFrac < 0.35 && meanRawContrast < 0.22 {
-                    continue
-                }
             }
+        } else if meanRawContrast < 0.014 && meanChromaContrast < 0.042 {
+            passesClassical = false
+        }
 
-            // Calibrated confidence in [0, 1] combining local SNR (with core-peak blend so rim recovery
-            // does not dilute small specks) and physical contrast prominence.
-            let effectiveZ = 0.72 * meanZ + 0.28 * min(item.maxZ, meanZ * 1.65)
-            let zDiff = effectiveZ - settings.minContrastSigma * 0.68
-            let snrScore = 1.0 / (1.0 + exp(-0.78 * zDiff))
-            let contrastBase: Float = 0.012
-            let contrastDenom: Float = defectType == .smudge ? 0.045 : 0.078
-            let contrastT = min(max((meanRawContrast - contrastBase) / contrastDenom, 0.0), 1.0)
-            let contrastSupport = contrastT * contrastT * (3.0 - 2.0 * contrastT)
-            let areaSupport: Float = item.area <= 3 ? 0.84 : (item.area <= 6 ? 0.94 : 1.0)
-            let hairBonus: Float = (defectType == .hairOrLint && geom.skeletonLength >= 18.0) ? 0.08 : 0.0
-            let smudgeBonus: Float = (defectType == .smudge && item.area >= 300) ? 0.07 : 0.0
+        let effectiveZ = 0.72 * meanZ + 0.28 * min(item.maxZ, meanZ * 1.65)
+        let zDiff = effectiveZ - settings.minContrastSigma * 0.68
+        let snrScore = 1.0 / (1.0 + exp(-0.78 * zDiff))
+        let contrastBase: Float = 0.012
+        let contrastDenom: Float = defectType == .smudge ? 0.045 : 0.078
+        let effectiveContrast = max(meanRawContrast, meanChromaContrast * 0.75)
+        let contrastT = min(max((effectiveContrast - contrastBase) / contrastDenom, 0.0), 1.0)
+        let contrastSupport = contrastT * contrastT * (3.0 - 2.0 * contrastT)
+        let areaSupport: Float = item.area <= 3 ? 0.84 : (item.area <= 6 ? 0.94 : 1.0)
+        let hairBonus: Float = (defectType == .hairOrLint && geom.skeletonLength >= 18.0) ? 0.08 : 0.0
+        let smudgeBonus: Float = (defectType == .smudge && item.area >= 300) ? 0.07 : 0.0
 
-            // Reject long structural perimeter/bevel/shadow frames (preserve strong cross-edge hairs up to 240px)
-            let verifiedCrossEdgeHair = defectType == .hairOrLint
-                && hairFrac >= 0.55
-                && meanEdge < 0.15
-                && meanEdgeBand16 < 0.65
-                && maxSpan < 250
-                && item.area < 1400
-            if !verifiedCrossEdgeHair
-                && ((maxSpan >= 250 && (item.area >= 1400 || geom.aspectRatio >= 3.8))
-                    || (maxSpan >= 190 && meanEdgeBand16 >= 0.30 && (item.area >= 1200 || geom.aspectRatio >= 3.8))) {
-                continue
-            }
+        let verifiedCrossEdgeHair = defectType == .hairOrLint
+            && hairFrac >= 0.55
+            && meanEdge < 0.15
+            && meanEdgeBand16 < 0.65
+            && maxSpan < 250
+            && item.area < 1400
+        if !verifiedCrossEdgeHair
+            && ((maxSpan >= 250 && (item.area >= 1400 || geom.aspectRatio >= 3.8))
+                || (maxSpan >= 190 && meanEdgeBand16 >= 0.30 && (item.area >= 1200 || geom.aspectRatio >= 3.8))) {
+            passesClassical = false
+        }
 
-            let exemptStrongCompactDust = defectType != .hairOrLint
-                && meanRawContrast >= 0.24
-                && geom.aspectRatio < 2.2
-                && meanEdge < 0.55
-            let applyEdgeCliff = (defectType != .hairOrLint || maxSpan >= 220)
-                && !exemptStrongCompactDust
-                && (meanEdge * settings.edgeProtectionStrength >= 0.24 && item.area >= 15)
-            let edgePenalty = 0.38 * meanEdge * settings.edgeProtectionStrength + (applyEdgeCliff ? 0.55 : 0.0)
-            let textPenalty = 0.65 * meanText
-            let rawSpecPenalty = (defectType == .darkDust)
-                ? 0.0
-                : 0.42 * meanSpecular * settings.specularHighlightProtection
-            let specPenalty = (defectType == .hairOrLint && meanZ >= 12.0) ? 0.35 * rawSpecPenalty : rawSpecPenalty
-            let texPenalty: Float
-            if settings.preservePeriodicRidges {
-                if defectType == .hairOrLint {
-                    texPenalty = 0.0 // already orientation-gated at pixel level
-                } else {
-                    let residualRescue = min(1.0, crossTexFrac * 2.0)
-                    let strongContrastRescue: Float = meanRawContrast >= 0.06 ? 0.80 : 0.0
-                    let rescue = max(residualRescue, strongContrastRescue)
-                    texPenalty = 0.28 * meanTexture * settings.ridgeSuppressionStrength * (1.0 - 0.90 * rescue)
-                }
-            } else {
+        let exemptStrongCompactDust = defectType != .hairOrLint
+            && meanRawContrast >= 0.24
+            && geom.aspectRatio < 2.2
+            && meanEdge < 0.55
+        let applyEdgeCliff = (defectType != .hairOrLint || maxSpan >= 220)
+            && !exemptStrongCompactDust
+            && (meanEdge * settings.edgeProtectionStrength >= 0.24 && item.area >= 15)
+        let edgePenalty = 0.38 * meanEdge * settings.edgeProtectionStrength + (applyEdgeCliff ? 0.55 : 0.0)
+        let textPenalty = 0.65 * meanText
+        let rawSpecPenalty = (defectType == .darkDust)
+            ? 0.0
+            : 0.42 * meanSpecular * settings.specularHighlightProtection
+        let specPenalty = (defectType == .hairOrLint && meanZ >= 12.0) ? 0.35 * rawSpecPenalty : rawSpecPenalty
+        let texPenalty: Float
+        if settings.preservePeriodicRidges {
+            if defectType == .hairOrLint {
                 texPenalty = 0.0
-            }
-
-            let rawConf = snrScore * (0.74 + 0.26 * contrastSupport) * areaSupport + hairBonus + smudgeBonus - edgePenalty - textPenalty - specPenalty - texPenalty
-            let confidence = min(max(rawConf, 0.0), 0.99)
-
-            // Suppress low-confidence background noise / shield clutter
-            let minConfFloor: Float = item.area <= 8 ? 0.66 : 0.52
-            guard confidence >= minConfFloor else { continue }
-
-            let tier: ConfidenceTier = confidence >= settings.confidenceAutoThreshold ? .confirmed : .uncertain
-
-            let recommended: RestorationAlgorithm
-            if settings.preferredAlgorithm != .adaptive {
-                recommended = settings.preferredAlgorithm
             } else {
-                switch defectType {
-                case .hairOrLint:
-                    recommended = .directional
-                case .smudge:
-                    recommended = .patchTexture
-                case .brightDust, .darkDust:
-                    if meanTexture > 0.42 && settings.preservePeriodicRidges {
-                        recommended = .directional
-                    } else if item.area <= 36 {
-                        recommended = .harmonic
-                    } else if item.area <= 600 {
-                        recommended = .telea
-                    } else {
-                        recommended = .patchTexture
-                    }
+                let residualRescue = min(1.0, crossTexFrac * 2.0)
+                let strongContrastRescue: Float = meanRawContrast >= 0.06 ? 0.80 : 0.0
+                let rescue = max(residualRescue, strongContrastRescue)
+                texPenalty = 0.28 * meanTexture * settings.ridgeSuppressionStrength * (1.0 - 0.90 * rescue)
+            }
+        } else {
+            texPenalty = 0.0
+        }
+
+        let rawConf = snrScore * (0.74 + 0.26 * contrastSupport) * areaSupport + hairBonus + smudgeBonus - edgePenalty - textPenalty - specPenalty - texPenalty
+        let stage1Confidence = min(max(rawConf, 0.0), 0.99)
+
+        let features = ProposalFeatureVector(
+            logArea: log1p(Float(item.area)) / 10.0,
+            aspectRatio: min(1.0, log1p(max(0.0, geom.aspectRatio - 1.0)) / 3.0),
+            circularity: min(max(geom.circularity, 0.0), 1.0),
+            skeletonLength: min(1.0, log1p(geom.skeletonLength) / 6.0),
+            meanWidth: min(1.0, geom.meanWidth / 32.0),
+            zScore: min(max(meanZ / 12.0, 0.0), 1.0),
+            rawContrast: min(max(meanRawContrast, 0.0), 1.0),
+            chromaContrast: min(max(meanChromaContrast, 0.0), 1.0),
+            bilateralSymmetry: min(max(meanBilateralSym, 0.0), 1.0),
+            edgeOverlap: min(max(meanEdge, 0.0), 1.0),
+            textOverlap: min(max(meanText, 0.0), 1.0),
+            textureCoherence: min(max(meanTexture, 0.0), 1.0),
+            textureAlignmentCos: min(max(texAlignDot, 0.0), 1.0),
+            specularOverlap: min(max(meanSpecular, 0.0), 1.0),
+            edgeBandOverlap: min(max(meanEdgeBand16, 0.0), 1.0),
+            localNoise: min(max(meanBgNoise / 0.05, 0.0), 1.0)
+        ).values
+
+        let recommended: RestorationAlgorithm = recommendedAlgorithm(
+            for: defectType,
+            area: item.area,
+            meanTexture: meanTexture,
+            settings: settings
+        )
+
+        return EvaluatedProposal(
+            clampedBounds: item.bounds.clamped(toWidth: imageWidth, height: imageHeight),
+            area: item.area,
+            aspectRatio: geom.aspectRatio,
+            meanZ: meanZ,
+            meanRawContrast: meanRawContrast,
+            meanChromaContrast: meanChromaContrast,
+            meanTexture: meanTexture,
+            texAlignDot: texAlignDot,
+            defectType: defectType,
+            stage1Confidence: stage1Confidence,
+            passesClassicalGuards: passesClassical,
+            features: features,
+            recommendedAlgorithm: recommended
+        )
+    }
+
+    private static func recommendedAlgorithm(
+        for defectType: DefectType,
+        area: Int,
+        meanTexture: Float,
+        settings: RetouchSettings
+    ) -> RestorationAlgorithm {
+        if settings.preferredAlgorithm != .adaptive {
+            return settings.preferredAlgorithm
+        }
+        switch defectType {
+        case .hairOrLint:
+            return .directional
+        case .smudge:
+            return .patchTexture
+        case .brightDust, .darkDust:
+            if meanTexture > 0.42 && settings.preservePeriodicRidges {
+                return .directional
+            } else if area <= 36 {
+                return .harmonic
+            } else if area <= 600 {
+                return .telea
+            } else {
+                return .patchTexture
+            }
+        }
+    }
+
+    private static func finalizeCandidates(
+        _ raw: [TileCandidate],
+        buffer: ImageBuffer16,
+        imageWidth: Int,
+        imageHeight: Int,
+        settings: RetouchSettings
+    ) -> [DefectCandidate] {
+        var validItems: [(item: TileCandidate, eval: EvaluatedProposal)] = []
+        validItems.reserveCapacity(raw.count)
+
+        for item in raw {
+            guard item.area >= settings.minDefectArea && item.area <= settings.maxDefectArea else { continue }
+            let eval = evaluateTileCandidate(item, imageWidth: imageWidth, imageHeight: imageHeight, settings: settings)
+            validItems.append((item, eval))
+        }
+
+        var out: [DefectCandidate] = []
+        out.reserveCapacity(validItems.count)
+
+        let useCoreML = settings.useANECascade && DustPatchClassifier.isCoreMLAvailable()
+
+        if useCoreML {
+            // Pre-prune obvious sub-floor periodic ridge clutter & deeply shielded junk before ANE patch extraction
+            var aneItems: [(item: TileCandidate, eval: EvaluatedProposal)] = []
+            aneItems.reserveCapacity(validItems.count)
+            for entry in validItems {
+                let e = entry.eval
+                if settings.preservePeriodicRidges
+                    && e.meanTexture >= 0.55
+                    && e.texAlignDot >= 0.965
+                    && entry.item.hairVotes == 0
+                    && e.meanRawContrast < 0.04
+                    && e.meanChromaContrast < 0.04
+                {
+                    continue
                 }
+                if e.stage1Confidence < 0.03 && e.meanChromaContrast < 0.035 {
+                    continue
+                }
+                aneItems.append(entry)
             }
 
-            out.append(DefectCandidate(
-                type: defectType,
-                confidence: confidence,
-                tier: tier,
-                bounds: item.bounds.clamped(toWidth: imageWidth, height: imageHeight),
-                area: item.area,
-                aspectRatio: geom.aspectRatio,
-                meanContrastSigma: meanZ,
-                recommendedAlgorithm: recommended,
-                isEnabled: true,
-                localMask: item.localMask
-            ))
+            final class BatchSlotBox: @unchecked Sendable {
+                var items: [ProposalDumpItem?]
+                init(count: Int) { self.items = [ProposalDumpItem?](repeating: nil, count: count) }
+            }
+
+            // Stream in batches of batchSize (32) so patch memory stays <= ~4 MB
+            let batchSize = DustPatchClassifier.batchSize
+            let itemsSlice = aneItems
+            var start = 0
+            while start < aneItems.count {
+                let batchStart = start
+                let end = min(batchStart + batchSize, aneItems.count)
+                let countInBatch = end - batchStart
+
+                let box = BatchSlotBox(count: countInBatch)
+                DispatchQueue.concurrentPerform(iterations: countInBatch) { offset in
+                    let idx = batchStart + offset
+                    let entry = itemsSlice[idx]
+                    let patch = DustPatchClassifier.extractDualScalePatch(
+                        from: buffer,
+                        bounds: entry.eval.clampedBounds,
+                        localMask: entry.item.localMask
+                    )
+                    box.items[offset] = ProposalDumpItem(
+                        candidateIndex: idx,
+                        bounds: entry.eval.clampedBounds,
+                        area: entry.eval.area,
+                        stage1Type: entry.eval.defectType,
+                        features: entry.eval.features,
+                        patch8x64x64: patch,
+                        stage1Confidence: entry.eval.stage1Confidence,
+                        stage1SemanticGuess: DustPatchClassifier.semanticClass(from: entry.eval.defectType)
+                    )
+                }
+                let batchProposals = box.items.compactMap { $0 }
+
+                let preds = DustPatchClassifier.shared.classify(proposals: batchProposals, settings: settings)
+                for (offset, pred) in preds.enumerated() {
+                    guard pred.isDefect else { continue }
+                    let entry = aneItems[start + offset]
+                    let finalType = pred.mappedDefectType ?? entry.eval.defectType
+                    let minConfFloor: Float = 0.48
+                    guard pred.confidence >= minConfFloor else { continue }
+
+                    let tier: ConfidenceTier = pred.confidence >= settings.confidenceAutoThreshold ? .confirmed : .uncertain
+                    let rec = recommendedAlgorithm(
+                        for: finalType,
+                        area: entry.eval.area,
+                        meanTexture: entry.eval.meanTexture,
+                        settings: settings
+                    )
+                    out.append(DefectCandidate(
+                        type: finalType,
+                        confidence: pred.confidence,
+                        tier: tier,
+                        bounds: entry.eval.clampedBounds,
+                        area: entry.eval.area,
+                        aspectRatio: entry.eval.aspectRatio,
+                        meanContrastSigma: entry.eval.meanZ,
+                        recommendedAlgorithm: rec,
+                        isEnabled: true,
+                        localMask: entry.item.localMask,
+                        semanticClass: pred.semanticClass,
+                        classifierScore: pred.usedCoreML ? pred.confidence : nil,
+                        chromaContrast: entry.eval.meanChromaContrast
+                    ))
+                }
+                start = end
+            }
+        } else {
+            for (idx, entry) in validItems.enumerated() {
+                guard entry.eval.passesClassicalGuards else { continue }
+                let finalConf: Float
+                let semClass: SemanticCandidateClass
+                if settings.useANECascade {
+                    let proposal = ProposalDumpItem(
+                        candidateIndex: idx,
+                        bounds: entry.eval.clampedBounds,
+                        area: entry.eval.area,
+                        stage1Type: entry.eval.defectType,
+                        features: entry.eval.features,
+                        patch8x64x64: [],
+                        stage1Confidence: entry.eval.stage1Confidence,
+                        stage1SemanticGuess: DustPatchClassifier.semanticClass(from: entry.eval.defectType)
+                    )
+                    let pred = DustPatchClassifier.fallbackClassify(proposal: proposal, settings: settings)
+                    guard pred.isDefect else { continue }
+                    finalConf = pred.confidence
+                    semClass = pred.semanticClass
+                } else {
+                    let chromaBoost: Float = entry.eval.meanChromaContrast >= 0.045
+                        ? min(0.18, (entry.eval.meanChromaContrast - 0.03) * 1.4)
+                        : 0.0
+                    finalConf = min(max(entry.eval.stage1Confidence + chromaBoost, 0.0), 0.99)
+                    let minConfFloor: Float = entry.eval.area <= 8 ? 0.66 : 0.52
+                    guard finalConf >= minConfFloor else { continue }
+                    semClass = DustPatchClassifier.semanticClass(from: entry.eval.defectType)
+                }
+
+                let tier: ConfidenceTier = finalConf >= settings.confidenceAutoThreshold ? .confirmed : .uncertain
+                out.append(DefectCandidate(
+                    type: entry.eval.defectType,
+                    confidence: finalConf,
+                    tier: tier,
+                    bounds: entry.eval.clampedBounds,
+                    area: entry.eval.area,
+                    aspectRatio: entry.eval.aspectRatio,
+                    meanContrastSigma: entry.eval.meanZ,
+                    recommendedAlgorithm: entry.eval.recommendedAlgorithm,
+                    isEnabled: true,
+                    localMask: entry.item.localMask,
+                    semanticClass: semClass,
+                    classifierScore: nil,
+                    chromaContrast: entry.eval.meanChromaContrast
+                ))
+            }
         }
 
         // Deterministic sort: highest confidence first, then top-left spatial order
@@ -1484,6 +2300,114 @@ public enum DefectDetector: Sendable {
         var count = 0
         for v in grid where v == 1 { count += 1 }
         return max(1, count)
+    }
+
+    private static func refineCandidatesWithHaloRefiner(
+        _ candidates: [DefectCandidate],
+        buffer: ImageBuffer16,
+        tileMaps: ProtectionMapSet?,
+        settings: RetouchSettings
+    ) throws -> [DefectCandidate] {
+        guard settings.haloRefinementStrength > 0.01, !candidates.isEmpty else {
+            return candidates
+        }
+
+        let w = buffer.width
+        let h = buffer.height
+        var allMask = BitMask(width: w, height: h)
+        for c in candidates where c.isEnabled {
+            allMask.union(c.localMask, offsetX: c.bounds.x, offsetY: c.bounds.y)
+        }
+
+        let hasFullMaps = tileMaps != nil && tileMaps!.width == w && tileMaps!.height == h
+        let pad = max(14, min(24, settings.roiPadding))
+
+        var refined: [DefectCandidate] = []
+        refined.reserveCapacity(candidates.count)
+
+        for var candidate in candidates {
+            try Task.checkCancellation()
+            let roiRect = candidate.bounds.expanded(by: pad, clampedToWidth: w, height: h)
+            guard !roiRect.isEmpty else {
+                refined.append(candidate)
+                continue
+            }
+
+            let roi = buffer.extractFloat32ROI(rect: roiRect)
+            var targetMask = [Bool](repeating: false, count: roiRect.area)
+            for ly in 0..<candidate.localMask.height {
+                let gy = candidate.bounds.y + ly
+                guard gy >= roiRect.y, gy < roiRect.maxY else { continue }
+                let ry = gy - roiRect.y
+                for lx in 0..<candidate.localMask.width where candidate.localMask[lx, ly] {
+                    let gx = candidate.bounds.x + lx
+                    guard gx >= roiRect.x, gx < roiRect.maxX else { continue }
+                    targetMask[ry * roiRect.width + (gx - roiRect.x)] = true
+                }
+            }
+
+            var otherMask = [Bool](repeating: false, count: roiRect.area)
+            for ry in 0..<roiRect.height {
+                let gy = roiRect.y + ry
+                let row = ry * roiRect.width
+                for rx in 0..<roiRect.width {
+                    let idx = row + rx
+                    if !targetMask[idx] && allMask[roiRect.x + rx, gy] {
+                        otherMask[idx] = true
+                    }
+                }
+            }
+
+            var localEdge: [Float]? = nil
+            var localText: [Float]? = nil
+            if hasFullMaps, let maps = tileMaps {
+                var eSlice = [Float](repeating: 0, count: roiRect.area)
+                var tSlice = [Float](repeating: 0, count: roiRect.area)
+                for ry in 0..<roiRect.height {
+                    let srcRow = (roiRect.y + ry) * w + roiRect.x
+                    let dstRow = ry * roiRect.width
+                    for rx in 0..<roiRect.width {
+                        eSlice[dstRow + rx] = maps.edgeShield[srcRow + rx]
+                        tSlice[dstRow + rx] = maps.textShield[srcRow + rx]
+                    }
+                }
+                localEdge = eSlice
+                localText = tSlice
+            }
+
+            let res = HaloRefiner.refineCandidateMask(
+                roi: roi,
+                targetMask: targetMask,
+                otherDefectsMask: otherMask,
+                edgeShield: localEdge,
+                textShield: localText,
+                haloRefinementStrength: settings.haloRefinementStrength,
+                featherRadius: 0.0,
+                settings: settings
+            )
+
+            if res.addedHaloPixelCount > 0, let tight = res.coreMask.boundingRect() {
+                var cropped = BitMask(width: tight.width, height: tight.height)
+                for y in 0..<tight.height {
+                    for x in 0..<tight.width where res.coreMask[tight.x + x, tight.y + y] {
+                        cropped.set(x, y, true)
+                    }
+                }
+                let newBounds = PixelRect(
+                    x: roiRect.x + tight.x,
+                    y: roiRect.y + tight.y,
+                    width: tight.width,
+                    height: tight.height
+                )
+                candidate.bounds = newBounds
+                candidate.localMask = cropped
+                candidate.area = cropped.setPixelCount
+            }
+
+            refined.append(candidate)
+        }
+
+        return refined
     }
 
     private static func buildResult(

@@ -1,0 +1,583 @@
+import Foundation
+
+/// Output of `HaloRefiner`, containing the refined core defect mask (including any
+/// optical PSF halo tail and opposite-polarity USM sharpening ring) plus raised-cosine feather alpha.
+public struct HaloRefinementResult: Sendable {
+    public let rect: PixelRect
+    /// Refined binary defect core mask in local `rect` coordinates (excluding outer feather band).
+    public let coreMask: BitMask
+    /// Bool array matching `coreMask` (`rect.area` elements) for direct use by inpainters.
+    public let coreBoolMask: [Bool]
+    /// Combined active mask (`coreMask` union pixels with `featherAlpha > 0`).
+    public let binaryMask: BitMask
+    /// Smooth raised-cosine Float32 alpha in [0, 1] (`1.0` inside `coreMask`, cosine falloff over `featherRadius`, `0.0` outside).
+    public let featherAlpha: [Float]
+    /// Background luminance MAD `sigma_bg` estimated from the clean annulus.
+    public let backgroundSigma: Float
+    /// Number of optical halo / USM ring pixels added beyond the input mask.
+    public let addedHaloPixelCount: Int
+
+    public init(
+        rect: PixelRect,
+        coreMask: BitMask,
+        coreBoolMask: [Bool],
+        binaryMask: BitMask,
+        featherAlpha: [Float],
+        backgroundSigma: Float,
+        addedHaloPixelCount: Int
+    ) {
+        self.rect = rect
+        self.coreMask = coreMask
+        self.coreBoolMask = coreBoolMask
+        self.binaryMask = binaryMask
+        self.featherAlpha = featherAlpha
+        self.backgroundSigma = backgroundSigma
+        self.addedHaloPixelCount = addedHaloPixelCount
+    }
+
+    public var processedROIMask: ProcessedROIMask {
+        ProcessedROIMask(rect: rect, binaryMask: binaryMask, featherAlpha: featherAlpha)
+    }
+}
+
+/// Refines a defect mask by fitting a clean-annulus local background plane `B(x, y)` and
+/// growing radially over Euclidean distance shells to capture optical Airy/Gaussian PSF halos
+/// and 1-2 px opposite-polarity USM sharpening rings while stopping at structural edges and text.
+public enum HaloRefiner: Sendable {
+
+    public static func refineCandidateMask(
+        roi: PlanarFloatROI,
+        candidate: DefectCandidate,
+        otherDefectsMask: [Bool]? = nil,
+        edgeShield: [Float]? = nil,
+        textShield: [Float]? = nil,
+        settings: RetouchSettings = RetouchSettings(),
+        featherRadiusOverride: Float? = nil
+    ) -> HaloRefinementResult {
+        let w = roi.rect.width
+        var targetMask = [Bool](repeating: false, count: roi.rect.area)
+        for ly in 0..<candidate.localMask.height {
+            let gy = candidate.bounds.y + ly
+            guard gy >= roi.rect.y, gy < roi.rect.maxY else { continue }
+            let ry = gy - roi.rect.y
+            for lx in 0..<candidate.localMask.width where candidate.localMask[lx, ly] {
+                let gx = candidate.bounds.x + lx
+                guard gx >= roi.rect.x, gx < roi.rect.maxX else { continue }
+                targetMask[ry * w + (gx - roi.rect.x)] = true
+            }
+        }
+        return refineCandidateMask(
+            roi: roi,
+            targetMask: targetMask,
+            otherDefectsMask: otherDefectsMask,
+            edgeShield: edgeShield,
+            textShield: textShield,
+            haloRefinementStrength: settings.haloRefinementStrength,
+            featherRadius: featherRadiusOverride ?? settings.featherRadius,
+            settings: settings
+        )
+    }
+
+    public static func refineCandidateMask(
+        roi: PlanarFloatROI,
+        targetMask: [Bool],
+        otherDefectsMask: [Bool]? = nil,
+        edgeShield: [Float]? = nil,
+        textShield: [Float]? = nil,
+        haloRefinementStrength: Float = 0.75,
+        featherRadius: Float = 1.75,
+        settings: RetouchSettings = RetouchSettings()
+    ) -> HaloRefinementResult {
+        let w = roi.rect.width
+        let h = roi.rect.height
+        let count = roi.rect.area
+
+        guard w > 0, h > 0, count > 0, targetMask.count == count else {
+            return HaloRefinementResult(
+                rect: roi.rect,
+                coreMask: BitMask(width: w, height: h),
+                coreBoolMask: [Bool](repeating: false, count: max(0, count)),
+                binaryMask: BitMask(width: w, height: h),
+                featherAlpha: [Float](repeating: 0, count: max(0, count)),
+                backgroundSigma: 0,
+                addedHaloPixelCount: 0
+            )
+        }
+
+        var coreBitMask = BitMask(width: w, height: h)
+        var coreBool = [Bool](repeating: false, count: count)
+        var coreArea = 0
+        for y in 0..<h {
+            let row = y * w
+            for x in 0..<w {
+                let idx = row + x
+                if targetMask[idx] {
+                    coreBitMask.set(x, y, true)
+                    coreBool[idx] = true
+                    coreArea += 1
+                }
+            }
+        }
+
+        guard coreArea > 0 else {
+            return HaloRefinementResult(
+                rect: roi.rect,
+                coreMask: coreBitMask,
+                coreBoolMask: coreBool,
+                binaryMask: coreBitMask,
+                featherAlpha: [Float](repeating: 0, count: count),
+                backgroundSigma: 0,
+                addedHaloPixelCount: 0
+            )
+        }
+
+        let strength = min(max(haloRefinementStrength, 0.0), 1.0)
+        let fRad = max(0.0, featherRadius)
+
+        let luma = MorphologyEngine.extractLuminance(from: roi)
+        let resolvedEdge: [Float]
+        let resolvedText: [Float]
+        if let edgeShield, edgeShield.count == count, let textShield, textShield.count == count {
+            resolvedEdge = edgeShield
+            resolvedText = textShield
+        } else {
+            let chroma = MorphologyEngine.extractChroma(from: roi)
+            let maps = ProtectionMaps.compute(luma: luma, chroma: chroma, width: w, height: h, settings: settings)
+            resolvedEdge = (edgeShield?.count == count) ? edgeShield! : maps.edgeShield
+            resolvedText = (textShield?.count == count) ? textShield! : maps.textShield
+        }
+
+        var otherMask = [Bool](repeating: false, count: count)
+        if let otherDefectsMask, otherDefectsMask.count == count {
+            for i in 0..<count where otherDefectsMask[i] && !coreBool[i] {
+                otherMask[i] = true
+            }
+        }
+
+        let distSq = MaskProcessor.euclideanSquaredDistanceTransform(mask: coreBitMask)
+        var dist = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            dist[i] = sqrt(distSq[i])
+        }
+
+        var addedCount = 0
+        var bgSigma: Float = 0.004
+
+        if strength > 0.01 {
+            let rCore = sqrt(Float(coreArea) / Float.pi)
+            let annulusOuter = max(8.0, min(20.0, 6.0 + 0.55 * rCore))
+            let bgFit = fitAnnulusBackgroundPlane(
+                roi: roi,
+                luma: luma,
+                dist: dist,
+                coreMask: coreBool,
+                otherMask: otherMask,
+                edgeShield: resolvedEdge,
+                textShield: resolvedText,
+                outerRadius: annulusOuter
+            )
+            bgSigma = bgFit.sigmaBg
+
+            // Evaluate core polarity and peak contrast relative to fitted background plane B(x,y)
+            var sumSignedLumaRes: Double = 0
+            var peakCoreContrast: Float = 0
+            for i in 0..<count where coreBool[i] {
+                let bLuma = 0.2126 * bgFit.bR[i] + 0.7152 * bgFit.bG[i] + 0.0722 * bgFit.bB[i]
+                let dl = luma[i] - bLuma
+                sumSignedLumaRes += Double(dl)
+                let absDl = abs(dl)
+                if absDl > peakCoreContrast {
+                    peakCoreContrast = absDl
+                }
+            }
+            let coreSign: Float = sumSignedLumaRes >= 0.0 ? 1.0 : -1.0
+
+            let maxRadius = strength * min(10.0, max(2.5, 2.5 + 0.45 * rCore))
+            let maxShell = max(1, Int(ceil(maxRadius)))
+            let kThresh: Float = max(1.5, 1.75 - 0.25 * strength)
+            let residThresh = max(kThresh * bgSigma, max(0.0038, 0.016 * peakCoreContrast))
+            let usmThresh = max(1.55 * bgSigma, 0.0065)
+            let allowUSMRing = peakCoreContrast >= 0.08
+
+            var resR = [Float](repeating: 0, count: count)
+            var resG = [Float](repeating: 0, count: count)
+            var resB = [Float](repeating: 0, count: count)
+            var residualMag = [Float](repeating: 0, count: count)
+            var lumaRes = [Float](repeating: 0, count: count)
+            for i in 0..<count {
+                let dr = roi.red[i] - bgFit.bR[i]
+                let dg = roi.green[i] - bgFit.bG[i]
+                let db = roi.blue[i] - bgFit.bB[i]
+                resR[i] = dr
+                resG[i] = dg
+                resB[i] = db
+                let dl = 0.2126 * dr + 0.7152 * dg + 0.0722 * db
+                lumaRes[i] = dl
+                let rms = sqrt((dr * dr + dg * dg + db * db) / 3.0)
+                residualMag[i] = max(abs(dl), rms)
+            }
+
+            // Masked 3x3 smoothed residual over non-core, non-other, unshielded pixels so
+            // uncorrelated sensor shot noise drops ~2.5x without any bleed from the defect core.
+            var smoothResMag = [Float](repeating: 0, count: count)
+            var smoothLumaRes = [Float](repeating: 0, count: count)
+            for y in 0..<h {
+                let row = y * w
+                for x in 0..<w {
+                    let idx = row + x
+                    guard !coreBool[idx], !otherMask[idx] else { continue }
+                    var wSum: Float = 0
+                    var sR: Float = 0, sG: Float = 0, sB: Float = 0
+                    for dy in -1...1 {
+                        let ny = y + dy
+                        guard ny >= 0, ny < h else { continue }
+                        let wy: Float = (dy == 0) ? 2.0 : 1.0
+                        for dx in -1...1 {
+                            let nx = x + dx
+                            guard nx >= 0, nx < w else { continue }
+                            let nIdx = ny * w + nx
+                            guard !coreBool[nIdx], !otherMask[nIdx],
+                                  resolvedEdge[nIdx] <= 0.50, resolvedText[nIdx] <= 0.45 else { continue }
+                            let wx: Float = (dx == 0) ? 2.0 : 1.0
+                            let wt = wx * wy
+                            wSum += wt
+                            sR += wt * resR[nIdx]
+                            sG += wt * resG[nIdx]
+                            sB += wt * resB[nIdx]
+                        }
+                    }
+                    if wSum > 0 {
+                        let inv = 1.0 / wSum
+                        let mr = sR * inv
+                        let mg = sG * inv
+                        let mb = sB * inv
+                        let ml = 0.2126 * mr + 0.7152 * mg + 0.0722 * mb
+                        let mrms = sqrt((mr * mr + mg * mg + mb * mb) / 3.0)
+                        smoothLumaRes[idx] = ml
+                        smoothResMag[idx] = max(abs(ml), mrms)
+                    } else {
+                        smoothLumaRes[idx] = lumaRes[idx]
+                        smoothResMag[idx] = residualMag[idx]
+                    }
+                }
+            }
+
+            // Track maximum residual of adjacent inner shell for monotonic decay guard beyond d > 1.5
+            for shell in 1...maxShell {
+                let dMax = min(maxRadius, Float(shell))
+                let dMin = Float(shell - 1)
+                var newlyAccepted: [Int] = []
+
+                for y in 0..<h {
+                    let row = y * w
+                    for x in 0..<w {
+                        let idx = row + x
+                        guard !coreBool[idx], !otherMask[idx] else { continue }
+                        let d = dist[idx]
+                        guard d > dMin && d <= dMax else { continue }
+                        guard resolvedEdge[idx] <= 0.50 && resolvedText[idx] <= 0.45 else { continue }
+
+                        // Require 8-connectivity to current refined core so growth stays connected to this defect
+                        var maxInnerRes: Float = -1
+                        var hasAcceptedNeighbor = false
+                        for dy in -1...1 {
+                            let ny = y + dy
+                            guard ny >= 0, ny < h else { continue }
+                            for dx in -1...1 where (dx != 0 || dy != 0) {
+                                let nx = x + dx
+                                guard nx >= 0, nx < w else { continue }
+                                let nIdx = ny * w + nx
+                                if coreBool[nIdx] {
+                                    hasAcceptedNeighbor = true
+                                    let innerVal = (dist[nIdx] <= 0.5) ? residualMag[nIdx] : smoothResMag[nIdx]
+                                    if innerVal > maxInnerRes {
+                                        maxInnerRes = innerVal
+                                    }
+                                }
+                            }
+                        }
+                        guard hasAcceptedNeighbor else { continue }
+
+                        let dl = smoothLumaRes[idx]
+                        let rMag = smoothResMag[idx]
+                        let rawDl = lumaRes[idx]
+                        let samePolarity = (dl * coreSign) > 0.0
+                        let chromaOnlyDominant = rMag > abs(dl) * 1.35 + 0.006
+
+                        var accept = false
+                        if rMag > residThresh && (samePolarity || chromaOnlyDominant) {
+                            // Beyond immediate 1.5px skirt, enforce continuous monotonic radial decay so sharp edges
+                            // and smooth shading ramps stop immediately while PSF halos are captured.
+                            if d <= 1.5 || rMag <= maxInnerRes * 0.96 {
+                                accept = true
+                            }
+                        } else if allowUSMRing && d <= 2.5 {
+                            // Capture 1-2px opposite-polarity USM sharpening halo bordering high-contrast cores
+                            let oppRes = -coreSign * rawDl
+                            if oppRes > usmThresh && oppRes <= 0.65 * peakCoreContrast {
+                                accept = true
+                            }
+                        }
+
+                        if accept {
+                            newlyAccepted.append(idx)
+                        }
+                    }
+                }
+
+                if newlyAccepted.isEmpty && shell >= 2 {
+                    break
+                }
+                for idx in newlyAccepted {
+                    coreBool[idx] = true
+                    coreBitMask.set(idx % w, idx / w, true)
+                    addedCount += 1
+                }
+            }
+        }
+
+        // Smooth raised-cosine featherAlpha outside the refined core mask
+        var featherAlpha = MaskProcessor.computeFeatherAlpha(coreMask: coreBitMask, featherRadius: fRad, mode: .cosine)
+
+        // Strictly prevent added feathering from bleeding across structural edges or text shields
+        for i in 0..<count where !coreBool[i] && featherAlpha[i] > 0.0 {
+            if resolvedEdge[i] > 0.50 || resolvedText[i] > 0.45 || otherMask[i] {
+                featherAlpha[i] = 0.0
+            }
+        }
+
+        var binaryMask = coreBitMask
+        if fRad > 0 {
+            for y in 0..<h {
+                let row = y * w
+                for x in 0..<w where featherAlpha[row + x] > 0.0 {
+                    binaryMask.set(x, y, true)
+                }
+            }
+        }
+
+        return HaloRefinementResult(
+            rect: roi.rect,
+            coreMask: coreBitMask,
+            coreBoolMask: coreBool,
+            binaryMask: binaryMask,
+            featherAlpha: featherAlpha,
+            backgroundSigma: bgSigma,
+            addedHaloPixelCount: addedCount
+        )
+    }
+
+    // MARK: - Clean-Annulus Local Plane & MAD Estimation
+
+    private struct AnnulusPlaneFit {
+        let bR: [Float]
+        let bG: [Float]
+        let bB: [Float]
+        let sigmaBg: Float
+    }
+
+    private static func fitAnnulusBackgroundPlane(
+        roi: PlanarFloatROI,
+        luma: [Float],
+        dist: [Float],
+        coreMask: [Bool],
+        otherMask: [Bool],
+        edgeShield: [Float],
+        textShield: [Float],
+        outerRadius: Float
+    ) -> AnnulusPlaneFit {
+        let w = roi.rect.width
+        let h = roi.rect.height
+        let count = w * h
+
+        // Prefer annulus starting at d >= 2.5 so PSF/USM halo doesn't bias B(x,y) or sigma_bg
+        var samples: [Int] = []
+        samples.reserveCapacity(min(count, 512))
+        for i in 0..<count {
+            if !coreMask[i] && !otherMask[i] && dist[i] >= 2.5 && dist[i] <= outerRadius
+                && edgeShield[i] <= 0.50 && textShield[i] <= 0.50 {
+                samples.append(i)
+            }
+        }
+
+        if samples.count < 12 {
+            samples.removeAll(keepingCapacity: true)
+            for i in 0..<count {
+                if !coreMask[i] && !otherMask[i] && dist[i] >= 1.5 && dist[i] <= max(outerRadius, 12.0)
+                    && edgeShield[i] <= 0.55 {
+                    samples.append(i)
+                }
+            }
+        }
+
+        if samples.count < 6 {
+            samples.removeAll(keepingCapacity: true)
+            for i in 0..<count where !coreMask[i] && !otherMask[i] {
+                samples.append(i)
+            }
+        }
+
+        guard !samples.isEmpty else {
+            return AnnulusPlaneFit(bR: roi.red, bG: roi.green, bB: roi.blue, sigmaBg: 0.004)
+        }
+
+        // Compute sample centroid and min/max clamping envelope
+        var meanX = 0.0
+        var meanY = 0.0
+        var minR: Float = 1.0, maxR: Float = 0.0
+        var minG: Float = 1.0, maxG: Float = 0.0
+        var minB: Float = 1.0, maxB: Float = 0.0
+        for idx in samples {
+            let x = idx % w
+            let y = idx / w
+            meanX += Double(x)
+            meanY += Double(y)
+            let rv = roi.red[idx], gv = roi.green[idx], bv = roi.blue[idx]
+            if rv < minR { minR = rv }; if rv > maxR { maxR = rv }
+            if gv < minG { minG = gv }; if gv > maxG { maxG = gv }
+            if bv < minB { minB = bv }; if bv > maxB { maxB = bv }
+        }
+        meanX /= Double(samples.count)
+        meanY /= Double(samples.count)
+
+        let planeR = solveWeightedPlane(values: roi.red, samples: samples, width: w, meanX: meanX, meanY: meanY, luma: luma)
+        let planeG = solveWeightedPlane(values: roi.green, samples: samples, width: w, meanX: meanX, meanY: meanY, luma: luma)
+        let planeB = solveWeightedPlane(values: roi.blue, samples: samples, width: w, meanX: meanX, meanY: meanY, luma: luma)
+
+        var bR = [Float](repeating: 0, count: count)
+        var bG = [Float](repeating: 0, count: count)
+        var bB = [Float](repeating: 0, count: count)
+
+        let clampPad: Float = 0.06
+        let rLo = max(0.0, minR - clampPad), rHi = min(1.0, maxR + clampPad)
+        let gLo = max(0.0, minG - clampPad), gHi = min(1.0, maxG + clampPad)
+        let bLo = max(0.0, minB - clampPad), bHi = min(1.0, maxB + clampPad)
+
+        for y in 0..<h {
+            let dy = Double(y) - meanY
+            let row = y * w
+            for x in 0..<w {
+                let dx = Double(x) - meanX
+                let idx = row + x
+                let vr = Float(planeR.c0 + planeR.cx * dx + planeR.cy * dy)
+                let vg = Float(planeG.c0 + planeG.cx * dx + planeG.cy * dy)
+                let vb = Float(planeB.c0 + planeB.cx * dx + planeB.cy * dy)
+                bR[idx] = min(max(vr, rLo), rHi)
+                bG[idx] = min(max(vg, gLo), gHi)
+                bB[idx] = min(max(vb, bLo), bHi)
+            }
+        }
+
+        // Background MAD sigma_bg on clean-annulus luminance residuals
+        var resVals = [Float]()
+        resVals.reserveCapacity(samples.count)
+        for idx in samples {
+            let bl = 0.2126 * bR[idx] + 0.7152 * bG[idx] + 0.0722 * bB[idx]
+            resVals.append(luma[idx] - bl)
+        }
+        resVals.sort()
+        let med = resVals[resVals.count / 2]
+        var absDevs = resVals.map { abs($0 - med) }
+        absDevs.sort()
+        let mad = absDevs[absDevs.count / 2]
+        let sigmaBg = max(1.4826 * mad, 0.0005)
+
+        return AnnulusPlaneFit(bR: bR, bG: bG, bB: bB, sigmaBg: sigmaBg)
+    }
+
+    private static func solveWeightedPlane(
+        values: [Float],
+        samples: [Int],
+        width: Int,
+        meanX: Double,
+        meanY: Double,
+        luma: [Float]
+    ) -> (c0: Double, cx: Double, cy: Double) {
+        var meanVal = 0.0
+        for idx in samples {
+            meanVal += Double(values[idx])
+        }
+        meanVal /= Double(samples.count)
+
+        guard samples.count >= 12 else {
+            return (meanVal, 0.0, 0.0)
+        }
+
+        // First OLS pass
+        func fitPass(weights: [Double]) -> (c0: Double, cx: Double, cy: Double)? {
+            var m00 = 0.0, m01 = 0.0, m02 = 0.0
+            var m11 = 0.0, m12 = 0.0, m22 = 0.0
+            var b0 = 0.0, b1 = 0.0, b2 = 0.0
+
+            for (k, idx) in samples.enumerated() {
+                let w = weights[k]
+                let dx = Double(idx % width) - meanX
+                let dy = Double(idx / width) - meanY
+                let v = Double(values[idx])
+                m00 += w
+                m01 += w * dx
+                m02 += w * dy
+                m11 += w * dx * dx
+                m12 += w * dx * dy
+                m22 += w * dy * dy
+                b0 += w * v
+                b1 += w * dx * v
+                b2 += w * dy * v
+            }
+
+            // Symmetric 3x3 determinant
+            let c00 = m11 * m22 - m12 * m12
+            let c01 = -(m01 * m22 - m02 * m12)
+            let c02 = m01 * m12 - m02 * m11
+            let det = m00 * c00 + m01 * c01 + m02 * c02
+            guard abs(det) > 1e-9 else { return nil }
+
+            let c11 = m00 * m22 - m02 * m02
+            let c12 = -(m00 * m12 - m01 * m02)
+            let c22 = m00 * m11 - m01 * m01
+
+            let invDet = 1.0 / det
+            let x0 = (c00 * b0 + c01 * b1 + c02 * b2) * invDet
+            let x1 = (c01 * b0 + c11 * b1 + c12 * b2) * invDet
+            let x2 = (c02 * b0 + c12 * b1 + c22 * b2) * invDet
+            return (x0, x1, x2)
+        }
+
+        let unitWeights = [Double](repeating: 1.0, count: samples.count)
+        guard let p1 = fitPass(weights: unitWeights) else {
+            return (meanVal, 0.0, 0.0)
+        }
+
+        // One robust Huber reweighting pass to ignore unmasked outlier specks/fringes
+        var residuals = [Double](repeating: 0, count: samples.count)
+        var absRes = [Double](repeating: 0, count: samples.count)
+        for (k, idx) in samples.enumerated() {
+            let dx = Double(idx % width) - meanX
+            let dy = Double(idx / width) - meanY
+            let pred = p1.c0 + p1.cx * dx + p1.cy * dy
+            let r = Double(values[idx]) - pred
+            residuals[k] = r
+            absRes[k] = abs(r)
+        }
+        absRes.sort()
+        let huberDelta = max(2.0 * 1.4826 * absRes[absRes.count / 2], 0.005)
+        var huberWeights = [Double](repeating: 1.0, count: samples.count)
+        for k in 0..<samples.count {
+            let ar = abs(residuals[k])
+            if ar > huberDelta {
+                huberWeights[k] = huberDelta / ar
+            }
+        }
+
+        if let p2 = fitPass(weights: huberWeights) {
+            // Sanity-check slope magnitude
+            if hypot(p2.cx, p2.cy) <= 0.12 {
+                return p2
+            }
+        }
+        if hypot(p1.cx, p1.cy) <= 0.12 {
+            return p1
+        }
+        return (meanVal, 0.0, 0.0)
+    }
+}

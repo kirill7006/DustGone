@@ -348,9 +348,21 @@ public struct MainWorkspaceView: View {
                 .font(.callout.weight(.semibold))
 
             if let current {
-                Text("• \(L("defect.\(current.type.rawValue)")) (\(current.area) px)")
+                let label = current.semanticClass == .unknown
+                    ? L("defect.\(current.type.rawValue)")
+                    : L("semantic.\(current.semanticClass.rawValue)")
+                Text("• \(label) (\(current.area) px)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if let aneScore = current.classifierScore {
+                    Text(LF("review.ane_badge", Int((aneScore * 100).rounded())))
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.accentColor.opacity(0.16))
+                        .foregroundStyle(Color.accentColor)
+                        .clipShape(Capsule())
+                }
             }
 
             Divider().frame(height: 16)

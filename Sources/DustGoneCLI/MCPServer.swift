@@ -102,7 +102,10 @@ public enum MCPServer {
                     "properties": [
                         "path": ["type": "string", "description": "Absolute path to input image"],
                         "profile": ["type": "string", "description": "Material profile (mattePlastic, glossyPlastic, metal, brushedMetal, fdmPrint, complexTexture, custom)"],
-                        "mode": ["type": "string", "description": "Processing mode (automatic, semiAutomatic, manual)"]
+                        "mode": ["type": "string", "description": "Processing mode (automatic, semiAutomatic, manual)"],
+                        "useANECascade": ["type": "boolean", "description": "Enable Stage 2 ANE semantic cascade classifier (default: true)"],
+                        "haloRefinementStrength": ["type": "number", "description": "HaloRefiner optical+USM halo capture strength 0.0-1.0 (default: 0.75)"],
+                        "linearLightRestoration": ["type": "boolean", "description": "Use scene-linear light restoration (default: true)"]
                     ],
                     "required": ["path"]
                 ]
@@ -119,6 +122,9 @@ public enum MCPServer {
                         "mode": ["type": "string", "description": "Processing mode"],
                         "algorithm": ["type": "string", "description": "Restoration algorithm override (adaptive, harmonic, directional, telea, navierStokes, patchTexture, lamaCoreML)"],
                         "allowML": ["type": "boolean", "description": "Allow optional CoreML LaMaFP32 model when available"],
+                        "useANECascade": ["type": "boolean", "description": "Enable Stage 2 ANE semantic cascade classifier (default: true)"],
+                        "haloRefinementStrength": ["type": "number", "description": "HaloRefiner optical+USM halo capture strength 0.0-1.0 (default: 0.75)"],
+                        "linearLightRestoration": ["type": "boolean", "description": "Use scene-linear light restoration (default: true)"],
                         "format": ["type": "string", "description": "Output format (tiff-lzw, tiff-uncompressed, tiff-packbits, png, jpeg)"],
                         "dryRun": ["type": "boolean", "description": "Run detection and restoration in memory without writing output file"]
                     ],
@@ -138,6 +144,9 @@ public enum MCPServer {
                         "mode": ["type": "string", "description": "Processing mode"],
                         "algorithm": ["type": "string", "description": "Restoration algorithm override"],
                         "allowML": ["type": "boolean", "description": "Allow optional CoreML LaMaFP32"],
+                        "useANECascade": ["type": "boolean", "description": "Enable Stage 2 ANE semantic cascade classifier (default: true)"],
+                        "haloRefinementStrength": ["type": "number", "description": "HaloRefiner optical+USM halo capture strength 0.0-1.0 (default: 0.75)"],
+                        "linearLightRestoration": ["type": "boolean", "description": "Use scene-linear light restoration (default: true)"],
                         "format": ["type": "string", "description": "Output format"],
                         "concurrency": ["type": "integer", "description": "Optional max concurrent workers"],
                         "dryRun": ["type": "boolean", "description": "Analyze/simulate without writing files"]
@@ -178,8 +187,10 @@ public enum MCPServer {
                 }
                 let profile = parseProfile(arguments["profile"] as? String) ?? .mattePlastic
                 let mode = parseMode(arguments["mode"] as? String) ?? .automatic
+                var settings = profile.defaultSettings
+                applyV020Arguments(arguments, to: &settings)
                 let url = URL(fileURLWithPath: path)
-                let session = try await RetouchSession.load(url: url, profile: profile, mode: mode)
+                let session = try await RetouchSession.load(url: url, profile: profile, mode: mode, settings: settings)
                 let result = try await session.detect(includeProtectionMaps: false)
                 let payload = CLIAnalyzeSummary(
                     inputPath: url.path,
@@ -188,6 +199,9 @@ public enum MCPServer {
                     sourceBitDepth: await session.originalBuffer.sourceBitDepth,
                     profile: profile.rawValue,
                     mode: mode.rawValue,
+                    useANECascade: settings.useANECascade,
+                    haloRefinementStrength: settings.haloRefinementStrength,
+                    aneCoreMLAvailable: DustPatchClassifier.isCoreMLAvailable(),
                     candidateCount: result.candidates.count,
                     confirmedCount: result.candidates.filter { $0.tier == .confirmed }.count,
                     uncertainCount: result.candidates.filter { $0.tier == .uncertain }.count,
@@ -211,6 +225,8 @@ public enum MCPServer {
                 let algorithm = parseAlgorithm(arguments["algorithm"] as? String)
                 let allowML = (arguments["allowML"] as? Bool) ?? false
                 let format = parseImageFormat(arguments["format"] as? String)
+                var settings = profile.defaultSettings
+                applyV020Arguments(arguments, to: &settings)
 
                 let outputURL: URL
                 if let outPath = arguments["outputPath"] as? String, !outPath.isEmpty {
@@ -219,7 +235,7 @@ public enum MCPServer {
                     outputURL = defaultNonDestructiveOutputURL(for: inputURL, format: format)
                 }
 
-                let session = try await RetouchSession.load(url: inputURL, profile: profile, mode: mode)
+                let session = try await RetouchSession.load(url: inputURL, profile: profile, mode: mode, settings: settings)
                 let detection = try await session.detect(includeProtectionMaps: false)
                 let options = RestorationOptions(allowML: allowML, algorithmOverride: algorithm)
                 let restoration = try await session.restore(options: options)
@@ -239,11 +255,15 @@ public enum MCPServer {
                     sourceBitDepth: await session.workingBuffer.sourceBitDepth,
                     profile: profile.rawValue,
                     mode: mode.rawValue,
+                    useANECascade: settings.useANECascade,
+                    haloRefinementStrength: settings.haloRefinementStrength,
+                    linearLightRestoration: settings.linearLightRestoration,
                     detectedCount: detection.candidates.count,
                     appliedCount: restoration.appliedDefectCount,
                     changedPixelCount: restoration.changedMask.setPixelCount,
                     usedLaMa: restoration.usedLaMa,
-                    elapsedSeconds: restoration.elapsedSeconds
+                    elapsedSeconds: restoration.elapsedSeconds,
+                    candidates: detection.candidates.map { CLICandidateSummary(from: $0) }
                 )
                 return try toolSuccessJSON(payload)
 
@@ -270,13 +290,15 @@ public enum MCPServer {
                 let format = parseImageFormat(arguments["format"] as? String) ?? .tiffLZW
                 let concurrency = arguments["concurrency"] as? Int
                 let dryRun = (arguments["dryRun"] as? Bool) ?? false
+                var settings = profile.defaultSettings
+                applyV020Arguments(arguments, to: &settings)
 
                 if dryRun {
-                    var dryResults: [BatchItemResult] = []
+                    var dryItems: [MCPBatchItemPayload] = []
                     for url in inputURLs {
-                        let session = try await RetouchSession.load(url: url, profile: profile, mode: mode)
+                        let session = try await RetouchSession.load(url: url, profile: profile, mode: mode, settings: settings)
                         let det = try await session.detect()
-                        dryResults.append(BatchItemResult(
+                        dryItems.append(MCPBatchItemPayload(
                             id: UUID(),
                             inputPath: url.path,
                             outputPath: outputDir.appendingPathComponent(url.lastPathComponent).path,
@@ -284,17 +306,22 @@ public enum MCPServer {
                             detectedCount: det.candidates.count,
                             appliedCount: 0,
                             usedLaMa: false,
-                            elapsedSeconds: 0
+                            elapsedSeconds: 0,
+                            errorMessage: nil,
+                            candidates: det.candidates.map { CLICandidateSummary(from: $0) }
                         ))
                     }
-                    let summary = BatchSummary(
-                        totalCount: dryResults.count,
-                        completedCount: dryResults.count,
+                    let summary = MCPBatchSummaryPayload(
+                        totalCount: dryItems.count,
+                        completedCount: dryItems.count,
                         failedCount: 0,
                         cancelledCount: 0,
                         elapsedSeconds: 0,
                         peakFootprintBytes: ResourceGovernor.currentFootprintBytes(),
-                        items: dryResults
+                        useANECascade: settings.useANECascade,
+                        haloRefinementStrength: settings.haloRefinementStrength,
+                        linearLightRestoration: settings.linearLightRestoration,
+                        items: dryItems
                     )
                     return try toolSuccessJSON(summary)
                 }
@@ -309,6 +336,7 @@ public enum MCPServer {
                     items: specs,
                     profile: profile,
                     mode: mode,
+                    settings: settings,
                     restorationOptions: RestorationOptions(allowML: allowML, algorithmOverride: algorithm),
                     requestedMaxConcurrency: concurrency
                 )
@@ -355,6 +383,44 @@ public enum MCPServer {
         } catch {
             return toolError(error.localizedDescription)
         }
+    }
+
+    private static func applyV020Arguments(_ arguments: [String: Any], to settings: inout RetouchSettings) {
+        if let useANE = arguments["useANECascade"] as? Bool {
+            settings.useANECascade = useANE
+        }
+        if let haloNum = arguments["haloRefinementStrength"] as? NSNumber {
+            settings.haloRefinementStrength = min(max(haloNum.floatValue, 0.0), 1.0)
+        }
+        if let linearLight = arguments["linearLightRestoration"] as? Bool {
+            settings.linearLightRestoration = linearLight
+        }
+    }
+
+    private struct MCPBatchItemPayload: Codable, Sendable {
+        let id: UUID
+        let inputPath: String
+        let outputPath: String
+        let status: BatchItemStatus
+        let detectedCount: Int
+        let appliedCount: Int
+        let usedLaMa: Bool
+        let elapsedSeconds: Double
+        let errorMessage: String?
+        let candidates: [CLICandidateSummary]
+    }
+
+    private struct MCPBatchSummaryPayload: Codable, Sendable {
+        let totalCount: Int
+        let completedCount: Int
+        let failedCount: Int
+        let cancelledCount: Int
+        let elapsedSeconds: Double
+        let peakFootprintBytes: UInt64
+        let useANECascade: Bool
+        let haloRefinementStrength: Float
+        let linearLightRestoration: Bool
+        let items: [MCPBatchItemPayload]
     }
 
     private static func toolSuccessJSON<T: Encodable>(_ value: T) throws -> [String: Any] {

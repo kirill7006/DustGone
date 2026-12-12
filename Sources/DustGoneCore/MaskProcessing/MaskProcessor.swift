@@ -285,7 +285,7 @@ public enum MaskProcessor: Sendable {
     }
 
     /// Felzenszwalb & Huttenlocher O(N) exact 2D squared Euclidean distance transform.
-    private static func euclideanSquaredDistanceTransform(mask: BitMask) -> [Float] {
+    static func euclideanSquaredDistanceTransform(mask: BitMask) -> [Float] {
         let w = mask.width
         let h = mask.height
         let count = w * h

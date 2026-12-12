@@ -1,11 +1,12 @@
 import Accelerate
 import Foundation
 
-/// Frequency-separated patch synthesis inpainter in Float32 `[0, 1]`.
+/// Frequency-separated patch synthesis inpainter in Float32.
 /// Decomposes the clean ROI annulus into a smooth low-frequency base (restored via
 /// Directional or Telea+Harmonic for seam-free 16-bit shading) and high-frequency
 /// micro-texture (`I - G_sigma * I`, synthesized via `vDSP_distancesq` best-SSD patch
-/// matching with smooth cosine boundary blending and calibrated micro-grain variance).
+/// matching, Screened Poisson gradient-domain blending via `PoissonBlender`, and
+/// Poisson-Gaussian deficit noise synthesis via `SensorNoiseModel`).
 public struct PatchTextureInpainter: Sendable {
     public init() {}
 
@@ -46,8 +47,6 @@ public struct PatchTextureInpainter: Sendable {
         var workingROI = roi
         if multiScale && (maskW >= 48 || maskH >= 48) && width >= 32 && height >= 32 {
             let coarseGuidance = computeCoarseGuidance(roi: roi, mask: mask, patchRadius: max(2, patchRadius - 1))
-            // Seed mask pixels with coarse structure before frequency separation;
-            // clean pixels remain untouched.
             var seededR = roi.red
             var seededG = roi.green
             var seededB = roi.blue
@@ -69,7 +68,7 @@ public struct PatchTextureInpainter: Sendable {
     }
 
     /// Synthesizes calibrated micro-texture from the clean annulus onto a pre-restored smooth
-    /// base (used by `RestorationRouter` for micro-specks and medium dust on textured surfaces).
+    /// base using Screened Poisson gradient blending and Poisson-Gaussian deficit noise.
     internal static func transferMicroTexture(
         baseRestored: PlanarFloatROI,
         originalROI: PlanarFloatROI,
@@ -100,6 +99,7 @@ public struct PatchTextureInpainter: Sendable {
             hfB[i] = originalROI.blue[i] - lowB[i]
         }
 
+        let seed = UInt64(abs(originalROI.rect.x &* 73856093 ^ originalROI.rect.y &* 19349663))
         let (synthR, synthG, synthB) = synthesizeHighFrequencyPatches(
             hfR: hfR,
             hfG: hfG,
@@ -108,24 +108,42 @@ public struct PatchTextureInpainter: Sendable {
             width: w,
             height: h,
             patchRadius: patchRadius,
-            seed: UInt64(abs(originalROI.rect.x &* 73856093 ^ originalROI.rect.y &* 19349663))
+            seed: seed
         )
 
-        var outR = baseRestored.red
-        var outG = baseRestored.green
-        var outB = baseRestored.blue
-        for i in 0..<count {
-            if mask[i] {
-                outR[i] = min(max(outR[i] + synthR[i], 0.0), 1.0)
-                outG[i] = min(max(outG[i] + synthG[i], 0.0), 1.0)
-                outB[i] = min(max(outB[i] + synthB[i], 0.0), 1.0)
-            } else {
-                outR[i] = originalROI.red[i]
-                outG[i] = originalROI.green[i]
-                outB[i] = originalROI.blue[i]
-            }
+        var smoothR = baseRestored.red
+        var smoothG = baseRestored.green
+        var smoothB = baseRestored.blue
+        for i in 0..<count where !mask[i] {
+            smoothR[i] = lowR[i]
+            smoothG[i] = lowG[i]
+            smoothB[i] = lowB[i]
         }
-        return PlanarFloatROI(rect: originalROI.rect, red: outR, green: outG, blue: outB)
+        let smoothBase = PlanarFloatROI(rect: originalROI.rect, red: smoothR, green: smoothG, blue: smoothB)
+        let hfROI = PlanarFloatROI(rect: originalROI.rect, red: synthR, green: synthG, blue: synthB)
+
+        let poissonBlended = PoissonBlender.blendSeparated(
+            smoothBase: smoothBase,
+            hfDetail: hfROI,
+            boundaryROI: originalROI,
+            coreMask: mask,
+            lambda: 0.022
+        )
+
+        let noiseParams = SensorNoiseModel.fit(roi: originalROI, mask: mask, annulusRadius: 12)
+        var finalROI = SensorNoiseModel.synthesizeDeficitNoise(
+            restored: poissonBlended,
+            mask: mask,
+            model: noiseParams,
+            seed: seed ^ 0x517CC1B727220A95
+        )
+
+        for i in 0..<count where !mask[i] {
+            finalROI.red[i] = originalROI.red[i]
+            finalROI.green[i] = originalROI.green[i]
+            finalROI.blue[i] = originalROI.blue[i]
+        }
+        return finalROI
     }
 
     // MARK: - Single-Scale Frequency-Separated Synthesis
@@ -169,7 +187,6 @@ public struct PatchTextureInpainter: Sendable {
             )
         } else {
             let teleaBase = TeleaInpainter.inpaint(roi: lowInput, mask: mask, radius: 4)
-            // Gentle harmonic relaxation smooths any FMM step discontinuities across 16-bit gradients.
             var harmInput = teleaBase
             for i in 0..<count where !mask[i] {
                 harmInput.red[i] = lowR[i]
@@ -185,8 +202,21 @@ public struct PatchTextureInpainter: Sendable {
             )
         }
 
-        // If clean annulus has negligible high-frequency texture, keep pure smooth 16-bit base.
-        guard annulusStats.highFreqStdDev > 2.5e-4 else {
+        // Keep smoothBase continuous across the mask boundary (`lowR/G/B` outside, `lowRestored` inside)
+        // so PoissonBlender.blendSeparated never double-counts boundary HF jumps.
+        var smoothR = lowRestored.red
+        var smoothG = lowRestored.green
+        var smoothB = lowRestored.blue
+        for i in 0..<count where !mask[i] {
+            smoothR[i] = lowR[i]
+            smoothG[i] = lowG[i]
+            smoothB[i] = lowB[i]
+        }
+        let smoothBaseROI = PlanarFloatROI(rect: roi.rect, red: smoothR, green: smoothG, blue: smoothB)
+
+        // If clean annulus has negligible high-frequency texture, keep smooth base + exact clean borders.
+        let seed = UInt64(abs(roi.rect.x &* 73856093 ^ roi.rect.y &* 19349663 ^ count))
+        if annulusStats.highFreqStdDev <= 4e-5 {
             var outR = lowRestored.red
             var outG = lowRestored.green
             var outB = lowRestored.blue
@@ -208,25 +238,34 @@ public struct PatchTextureInpainter: Sendable {
             width: w,
             height: h,
             patchRadius: effectiveRadius,
-            seed: UInt64(abs(roi.rect.x &* 73856093 ^ roi.rect.y &* 19349663 ^ count))
+            seed: seed
         )
 
-        // 4. Recombine smooth 16-bit base + synthesized high-frequency micro-texture.
-        var finalR = [Float](repeating: 0, count: count)
-        var finalG = [Float](repeating: 0, count: count)
-        var finalB = [Float](repeating: 0, count: count)
-        for i in 0..<count {
-            if mask[i] {
-                finalR[i] = min(max(lowRestored.red[i] + synthHFR[i], 0.0), 1.0)
-                finalG[i] = min(max(lowRestored.green[i] + synthHFG[i], 0.0), 1.0)
-                finalB[i] = min(max(lowRestored.blue[i] + synthHFB[i], 0.0), 1.0)
-            } else {
-                finalR[i] = originalCleanROI.red[i]
-                finalG[i] = originalCleanROI.green[i]
-                finalB[i] = originalCleanROI.blue[i]
-            }
+        // 4. Screened Poisson gradient-domain blend eliminates seam tonal steps on steep lighting ramps.
+        let hfROI = PlanarFloatROI(rect: roi.rect, red: synthHFR, green: synthHFG, blue: synthHFB)
+        let blended = PoissonBlender.blendSeparated(
+            smoothBase: smoothBaseROI,
+            hfDetail: hfROI,
+            boundaryROI: originalCleanROI,
+            coreMask: mask,
+            lambda: 0.012
+        )
+
+        // 5. Match any remaining Poisson-Gaussian shot/read HF variance deficit inside core.
+        let noiseParams = SensorNoiseModel.fit(roi: originalCleanROI, mask: mask, annulusRadius: 14)
+        var finalROI = SensorNoiseModel.synthesizeDeficitNoise(
+            restored: blended,
+            mask: mask,
+            model: noiseParams,
+            seed: seed ^ 0x9E3779B97F4A7C15
+        )
+
+        for i in 0..<count where !mask[i] {
+            finalROI.red[i] = originalCleanROI.red[i]
+            finalROI.green[i] = originalCleanROI.green[i]
+            finalROI.blue[i] = originalCleanROI.blue[i]
         }
-        return PlanarFloatROI(rect: roi.rect, red: finalR, green: finalG, blue: finalB)
+        return finalROI
     }
 
     // MARK: - Coarse-to-Fine 2x Pyramid Guidance
@@ -449,7 +488,6 @@ public struct PatchTextureInpainter: Sendable {
         var ringThreshold: Float = 2.0
         for target in targetCenters {
             if target.dist > ringThreshold {
-                // Commit accumulated values from previous ring into known set before advancing inward.
                 for i in 0..<count where mask[i] && accumW[i] > 1e-6 {
                     synthR[i] = accumR[i] / accumW[i]
                     synthG[i] = accumG[i] / accumW[i]
@@ -459,7 +497,6 @@ public struct PatchTextureInpainter: Sendable {
                 ringThreshold += Float(max(1, r - 1))
             }
 
-            // Build target vector and valid float mask.
             var validCount = 0
             var p = 0
             for dy in -r...r {
@@ -522,7 +559,6 @@ public struct PatchTextureInpainter: Sendable {
                 bestDonor = donors[bestIdx]
             }
 
-            // Smoothly accumulate winning donor patch into masked pixels.
             var k = 0
             for dy in -r...r {
                 let py = target.y + dy
@@ -549,7 +585,6 @@ public struct PatchTextureInpainter: Sendable {
             }
         }
 
-        // Finalize any remaining masked pixels (fallback to nearest annulus grain if uncovered).
         for i in 0..<count where mask[i] {
             if accumW[i] > 1e-6 {
                 synthR[i] = accumR[i] / accumW[i]
@@ -562,8 +597,8 @@ public struct PatchTextureInpainter: Sendable {
             }
         }
 
-        // 4. Calibrated micro-grain variance preservation against the clean annulus.
-        calibrateVariance(
+        // Preserve donor patch variance and crispness cleanly before Poisson blending + SensorNoiseModel.
+        calibratePatchVariance(
             synthR: &synthR,
             synthG: &synthG,
             synthB: &synthB,
@@ -571,8 +606,8 @@ public struct PatchTextureInpainter: Sendable {
             cleanHFG: hfG,
             cleanHFB: hfB,
             mask: mask,
-            count: count,
-            seed: seed
+            width: width,
+            height: height
         )
 
         return (synthR, synthG, synthB)
@@ -594,21 +629,22 @@ public struct PatchTextureInpainter: Sendable {
             outG[i] = 0
             outB[i] = 0
         }
-        calibrateVariance(
-            synthR: &outR,
-            synthG: &outG,
-            synthB: &outB,
-            cleanHFR: hfR,
-            cleanHFG: hfG,
-            cleanHFB: hfB,
-            mask: mask,
-            count: count,
-            seed: seed
-        )
+        let targetStdR = stdDev(hfR, mask: mask, includeMask: false, count: count)
+        let targetStdG = stdDev(hfG, mask: mask, includeMask: false, count: count)
+        let targetStdB = stdDev(hfB, mask: mask, includeMask: false, count: count)
+
+        var rng = ROIOps.SplitMix64(seed: seed)
+        for i in 0..<count where mask[i] {
+            let (nLuma, nChroma) = rng.nextGaussianPair()
+            let (_, nChroma2) = rng.nextGaussianPair()
+            outR[i] = targetStdR > 3e-4 ? targetStdR * (0.8 * nLuma + 0.2 * nChroma) : 0
+            outG[i] = targetStdG > 3e-4 ? targetStdG * (0.85 * nLuma + 0.15 * nChroma2) : 0
+            outB[i] = targetStdB > 3e-4 ? targetStdB * (0.8 * nLuma - 0.2 * nChroma) : 0
+        }
         return (outR, outG, outB)
     }
 
-    private static func calibrateVariance(
+    private static func calibratePatchVariance(
         synthR: inout [Float],
         synthG: inout [Float],
         synthB: inout [Float],
@@ -616,9 +652,10 @@ public struct PatchTextureInpainter: Sendable {
         cleanHFG: [Float],
         cleanHFB: [Float],
         mask: [Bool],
-        count: Int,
-        seed: UInt64
+        width: Int,
+        height: Int
     ) {
+        let count = width * height
         let targetStdR = stdDev(cleanHFR, mask: mask, includeMask: false, count: count)
         let targetStdG = stdDev(cleanHFG, mask: mask, includeMask: false, count: count)
         let targetStdB = stdDev(cleanHFB, mask: mask, includeMask: false, count: count)
@@ -631,23 +668,75 @@ public struct PatchTextureInpainter: Sendable {
         let gainG: Float = curStdG > 1e-6 ? min(max(targetStdG / curStdG, 0.85), 1.35) : 1.0
         let gainB: Float = curStdB > 1e-6 ? min(max(targetStdB / curStdB, 0.85), 1.35) : 1.0
 
-        let remR = sqrtf(max(0.0, targetStdR * targetStdR - (curStdR * gainR) * (curStdR * gainR)))
-        let remG = sqrtf(max(0.0, targetStdG * targetStdG - (curStdG * gainG) * (curStdG * gainG)))
-        let remB = sqrtf(max(0.0, targetStdB * targetStdB - (curStdB * gainB) * (curStdB * gainB)))
-
-        // Estimate inter-channel correlation (grayscale sensor grain vs chroma grain)
-        var rng = ROIOps.SplitMix64(seed: seed)
         for i in 0..<count where mask[i] {
-            let (nLuma, nChroma) = rng.nextGaussianPair()
-            let (_, nChroma2) = rng.nextGaussianPair()
-            let addR = remR > 3e-4 ? remR * (0.8 * nLuma + 0.2 * nChroma) : 0
-            let addG = remG > 3e-4 ? remG * (0.85 * nLuma + 0.15 * nChroma2) : 0
-            let addB = remB > 3e-4 ? remB * (0.8 * nLuma - 0.2 * nChroma) : 0
-
-            synthR[i] = synthR[i] * gainR + addR
-            synthG[i] = synthG[i] * gainG + addG
-            synthB[i] = synthB[i] * gainB + addB
+            synthR[i] *= gainR
+            synthG[i] *= gainG
+            synthB[i] *= gainB
         }
+
+        // Compensate high-frequency overlap damping from `blendWindow` by matching
+        // the clean annulus's 4-neighbor Laplacian crispness via gentle unsharp boost.
+        restorePatchCrispness(&synthR, cleanHF: cleanHFR, mask: mask, width: width, height: height)
+        restorePatchCrispness(&synthG, cleanHF: cleanHFG, mask: mask, width: width, height: height)
+        restorePatchCrispness(&synthB, cleanHF: cleanHFB, mask: mask, width: width, height: height)
+    }
+
+    private static func restorePatchCrispness(
+        _ synth: inout [Float],
+        cleanHF: [Float],
+        mask: [Bool],
+        width: Int,
+        height: Int
+    ) {
+        guard width >= 5, height >= 5 else { return }
+        let targetLap = lap4StdDev(cleanHF, mask: mask, includeMask: false, width: width, height: height) * 1.12
+        let curLap = lap4StdDev(synth, mask: mask, includeMask: true, width: width, height: height)
+        guard targetLap > 1e-5, curLap > 1e-6, curLap < targetLap * 0.96 else { return }
+
+        // Compute gentle high-pass detail `synth - G_0.75(synth)` inside mask to recover overlap-blurred edges/weave.
+        let blurred = ROIOps.gaussianBlur(synth, width: width, height: hOrW(height), sigma: 0.75)
+        var detail = [Float](repeating: 0, count: synth.count)
+        for i in 0..<synth.count where mask[i] {
+            detail[i] = synth[i] - blurred[i]
+        }
+        let detailLap = lap4StdDev(detail, mask: mask, includeMask: true, width: width, height: height)
+        guard detailLap > 1e-6 else { return }
+
+        let k = min(max((targetLap - curLap) / detailLap, 0.0), 0.65)
+        guard k > 0.02 else { return }
+        for i in 0..<synth.count where mask[i] {
+            synth[i] += k * detail[i]
+        }
+    }
+
+    @inline(__always)
+    private static func hOrW(_ v: Int) -> Int { v }
+
+    private static func lap4StdDev(
+        _ buf: [Float],
+        mask: [Bool],
+        includeMask: Bool,
+        width: Int,
+        height: Int
+    ) -> Float {
+        var sqSum: Double = 0
+        var n = 0
+        for y in 1..<(height - 1) {
+            let row = y * width
+            for x in 1..<(width - 1) {
+                let i = row + x
+                guard mask[i] == includeMask else { continue }
+                if !includeMask {
+                    // Require clean 4-neighbors when measuring clean annulus
+                    if mask[i - 1] || mask[i + 1] || mask[i - width] || mask[i + width] { continue }
+                }
+                let l4 = Double(4.0 * buf[i] - buf[i - 1] - buf[i + 1] - buf[i - width] - buf[i + width])
+                sqSum += l4 * l4
+                n += 1
+            }
+        }
+        guard n > 4 else { return 0 }
+        return Float(sqrt(sqSum / Double(n)))
     }
 
     private static func stdDev(

@@ -80,6 +80,7 @@
 "inspector.section.advanced" = "Advanced Settings";
 "inspector.section.summary" = "Session Summary";
 "inspector.section.uncertain" = "Uncertain Defects";
+"inspector.section.confirmed" = "Confirmed Defects";
 
 /* Primary Controls */
 "control.sensitivity" = "Sensitivity";
@@ -106,6 +107,11 @@
 "control.allow_ml" = "Allow Core ML (LaMa)";
 "control.ml_ready" = "Model Ready";
 "control.ml_not_installed" = "Not Installed";
+"control.ane_cascade" = "ANE Cascade Filter";
+"control.ane_ready" = "ANE Ready";
+"control.ane_fallback" = "Swift Fallback";
+"control.halo_refinement" = "Halo Refinement";
+"control.linear_light" = "Scene-Linear Poisson";
 
 /* Algorithms */
 "algo.adaptive" = "Adaptive (Recommended)";
@@ -135,6 +141,19 @@
 "defect.darkDust" = "Dark Dust";
 "defect.hairOrLint" = "Hair / Lint";
 "defect.smudge" = "Smudge";
+"semantic.brightDust" = "Bright Dust";
+"semantic.darkDust" = "Dark Dust";
+"semantic.hairOrLint" = "Curved Hair";
+"semantic.smudge" = "Smudge";
+"semantic.cleanSurfaceTexture" = "Surface Texture";
+"semantic.structuralEdgeOrBevel" = "Structural Edge";
+"semantic.textLogoOrBarcode" = "Text / Logo";
+"semantic.specularGlare" = "Specular Glare";
+"semantic.unknown" = "Unknown";
+"review.ane_badge" = "%d%% ANE";
+"a11y.ane_cascade.hint" = "Filters stage-1 defect proposals using the Apple Neural Engine classifier.";
+"a11y.halo_refinement.hint" = "Captures optical point-spread halo and sharpening rings around defects.";
+"a11y.linear_light.hint" = "Runs Poisson and inpainting restoration in scene-linear light.";
 
 /* Status & Actions */
 "action.clean" = "Clean Image";

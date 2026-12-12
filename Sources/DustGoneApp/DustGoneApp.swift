@@ -5,7 +5,7 @@ import SwiftUI
 @main
 enum DustGoneEntryPoint {
     private static let cliSubcommands: Set<String> = [
-        "analyze", "clean", "batch", "profiles", "doctor", "mcp", "help", "--help", "-h", "--version"
+        "analyze", "mask", "clean", "batch", "profiles", "benchmark", "dump-proposals", "doctor", "mcp", "help", "--help", "-h", "--version"
     ]
 
     @MainActor

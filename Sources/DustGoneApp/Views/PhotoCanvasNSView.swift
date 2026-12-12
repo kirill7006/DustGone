@@ -38,6 +38,7 @@ public struct PhotoCanvasNSView: NSViewRepresentable {
         nsView.manualBrushMask = viewModel.manualBrushMask
         nsView.manualEraserMask = viewModel.manualEraserMask
         nsView.mergedMask = viewModel.mergedMask
+        nsView.haloRefinementEnabled = viewModel.settings.haloRefinementStrength > 0.01
         nsView.beforeBadgeTitle = L("split.before")
         nsView.afterBadgeTitle = L("split.after")
 
@@ -149,6 +150,11 @@ public final class PhotoCanvasAppKitView: NSView {
     var manualBrushMask: BitMask? { didSet { maskOverlayDirty = true } }
     var manualEraserMask: BitMask? { didSet { maskOverlayDirty = true } }
     var mergedMask: BitMask? { didSet { maskOverlayDirty = true } }
+    var haloRefinementEnabled: Bool = true {
+        didSet {
+            if oldValue != haloRefinementEnabled { maskOverlayDirty = true }
+        }
+    }
     var beforeBadgeTitle: String = "BEFORE"
     var afterBadgeTitle: String = "AFTER"
 
@@ -366,7 +372,7 @@ public final class PhotoCanvasAppKitView: NSView {
         let scale = min(1.0, Double(maxDim) / Double(max(imagePixelWidth, imagePixelHeight)))
         let ovW = max(1, Int((Double(imagePixelWidth) * scale).rounded()))
         let ovH = max(1, Int((Double(imagePixelHeight) * scale).rounded()))
-        var rgba = [UInt8](repeating: 0, count: ovW * ovH * 4)
+        var maskState = [UInt8](repeating: 0, count: ovW * ovH)
 
         let confirmedMask = mergedMask
         let uncertain = candidates.filter { $0.tier == .uncertain }
@@ -376,27 +382,19 @@ public final class PhotoCanvasAppKitView: NSView {
             let rowBase = dy * ovW
             for dx in 0..<ovW {
                 let sx = min(imagePixelWidth - 1, (dx * imagePixelWidth) / ovW)
-                let idx = (rowBase + dx) * 4
-
                 let isErased = manualEraserMask?[sx, sy] == true
                 let isBrush = manualBrushMask?[sx, sy] == true
                 let isConfirmed = confirmedMask?[sx, sy] == true
 
                 if !isErased && (isConfirmed || isBrush) {
-                    // Crimson tint
-                    rgba[idx] = 235
-                    rgba[idx + 1] = 59
-                    rgba[idx + 2] = 90
-                    rgba[idx + 3] = 128
+                    maskState[rowBase + dx] = 1
                 }
             }
         }
 
-        // Paint uncertain candidates in amber/gold (or emerald if approved)
+        // Paint uncertain candidates (2 = pending/rejected, 3 = approved)
         for cand in uncertain {
-            let color: (UInt8, UInt8, UInt8, UInt8) = cand.isEnabled
-                ? (48, 209, 88, 120)
-                : (255, 179, 0, 145)
+            let stateVal: UInt8 = cand.isEnabled ? 3 : 2
             let bx0 = max(0, (cand.bounds.x * ovW) / imagePixelWidth)
             let bx1 = min(ovW - 1, ((cand.bounds.maxX) * ovW) / imagePixelWidth)
             let by0 = max(0, (cand.bounds.y * ovH) / imagePixelHeight)
@@ -408,11 +406,51 @@ public final class PhotoCanvasAppKitView: NSView {
                     let lx = sx - cand.bounds.x
                     let ly = sy - cand.bounds.y
                     if lx >= 0, ly >= 0, lx < cand.localMask.width, ly < cand.localMask.height, cand.localMask[lx, ly] {
-                        let idx = (dy * ovW + dx) * 4
-                        rgba[idx] = color.0
-                        rgba[idx + 1] = color.1
-                        rgba[idx + 2] = color.2
-                        rgba[idx + 3] = color.3
+                        maskState[dy * ovW + dx] = stateVal
+                    }
+                }
+            }
+        }
+
+        // Render translucent fill + crisp inner boundary + refined halo outer contour
+        var rgba = [UInt8](repeating: 0, count: ovW * ovH * 4)
+        for dy in 0..<ovH {
+            let rowBase = dy * ovW
+            for dx in 0..<ovW {
+                let s = maskState[rowBase + dx]
+                let idx = (rowBase + dx) * 4
+
+                let left = dx > 0 ? maskState[rowBase + dx - 1] : 0
+                let right = dx + 1 < ovW ? maskState[rowBase + dx + 1] : 0
+                let up = dy > 0 ? maskState[rowBase - ovW + dx] : 0
+                let down = dy + 1 < ovH ? maskState[rowBase + ovW + dx] : 0
+
+                if s == 1 {
+                    let isEdge = (left != 1 || right != 1 || up != 1 || down != 1)
+                    if isEdge {
+                        rgba[idx] = 255; rgba[idx + 1] = 104; rgba[idx + 2] = 136; rgba[idx + 3] = 236
+                    } else {
+                        rgba[idx] = 235; rgba[idx + 1] = 59; rgba[idx + 2] = 90; rgba[idx + 3] = 92
+                    }
+                } else if s == 2 {
+                    let isEdge = (left != 2 || right != 2 || up != 2 || down != 2)
+                    if isEdge {
+                        rgba[idx] = 255; rgba[idx + 1] = 200; rgba[idx + 2] = 40; rgba[idx + 3] = 240
+                    } else {
+                        rgba[idx] = 255; rgba[idx + 1] = 179; rgba[idx + 2] = 0; rgba[idx + 3] = 112
+                    }
+                } else if s == 3 {
+                    let isEdge = (left != 3 || right != 3 || up != 3 || down != 3)
+                    if isEdge {
+                        rgba[idx] = 64; rgba[idx + 1] = 232; rgba[idx + 2] = 112; rgba[idx + 3] = 240
+                    } else {
+                        rgba[idx] = 48; rgba[idx + 1] = 209; rgba[idx + 2] = 88; rgba[idx + 3] = 98
+                    }
+                } else if haloRefinementEnabled {
+                    let touchesRefined = (left == 1 || right == 1 || up == 1 || down == 1 || left == 3 || right == 3 || up == 3 || down == 3)
+                    if touchesRefined {
+                        // Crisp 1-px cyan outer contour indicating HaloRefiner boundary
+                        rgba[idx] = 56; rgba[idx + 1] = 214; rgba[idx + 2] = 255; rgba[idx + 3] = 220
                     }
                 }
             }

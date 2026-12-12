@@ -155,6 +155,9 @@ public struct RetouchSettings: Codable, Equatable, Sendable {
     public var featherRadius: Float
     public var roiPadding: Int
     public var confidenceAutoThreshold: Float
+    public var useANECascade: Bool
+    public var haloRefinementStrength: Float
+    public var linearLightRestoration: Bool
 
     public init(
         sensitivity: Float = 0.60,
@@ -170,7 +173,10 @@ public struct RetouchSettings: Codable, Equatable, Sendable {
         preferredAlgorithm: RestorationAlgorithm = .adaptive,
         featherRadius: Float = 1.75,
         roiPadding: Int = 16,
-        confidenceAutoThreshold: Float = 0.75
+        confidenceAutoThreshold: Float = 0.75,
+        useANECascade: Bool = true,
+        haloRefinementStrength: Float = 0.75,
+        linearLightRestoration: Bool = true
     ) {
         self.sensitivity = sensitivity
         self.minDefectArea = minDefectArea
@@ -186,10 +192,46 @@ public struct RetouchSettings: Codable, Equatable, Sendable {
         self.featherRadius = featherRadius
         self.roiPadding = roiPadding
         self.confidenceAutoThreshold = confidenceAutoThreshold
+        self.useANECascade = useANECascade
+        self.haloRefinementStrength = haloRefinementStrength
+        self.linearLightRestoration = linearLightRestoration
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.sensitivity = try c.decode(Float.self, forKey: .sensitivity)
+        self.minDefectArea = try c.decode(Int.self, forKey: .minDefectArea)
+        self.maxDefectArea = try c.decode(Int.self, forKey: .maxDefectArea)
+        self.minContrastSigma = try c.decode(Float.self, forKey: .minContrastSigma)
+        self.preservePeriodicRidges = try c.decode(Bool.self, forKey: .preservePeriodicRidges)
+        self.ridgeSuppressionStrength = try c.decode(Float.self, forKey: .ridgeSuppressionStrength)
+        self.specularHighlightProtection = try c.decode(Float.self, forKey: .specularHighlightProtection)
+        self.edgeProtectionStrength = try c.decode(Float.self, forKey: .edgeProtectionStrength)
+        self.hairSensitivity = try c.decode(Float.self, forKey: .hairSensitivity)
+        self.smudgeSensitivity = try c.decode(Float.self, forKey: .smudgeSensitivity)
+        self.preferredAlgorithm = try c.decode(RestorationAlgorithm.self, forKey: .preferredAlgorithm)
+        self.featherRadius = try c.decode(Float.self, forKey: .featherRadius)
+        self.roiPadding = try c.decode(Int.self, forKey: .roiPadding)
+        self.confidenceAutoThreshold = try c.decode(Float.self, forKey: .confidenceAutoThreshold)
+        self.useANECascade = try c.decodeIfPresent(Bool.self, forKey: .useANECascade) ?? true
+        self.haloRefinementStrength = try c.decodeIfPresent(Float.self, forKey: .haloRefinementStrength) ?? 0.75
+        self.linearLightRestoration = try c.decodeIfPresent(Bool.self, forKey: .linearLightRestoration) ?? true
     }
 }
 
 // MARK: - Defect & Restoration Enums
+
+public enum SemanticCandidateClass: String, Codable, CaseIterable, Sendable {
+    case brightDust
+    case darkDust
+    case hairOrLint
+    case smudge
+    case cleanSurfaceTexture
+    case structuralEdgeOrBevel
+    case textLogoOrBarcode
+    case specularGlare
+    case unknown
+}
 
 public enum DefectType: String, Codable, CaseIterable, Sendable {
     case brightDust
@@ -445,6 +487,9 @@ public struct DefectCandidate: Codable, Identifiable, Equatable, Sendable {
     public var recommendedAlgorithm: RestorationAlgorithm
     public var isEnabled: Bool
     public var localMask: BitMask
+    public var semanticClass: SemanticCandidateClass
+    public var classifierScore: Float?
+    public var chromaContrast: Float
 
     public init(
         id: UUID = UUID(),
@@ -457,7 +502,10 @@ public struct DefectCandidate: Codable, Identifiable, Equatable, Sendable {
         meanContrastSigma: Float,
         recommendedAlgorithm: RestorationAlgorithm,
         isEnabled: Bool = true,
-        localMask: BitMask
+        localMask: BitMask,
+        semanticClass: SemanticCandidateClass = .unknown,
+        classifierScore: Float? = nil,
+        chromaContrast: Float = 0
     ) {
         self.id = id
         self.type = type
@@ -470,6 +518,27 @@ public struct DefectCandidate: Codable, Identifiable, Equatable, Sendable {
         self.recommendedAlgorithm = recommendedAlgorithm
         self.isEnabled = isEnabled
         self.localMask = localMask
+        self.semanticClass = semanticClass
+        self.classifierScore = classifierScore
+        self.chromaContrast = chromaContrast
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(UUID.self, forKey: .id)
+        self.type = try c.decode(DefectType.self, forKey: .type)
+        self.confidence = try c.decode(Float.self, forKey: .confidence)
+        self.tier = try c.decode(ConfidenceTier.self, forKey: .tier)
+        self.bounds = try c.decode(PixelRect.self, forKey: .bounds)
+        self.area = try c.decode(Int.self, forKey: .area)
+        self.aspectRatio = try c.decode(Float.self, forKey: .aspectRatio)
+        self.meanContrastSigma = try c.decode(Float.self, forKey: .meanContrastSigma)
+        self.recommendedAlgorithm = try c.decode(RestorationAlgorithm.self, forKey: .recommendedAlgorithm)
+        self.isEnabled = try c.decode(Bool.self, forKey: .isEnabled)
+        self.localMask = try c.decode(BitMask.self, forKey: .localMask)
+        self.semanticClass = try c.decodeIfPresent(SemanticCandidateClass.self, forKey: .semanticClass) ?? .unknown
+        self.classifierScore = try c.decodeIfPresent(Float.self, forKey: .classifierScore)
+        self.chromaContrast = try c.decodeIfPresent(Float.self, forKey: .chromaContrast) ?? 0
     }
 }
 

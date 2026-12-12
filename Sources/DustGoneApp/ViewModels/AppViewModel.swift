@@ -239,6 +239,7 @@ public final class AppViewModel {
     public var restorationIntensity: Float = 1.0
     public var allowML: Bool = false
     public var isCoreMLAvailable: Bool = LaMaInpainter.isModelAvailable()
+    public var isClassifierCoreMLAvailable: Bool = DustPatchClassifier.isCoreMLAvailable()
 
     // MARK: - Tool & Canvas State
     public var activeTool: WorkspaceTool = .panInspect
@@ -290,6 +291,7 @@ public final class AppViewModel {
     public init() {
         self.statusMessage = L("status.ready")
         self.isCoreMLAvailable = LaMaInpainter.isModelAvailable()
+        self.isClassifierCoreMLAvailable = DustPatchClassifier.isCoreMLAvailable()
     }
 
     // MARK: - Computed Properties
@@ -745,6 +747,25 @@ public final class AppViewModel {
         guard allowML != value else { return }
         allowML = value
         scheduleSettingsReapply(redetect: false, immediate: true)
+    }
+
+    public func setUseANECascade(_ value: Bool, immediate: Bool = true) {
+        guard settings.useANECascade != value else { return }
+        settings.useANECascade = value
+        scheduleSettingsReapply(redetect: true, immediate: immediate)
+    }
+
+    public func setHaloRefinementStrength(_ value: Float, immediate: Bool = false) {
+        let clamped = min(max(value, 0.0), 1.0)
+        guard abs(settings.haloRefinementStrength - clamped) > 0.001 else { return }
+        settings.haloRefinementStrength = clamped
+        scheduleSettingsReapply(redetect: true, immediate: immediate)
+    }
+
+    public func setLinearLightRestoration(_ value: Bool, immediate: Bool = true) {
+        guard settings.linearLightRestoration != value else { return }
+        settings.linearLightRestoration = value
+        scheduleSettingsReapply(redetect: false, immediate: immediate)
     }
 
     private func scheduleSettingsReapply(redetect: Bool, immediate: Bool) {

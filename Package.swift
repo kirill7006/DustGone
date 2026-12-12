@@ -29,6 +29,10 @@ let package = Package(
         .target(
             name: "DustGoneCore",
             path: "Sources/DustGoneCore",
+            exclude: ["Resources/.gitkeep"],
+            resources: [
+                .copy("Resources/DustClassifierANE.mlpackage")
+            ],
             linkerSettings: [
                 .linkedFramework("ImageIO"),
                 .linkedFramework("CoreGraphics"),

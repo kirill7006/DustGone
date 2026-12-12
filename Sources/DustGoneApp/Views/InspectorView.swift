@@ -4,6 +4,7 @@ import SwiftUI
 public struct InspectorView: View {
     @Bindable var viewModel: AppViewModel
     @State private var isAdvancedExpanded: Bool = false
+    @State private var isConfirmedExpanded: Bool = false
 
     public init(viewModel: AppViewModel) {
         self.viewModel = viewModel
@@ -27,6 +28,10 @@ public struct InspectorView: View {
                 if viewModel.mode == .semiAutomatic || !viewModel.uncertainCandidates.isEmpty {
                     Divider()
                     uncertainQueueSection
+                }
+                if viewModel.mode == .semiAutomatic && !viewModel.confirmedCandidates.isEmpty {
+                    Divider()
+                    confirmedQueueSection
                 }
             }
             .padding(14)
@@ -102,6 +107,19 @@ public struct InspectorView: View {
             )
 
             sliderRow(
+                title: L("control.halo_refinement"),
+                valueText: "\(Int((viewModel.settings.haloRefinementStrength * 100).rounded()))%",
+                value: Binding(
+                    get: { Double(viewModel.settings.haloRefinementStrength) },
+                    set: { viewModel.setHaloRefinementStrength(Float($0)) }
+                ),
+                range: 0.0...1.0,
+                step: 0.05,
+                identifier: "inspector.halo_refinement_slider",
+                hint: L("a11y.halo_refinement.hint")
+            )
+
+            sliderRow(
                 title: L("control.restoration_intensity"),
                 valueText: "\(Int((viewModel.restorationIntensity * 100).rounded()))%",
                 value: Binding(
@@ -124,6 +142,27 @@ public struct InspectorView: View {
                 step: 1.0,
                 identifier: "inspector.brush_size_slider"
             )
+
+            HStack {
+                Toggle(L("control.ane_cascade"), isOn: Binding(
+                    get: { viewModel.settings.useANECascade },
+                    set: { viewModel.setUseANECascade($0) }
+                ))
+                .font(.caption)
+                .accessibilityLabel(L("control.ane_cascade"))
+                .accessibilityHint(L("a11y.ane_cascade.hint"))
+                .accessibilityIdentifier("inspector.ane_cascade_toggle")
+
+                Spacer()
+                Text(viewModel.isClassifierCoreMLAvailable ? L("control.ane_ready") : L("control.ane_fallback"))
+                    .font(.caption2)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(viewModel.isClassifierCoreMLAvailable ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.15))
+                    .foregroundStyle(viewModel.isClassifierCoreMLAvailable ? Color.accentColor : .secondary)
+                    .clipShape(Capsule())
+                    .accessibilityIdentifier("inspector.ane_status_badge")
+            }
         }
     }
 
@@ -346,6 +385,15 @@ public struct InspectorView: View {
                     .accessibilityIdentifier("inspector.algorithm_picker")
                 }
 
+                Toggle(L("control.linear_light"), isOn: Binding(
+                    get: { viewModel.settings.linearLightRestoration },
+                    set: { viewModel.setLinearLightRestoration($0) }
+                ))
+                .font(.caption)
+                .accessibilityLabel(L("control.linear_light"))
+                .accessibilityHint(L("a11y.linear_light.hint"))
+                .accessibilityIdentifier("inspector.linear_light_toggle")
+
                 HStack {
                     Toggle(L("control.allow_ml"), isOn: Binding(
                         get: { viewModel.allowML },
@@ -434,46 +482,92 @@ public struct InspectorView: View {
 
                 LazyVStack(spacing: 4) {
                     ForEach(viewModel.uncertainCandidates.prefix(50)) { cand in
-                        HStack(spacing: 6) {
-                            Image(systemName: iconForDefect(cand.type))
-                                .font(.caption)
-                                .foregroundStyle(cand.isEnabled ? .green : .orange)
-                                .frame(width: 14)
-
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(localizedDefectName(cand.type))
-                                    .font(.caption.weight(.medium))
-                                Text("\(cand.area) px • \(Int((cand.confidence * 100).rounded()))%")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-
-                            Button {
-                                viewModel.setCandidateApproved(id: cand.id, approved: !cand.isEnabled)
-                            } label: {
-                                Image(systemName: cand.isEnabled ? "checkmark.circle.fill" : "circle")
-                                    .foregroundStyle(cand.isEnabled ? .green : .orange)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(cand.isEnabled ? L("review.reject") : L("review.approve"))
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6)
-                                .fill(viewModel.selectedCandidateID == cand.id ? Color.accentColor.opacity(0.15) : Color.primary.opacity(0.04))
-                        )
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            viewModel.selectedCandidateID = cand.id
-                            viewModel.focusRequestID = cand.id
-                            if viewModel.viewMode != .maskOverlay {
-                                viewModel.viewMode = .maskOverlay
-                            }
-                        }
+                        candidateRow(cand, accentColor: .orange)
                     }
                 }
+            }
+        }
+    }
+
+    private var confirmedQueueSection: some View {
+        DisclosureGroup(isExpanded: $isConfirmedExpanded) {
+            LazyVStack(spacing: 4) {
+                ForEach(viewModel.confirmedCandidates.prefix(50)) { cand in
+                    candidateRow(cand, accentColor: .green)
+                }
+            }
+            .padding(.top, 6)
+        } label: {
+            HStack {
+                Text(L("inspector.section.confirmed"))
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Text("\(viewModel.confirmedCandidates.count)")
+                    .font(.caption2.monospacedDigit())
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.green.opacity(0.18))
+                    .foregroundStyle(.green)
+                    .clipShape(Capsule())
+            }
+        }
+        .accessibilityIdentifier("inspector.confirmed_disclosure")
+    }
+
+    private func candidateRow(_ cand: DefectCandidate, accentColor: Color) -> some View {
+        let semLabel = localizedSemanticClassName(cand)
+        let confPct = Int((cand.confidence * 100).rounded())
+        return HStack(spacing: 6) {
+            Image(systemName: iconForDefect(cand.type))
+                .font(.caption)
+                .foregroundStyle(cand.isEnabled ? .green : accentColor)
+                .frame(width: 14)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(semLabel)
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                    if let aneScore = cand.classifierScore {
+                        Text(LF("review.ane_badge", Int((aneScore * 100).rounded())))
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.accentColor.opacity(0.16))
+                            .foregroundStyle(Color.accentColor)
+                            .clipShape(Capsule())
+                            .accessibilityIdentifier("inspector.candidate_ane_badge")
+                    }
+                }
+                Text("\(cand.area) px • \(confPct)%")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+
+            Button {
+                viewModel.setCandidateApproved(id: cand.id, approved: !cand.isEnabled)
+            } label: {
+                Image(systemName: cand.isEnabled ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(cand.isEnabled ? .green : accentColor)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(cand.isEnabled ? L("review.reject") : L("review.approve"))
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(viewModel.selectedCandidateID == cand.id ? Color.accentColor.opacity(0.15) : Color.primary.opacity(0.04))
+        )
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(candidateAccessibilityLabel(cand, semLabel: semLabel, confPct: confPct))
+        .onTapGesture {
+            viewModel.selectedCandidateID = cand.id
+            viewModel.focusRequestID = cand.id
+            if viewModel.viewMode != .maskOverlay {
+                viewModel.viewMode = .maskOverlay
             }
         }
     }
@@ -492,7 +586,8 @@ public struct InspectorView: View {
         value: Binding<Double>,
         range: ClosedRange<Double>,
         step: Double,
-        identifier: String
+        identifier: String,
+        hint: String? = nil
     ) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack {
@@ -508,6 +603,7 @@ public struct InspectorView: View {
                 .controlSize(.small)
                 .accessibilityLabel(title)
                 .accessibilityValue(valueText)
+                .accessibilityHint(hint ?? "")
                 .accessibilityIdentifier(identifier)
         }
     }
@@ -530,6 +626,22 @@ public struct InspectorView: View {
 
     private func localizedDefectName(_ type: DefectType) -> String {
         L("defect.\(type.rawValue)")
+    }
+
+    private func localizedSemanticClassName(_ cand: DefectCandidate) -> String {
+        if cand.semanticClass == .unknown {
+            return localizedDefectName(cand.type)
+        }
+        return L("semantic.\(cand.semanticClass.rawValue)")
+    }
+
+    private func candidateAccessibilityLabel(_ cand: DefectCandidate, semLabel: String, confPct: Int) -> String {
+        var parts = [semLabel, "\(cand.area) px", "\(confPct)%"]
+        if let ane = cand.classifierScore {
+            parts.append(LF("review.ane_badge", Int((ane * 100).rounded())))
+        }
+        parts.append(cand.isEnabled ? L("review.approve") : L("review.reject"))
+        return parts.joined(separator: ", ")
     }
 
     private func iconForDefect(_ type: DefectType) -> String {

@@ -47,6 +47,274 @@ public enum ColorSpaceManager {
         CGColorSpace(name: CGColorSpace.rommrgb)!
     }
 
+    private static let sRGBICCData: Data? = sRGB.copyICCData() as Data?
+    private static let displayP3ICCData: Data? = displayP3.copyICCData() as Data?
+    private static let adobeRGBICCData: Data? = adobeRGB1998.copyICCData() as Data?
+    private static let proPhotoICCData: Data? = proPhotoRGB.copyICCData() as Data?
+
+    // MARK: - Zero-Allocation Analytical Linearization / Delinearization
+
+    private enum TransferCurve {
+        case linear
+        case sRGB
+        case adobeRGB1998
+        case proPhotoRGB
+        case customICC
+    }
+
+    /// Converts a Float32 planar ROI from its encoded transfer curve into scene-linear light
+    /// in the same primaries using zero-allocation analytical Float32 math for sRGB,
+    /// Display P3, Adobe RGB (1998), and ProPhoto/ROMM RGB, with vImage fallback for custom ICC profiles.
+    public static func linearizeROI(
+        _ roi: PlanarFloatROI,
+        colorSpace: CGColorSpace
+    ) -> PlanarFloatROI {
+        guard !roi.rect.isEmpty else { return roi }
+        let curve = classifyTransferCurve(colorSpace)
+        switch curve {
+        case .linear:
+            return roi
+        case .sRGB, .adobeRGB1998, .proPhotoRGB:
+            var out = roi
+            applyAnalyticalLinearize(curve: curve, roi: &out)
+            return out
+        case .customICC:
+            let linearTarget = linearizedCounterpart(for: colorSpace)
+            return (try? convertROI(roi, from: colorSpace, to: linearTarget)) ?? roi
+        }
+    }
+
+    /// Converts a scene-linear Float32 planar ROI back into `colorSpace`'s encoded transfer curve
+    /// in the same primaries with unclamped Float32 round-trip error `< 1e-6`.
+    public static func delinearizeROI(
+        _ roi: PlanarFloatROI,
+        colorSpace: CGColorSpace
+    ) -> PlanarFloatROI {
+        guard !roi.rect.isEmpty else { return roi }
+        let curve = classifyTransferCurve(colorSpace)
+        switch curve {
+        case .linear:
+            return roi
+        case .sRGB, .adobeRGB1998, .proPhotoRGB:
+            var out = roi
+            applyAnalyticalDelinearize(curve: curve, roi: &out)
+            return out
+        case .customICC:
+            let linearSource = linearizedCounterpart(for: colorSpace)
+            return (try? convertROI(roi, from: linearSource, to: colorSpace)) ?? roi
+        }
+    }
+
+    /// In-place variant of `linearizeROI` with zero heap allocations for analytical curves.
+    public static func linearizeInPlace(
+        _ roi: inout PlanarFloatROI,
+        colorSpace: CGColorSpace
+    ) {
+        guard !roi.rect.isEmpty else { return }
+        let curve = classifyTransferCurve(colorSpace)
+        switch curve {
+        case .linear:
+            return
+        case .sRGB, .adobeRGB1998, .proPhotoRGB:
+            applyAnalyticalLinearize(curve: curve, roi: &roi)
+        case .customICC:
+            let linearTarget = linearizedCounterpart(for: colorSpace)
+            if let converted = try? convertROI(roi, from: colorSpace, to: linearTarget) {
+                roi = converted
+            }
+        }
+    }
+
+    /// In-place variant of `delinearizeROI` with zero heap allocations for analytical curves.
+    public static func delinearizeInPlace(
+        _ roi: inout PlanarFloatROI,
+        colorSpace: CGColorSpace
+    ) {
+        guard !roi.rect.isEmpty else { return }
+        let curve = classifyTransferCurve(colorSpace)
+        switch curve {
+        case .linear:
+            return
+        case .sRGB, .adobeRGB1998, .proPhotoRGB:
+            applyAnalyticalDelinearize(curve: curve, roi: &roi)
+        case .customICC:
+            let linearSource = linearizedCounterpart(for: colorSpace)
+            if let converted = try? convertROI(roi, from: linearSource, to: colorSpace) {
+                roi = converted
+            }
+        }
+    }
+
+    private static func classifyTransferCurve(_ colorSpace: CGColorSpace) -> TransferCurve {
+        if let name = colorSpace.name {
+            switch name {
+            case CGColorSpace.linearSRGB,
+                 CGColorSpace.extendedLinearSRGB,
+                 CGColorSpace.linearDisplayP3,
+                 CGColorSpace.extendedLinearDisplayP3,
+                 CGColorSpace.linearITUR_2020,
+                 CGColorSpace.extendedLinearITUR_2020,
+                 CGColorSpace.linearGray,
+                 CGColorSpace.extendedLinearGray,
+                 CGColorSpace.acescgLinear,
+                 CGColorSpace.genericRGBLinear:
+                return .linear
+
+            case CGColorSpace.sRGB,
+                 CGColorSpace.extendedSRGB,
+                 CGColorSpace.displayP3,
+                 CGColorSpace.extendedDisplayP3:
+                return .sRGB
+
+            case CGColorSpace.adobeRGB1998:
+                return .adobeRGB1998
+
+            case CGColorSpace.rommrgb:
+                return .proPhotoRGB
+
+            default:
+                break
+            }
+        }
+
+        if let icc = colorSpace.copyICCData() as Data? {
+            if let srgb = sRGBICCData, icc == srgb { return .sRGB }
+            if let p3 = displayP3ICCData, icc == p3 { return .sRGB }
+            if let adobe = adobeRGBICCData, icc == adobe { return .adobeRGB1998 }
+            if let romm = proPhotoICCData, icc == romm { return .proPhotoRGB }
+        }
+
+        return .customICC
+    }
+
+    private static func linearizedCounterpart(for colorSpace: CGColorSpace) -> CGColorSpace {
+        if let extLin = CGColorSpaceCreateExtendedLinearized(colorSpace) {
+            return extLin
+        }
+        if let lin = CGColorSpaceCreateLinearized(colorSpace) {
+            return lin
+        }
+        return extendedLinearSRGB
+    }
+
+    private static func applyAnalyticalLinearize(curve: TransferCurve, roi: inout PlanarFloatROI) {
+        let count = roi.rect.area
+        switch curve {
+        case .sRGB:
+            transformChannelInPlace(&roi.red, count: count) { linearizeSRGBSample($0) }
+            transformChannelInPlace(&roi.green, count: count) { linearizeSRGBSample($0) }
+            transformChannelInPlace(&roi.blue, count: count) { linearizeSRGBSample($0) }
+        case .adobeRGB1998:
+            transformChannelInPlace(&roi.red, count: count) { linearizeAdobeRGBSample($0) }
+            transformChannelInPlace(&roi.green, count: count) { linearizeAdobeRGBSample($0) }
+            transformChannelInPlace(&roi.blue, count: count) { linearizeAdobeRGBSample($0) }
+        case .proPhotoRGB:
+            transformChannelInPlace(&roi.red, count: count) { linearizeProPhotoSample($0) }
+            transformChannelInPlace(&roi.green, count: count) { linearizeProPhotoSample($0) }
+            transformChannelInPlace(&roi.blue, count: count) { linearizeProPhotoSample($0) }
+        case .linear, .customICC:
+            break
+        }
+    }
+
+    private static func applyAnalyticalDelinearize(curve: TransferCurve, roi: inout PlanarFloatROI) {
+        let count = roi.rect.area
+        switch curve {
+        case .sRGB:
+            transformChannelInPlace(&roi.red, count: count) { delinearizeSRGBSample($0) }
+            transformChannelInPlace(&roi.green, count: count) { delinearizeSRGBSample($0) }
+            transformChannelInPlace(&roi.blue, count: count) { delinearizeSRGBSample($0) }
+        case .adobeRGB1998:
+            transformChannelInPlace(&roi.red, count: count) { delinearizeAdobeRGBSample($0) }
+            transformChannelInPlace(&roi.green, count: count) { delinearizeAdobeRGBSample($0) }
+            transformChannelInPlace(&roi.blue, count: count) { delinearizeAdobeRGBSample($0) }
+        case .proPhotoRGB:
+            transformChannelInPlace(&roi.red, count: count) { delinearizeProPhotoSample($0) }
+            transformChannelInPlace(&roi.green, count: count) { delinearizeProPhotoSample($0) }
+            transformChannelInPlace(&roi.blue, count: count) { delinearizeProPhotoSample($0) }
+        case .linear, .customICC:
+            break
+        }
+    }
+
+    @inline(__always)
+    private static func transformChannelInPlace(
+        _ channel: inout [Float],
+        count: Int,
+        _ fn: (Float) -> Float
+    ) {
+        channel.withUnsafeMutableBufferPointer { buf in
+            guard let ptr = buf.baseAddress else { return }
+            for i in 0..<count {
+                ptr[i] = fn(ptr[i])
+            }
+        }
+    }
+
+    @inline(__always)
+    private static func linearizeSRGBSample(_ x: Float) -> Float {
+        let a = fabsf(x)
+        let y: Float
+        if a <= 0.04045 {
+            y = a / 12.92
+        } else {
+            y = powf((a + 0.055) / 1.055, 2.4)
+        }
+        return x < 0.0 ? -y : y
+    }
+
+    @inline(__always)
+    private static func delinearizeSRGBSample(_ x: Float) -> Float {
+        let a = fabsf(x)
+        let y: Float
+        if a <= (0.04045 / 12.92) {
+            y = a * 12.92
+        } else {
+            y = 1.055 * powf(a, 1.0 / 2.4) - 0.055
+        }
+        return x < 0.0 ? -y : y
+    }
+
+    @inline(__always)
+    private static func linearizeAdobeRGBSample(_ x: Float) -> Float {
+        let a = fabsf(x)
+        guard a > 0.0 else { return 0.0 }
+        let y = powf(a, 563.0 / 256.0)
+        return x < 0.0 ? -y : y
+    }
+
+    @inline(__always)
+    private static func delinearizeAdobeRGBSample(_ x: Float) -> Float {
+        let a = fabsf(x)
+        guard a > 0.0 else { return 0.0 }
+        let y = powf(a, 256.0 / 563.0)
+        return x < 0.0 ? -y : y
+    }
+
+    @inline(__always)
+    private static func linearizeProPhotoSample(_ x: Float) -> Float {
+        let a = fabsf(x)
+        let y: Float
+        if a < (1.0 / 32.0) {
+            y = a / 16.0
+        } else {
+            y = powf(a, 1.8)
+        }
+        return x < 0.0 ? -y : y
+    }
+
+    @inline(__always)
+    private static func delinearizeProPhotoSample(_ x: Float) -> Float {
+        let a = fabsf(x)
+        let y: Float
+        if a < (1.0 / 512.0) {
+            y = a * 16.0
+        } else {
+            y = powf(a, 1.0 / 1.8)
+        }
+        return x < 0.0 ? -y : y
+    }
+
     /// Converts a Float32 planar ROI between two CGColorSpaces in full Float32 precision
     /// without uint8 rounding.
     public static func convertROI(

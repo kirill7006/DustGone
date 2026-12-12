@@ -12,6 +12,12 @@ struct GUIFunctionalReport: Codable {
     let sourceBitDepth: Int
     let autoCandidateCount: Int
     let semiAutoUncertainCount: Int
+    let aneClassifierAvailable: Bool
+    let aneCascadeVerified: Bool
+    let semanticClassPresent: Bool
+    let classifierScoreCount: Int
+    let haloRefinementToggleVerified: Bool
+    let linearLightToggleVerified: Bool
     let brushRevisionDelta: Int
     let eraserRevisionDelta: Int
     let spotHealRevisionDelta: Int
@@ -82,6 +88,12 @@ enum GUIRunner {
                         sourceBitDepth: 0,
                         autoCandidateCount: 0,
                         semiAutoUncertainCount: 0,
+                        aneClassifierAvailable: DustPatchClassifier.isCoreMLAvailable(),
+                        aneCascadeVerified: false,
+                        semanticClassPresent: false,
+                        classifierScoreCount: 0,
+                        haloRefinementToggleVerified: false,
+                        linearLightToggleVerified: false,
                         brushRevisionDelta: 0,
                         eraserRevisionDelta: 0,
                         spotHealRevisionDelta: 0,
@@ -109,6 +121,57 @@ enum GUIRunner {
             let autoCandidates = snap0.candidateCount
             if autoCandidates <= 0 {
                 failures.append("Expected >0 auto detected candidates, got \(autoCandidates)")
+            }
+
+            // 1b. Verify v0.2.0 ANE Cascade, semanticClass, classifierScore, HaloRefiner, and Scene-Linear Poisson toggles
+            let aneAvailable = DustPatchClassifier.isCoreMLAvailable()
+            if !aneAvailable {
+                failures.append("DustClassifierANE Core ML model not available in app bundle")
+            }
+            let semanticPresent = !vm.candidates.isEmpty && vm.candidates.allSatisfy { $0.semanticClass != .unknown }
+            if !semanticPresent {
+                failures.append("Expected semanticClass on detected candidates")
+            }
+            let scoreCount = vm.candidates.filter { $0.classifierScore != nil }.count
+            if aneAvailable && scoreCount == 0 {
+                failures.append("Expected classifierScore > 0 when DustClassifierANE is available")
+            }
+
+            // Toggle ANE Cascade off -> verify classifierScore clears -> toggle back on
+            vm.setUseANECascade(false, immediate: true)
+            let aneOffDone = await waitUntil(timeout: 15.0) { !vm.isBusy && !vm.settings.useANECascade }
+            let scoresWhenOff = vm.candidates.filter { $0.classifierScore != nil }.count
+            vm.setUseANECascade(true, immediate: true)
+            let aneOnDone = await waitUntil(timeout: 15.0) { !vm.isBusy && vm.settings.useANECascade }
+            let scoresWhenOn = vm.candidates.filter { $0.classifierScore != nil }.count
+            let aneCascadeVerified = aneOffDone && aneOnDone && scoresWhenOff == 0 && (!aneAvailable || scoresWhenOn > 0)
+            if !aneCascadeVerified {
+                failures.append("ANE Cascade toggle verification failed (offDone=\(aneOffDone), onDone=\(aneOnDone), scoresOff=\(scoresWhenOff), scoresOn=\(scoresWhenOn))")
+            }
+
+            // Toggle Halo Refinement strength 0.0 -> 0.85 -> 0.75
+            vm.setHaloRefinementStrength(0.0, immediate: true)
+            let haloOffDone = await waitUntil(timeout: 15.0) { !vm.isBusy && vm.settings.haloRefinementStrength <= 0.01 }
+            vm.setHaloRefinementStrength(0.85, immediate: true)
+            let haloOnDone = await waitUntil(timeout: 15.0) { !vm.isBusy && abs(vm.settings.haloRefinementStrength - 0.85) < 0.01 }
+            vm.viewMode = .maskOverlay
+            await pumpRunLoop(seconds: 0.15)
+            host.layoutSubtreeIfNeeded()
+            let haloToggleVerified = haloOffDone && haloOnDone
+            if !haloToggleVerified {
+                failures.append("Halo Refinement toggle verification failed")
+            }
+
+            // Toggle Scene-Linear Poisson false -> true
+            let revBeforeLin = vm.snapshot?.revision ?? 0
+            vm.setLinearLightRestoration(false, immediate: true)
+            let linOffDone = await waitUntil(timeout: 15.0) { !vm.isBusy && !vm.settings.linearLightRestoration && (vm.snapshot?.revision ?? 0) > revBeforeLin }
+            let revMidLin = vm.snapshot?.revision ?? 0
+            vm.setLinearLightRestoration(true, immediate: true)
+            let linOnDone = await waitUntil(timeout: 15.0) { !vm.isBusy && vm.settings.linearLightRestoration && (vm.snapshot?.revision ?? 0) > revMidLin }
+            let linearToggleVerified = linOffDone && linOnDone
+            if !linearToggleVerified {
+                failures.append("Scene-Linear Poisson toggle verification failed")
             }
 
             // 2. Switch to Semi-Auto & approve/reject uncertain (or toggle candidate if 0 uncertain)
@@ -269,6 +332,12 @@ enum GUIRunner {
                 sourceBitDepth: snap0.sourceBitDepth,
                 autoCandidateCount: autoCandidates,
                 semiAutoUncertainCount: uncertainCount,
+                aneClassifierAvailable: aneAvailable,
+                aneCascadeVerified: aneCascadeVerified,
+                semanticClassPresent: semanticPresent,
+                classifierScoreCount: scoreCount,
+                haloRefinementToggleVerified: haloToggleVerified,
+                linearLightToggleVerified: linearToggleVerified,
                 brushRevisionDelta: brushDelta,
                 eraserRevisionDelta: eraserDelta,
                 spotHealRevisionDelta: spotDelta,
@@ -297,6 +366,12 @@ enum GUIRunner {
                 sourceBitDepth: 0,
                 autoCandidateCount: 0,
                 semiAutoUncertainCount: 0,
+                aneClassifierAvailable: DustPatchClassifier.isCoreMLAvailable(),
+                aneCascadeVerified: false,
+                semanticClassPresent: false,
+                classifierScoreCount: 0,
+                haloRefinementToggleVerified: false,
+                linearLightToggleVerified: false,
                 brushRevisionDelta: 0,
                 eraserRevisionDelta: 0,
                 spotHealRevisionDelta: 0,

@@ -29,7 +29,8 @@ public enum HairDetector: Sendable {
         height: Int,
         scales: [Float] = [1.0, 2.0, 3.2],
         sensitivity: Float = 0.65,
-        localNoiseSigma: [Float]? = nil
+        localNoiseSigma: [Float]? = nil,
+        highRecall: Bool = false
     ) -> HairDetectionResult {
         let count = width * height
         guard width >= 5, height >= 5, luma.count >= count else {
@@ -64,12 +65,19 @@ public enum HairDetector: Sendable {
         var bestScale = [Float](repeating: 0, count: count)
 
         let betaSq2: Float = 2.0 * 0.55 * 0.55
-        let minNoise: Float = 0.004
+        let minNoise: Float = highRecall ? 0.0038 : 0.004
+        let maxSubpixelOffset: Float = highRecall ? 0.98 : 0.95
+        let minSymRatio: Float = highRecall ? 0.34 : 0.36
+        let minSideBalance: Float = highRecall ? 0.21 : 0.22
+        let minPromAbs: Float = highRecall ? 0.0085 : 0.010
+        let minPromSig: Float = highRecall ? 1.0 : 1.1
+        let minRawAbs: Float = highRecall ? 0.0042 : 0.005
+        let minRawSig: Float = highRecall ? 0.46 : 0.5
 
         for sigma in scales {
             let smoothed = MorphologyEngine.gaussianBlur(luma, width: width, height: height, sigma: sigma)
             let s2 = sigma * sigma
-            let d1 = max(2.2, 2.0 * sigma)
+            let d1 = max(2.2, (highRecall && sigma >= 3.0 ? 2.15 : 2.0) * sigma)
             let d2 = d1 + 1.5
 
             smoothed.withUnsafeBufferPointer { smPtr in
@@ -144,12 +152,11 @@ public enum HairDetector: Sendable {
                                         ny = 0.0
                                     }
 
-                                    // Steger subpixel ridge-centerline gate: |t_n| = |(grad · n) / (lambda2 / s2)| <= 0.90 px.
-                                    // Rejects flanks/halos outside dust blobs and step edges.
+                                    // Steger subpixel ridge-centerline gate
                                     let gradN = lx1 * nx + ly1 * ny
                                     let unscaledL2 = absL2 / s2
                                     let subpixelOffset = abs(gradN) / max(unscaledL2, 1e-6)
-                                    guard subpixelOffset <= 0.95 else { continue }
+                                    guard subpixelOffset <= maxSubpixelOffset else { continue }
 
                                     // Bilateral Background Symmetry Check along principal normal n:
                                     // Verify both raw luma and lightly smoothed luma stand out on BOTH sides.
@@ -176,17 +183,17 @@ public enum HairDetector: Sendable {
                                     let maxProm = max(promPlus, promMinus)
                                     let minRawProm = min(rawPromPlus, rawPromMinus)
                                     let sigmaLoc = max(nf[idx], minNoise)
-                                    guard minProm > max(0.010, 1.1 * sigmaLoc),
-                                          minRawProm > max(0.005, 0.5 * sigmaLoc),
+                                    guard minProm > max(minPromAbs, minPromSig * sigmaLoc),
+                                          minRawProm > max(minRawAbs, minRawSig * sigmaLoc),
                                           maxProm > 1e-5 else { continue }
 
                                     let sideDiff = abs(lPlus - lMinus)
                                     let symRatio = minProm / maxProm
-                                    guard symRatio >= 0.36 else { continue }
+                                    guard symRatio >= minSymRatio else { continue }
 
                                     let totalProm = promPlus + promMinus
                                     let sideBalance = max(0.0, 1.0 - sideDiff / max(1.10 * totalProm, 1e-5))
-                                    guard sideBalance >= 0.22 else { continue }
+                                    guard sideBalance >= minSideBalance else { continue }
 
                                     let bilateralWeight = pow(symRatio, 0.70) * sideBalance
                                     let rawRidge = absL2 * anisotropy * bilateralWeight
@@ -209,7 +216,7 @@ public enum HairDetector: Sendable {
 
         // Tangent-guided hysteresis linking
         let clampedSens = min(max(sensitivity, 0.0), 1.0)
-        let tHigh: Float = 3.5 - 1.7 * clampedSens   // ~2.40 at default 0.65
+        let tHigh: Float = highRecall ? (3.25 - 1.6 * clampedSens) : (3.5 - 1.7 * clampedSens)
         let tLow: Float = 0.42 * tHigh
 
         var brightMask = hysteresisLink(

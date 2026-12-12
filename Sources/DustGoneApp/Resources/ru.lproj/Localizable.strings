@@ -80,6 +80,7 @@
 "inspector.section.advanced" = "Расширенные настройки";
 "inspector.section.summary" = "Сводка сессии";
 "inspector.section.uncertain" = "Спорные дефекты";
+"inspector.section.confirmed" = "Подтверждённые дефекты";
 
 /* Primary Controls */
 "control.sensitivity" = "Чувствительность";
@@ -106,6 +107,11 @@
 "control.allow_ml" = "Разрешить Core ML (LaMa)";
 "control.ml_ready" = "Модель готова";
 "control.ml_not_installed" = "Не установлена";
+"control.ane_cascade" = "Каскад ANE";
+"control.ane_ready" = "ANE готов";
+"control.ane_fallback" = "Резерв Swift";
+"control.halo_refinement" = "Уточнение гало";
+"control.linear_light" = "Линейный свет (Poisson)";
 
 /* Algorithms */
 "algo.adaptive" = "Адаптивный (реком.)";
@@ -135,6 +141,19 @@
 "defect.darkDust" = "Тёмная пыль";
 "defect.hairOrLint" = "Ворсинка";
 "defect.smudge" = "Пятно";
+"semantic.brightDust" = "Светлая пыль";
+"semantic.darkDust" = "Тёмная пыль";
+"semantic.hairOrLint" = "Изогнутая ворсинка";
+"semantic.smudge" = "Пятно";
+"semantic.cleanSurfaceTexture" = "Текстура поверхности";
+"semantic.structuralEdgeOrBevel" = "Контур / фаска";
+"semantic.textLogoOrBarcode" = "Текст / логотип";
+"semantic.specularGlare" = "Блик";
+"semantic.unknown" = "Неизвестно";
+"review.ane_badge" = "%d%% ANE";
+"a11y.ane_cascade.hint" = "Фильтрует кандидаты дефектов с помощью классификатора Apple Neural Engine.";
+"a11y.halo_refinement.hint" = "Захватывает оптический ореол PSF и контуры резкости вокруг дефектов.";
+"a11y.linear_light.hint" = "Выполняет восстановление и смешивание Пуассона в линейном свете.";
 
 /* Status & Actions */
 "action.clean" = "Очистить";
