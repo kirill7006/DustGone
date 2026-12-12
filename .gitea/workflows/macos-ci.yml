@@ -1,0 +1,62 @@
+# DustGone macOS CI Workflow (Gitea Actions)
+#
+# NOTE: The host Gitea instance currently has 0 registered macOS runners.
+# Until a self-hosted `macos-arm64` runner is attached to Gitea, run CI locally:
+#   make test
+#
+# This workflow is kept intentionally lightweight and economical:
+# - Single macos-arm64 job with branch concurrency cancellation
+# - Builds Swift targets, runs the full XCTest suite, and executes a fast CLI regression smoke check
+# - Does not download large optional ML weights or run heavy multi-GB benchmarks
+
+name: macOS CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: macos-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build, Test & Smoke Check (macOS arm64)
+    runs-on: macos-arm64
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Print environment info
+        run: |
+          sw_vers
+          uname -m
+          swift --version
+
+      - name: Build all targets
+        run: swift build
+
+      - name: Run unit & integration tests
+        run: swift test
+
+      - name: Short CLI regression smoke check
+        run: |
+          swift run dustgone profiles --json >/dev/null
+          swift run dustgone doctor --json >/dev/null
+          TMP_OUT="${RUNNER_TEMP:-/tmp}/dustgone-ci-smoke.tiff"
+          rm -f "$TMP_OUT"
+          swift run dustgone clean testdata/real_samples/molded_plastic.jpg \
+            --out "$TMP_OUT" \
+            --profile mattePlastic \
+            --mode automatic \
+            --format tiff-lzw \
+            --json >/dev/null
+          test -s "$TMP_OUT"
+          rm -f "$TMP_OUT"
