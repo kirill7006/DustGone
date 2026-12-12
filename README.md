@@ -12,10 +12,11 @@
 
 - **16-bit End-to-End Precision (48-bpp RGB / 64-bpp RGBA):** Lossless decoding and export via `ImageIO` / `CoreGraphics` for 16-bit TIFF (`Uncompressed`, `LZW`, `PackBits`), 16-bit PNG, and 8-bit TIFF/PNG/JPEG without intermediate `uint8` rounding.
 - **100% Bit-Exact Background Invariance:** Pixels where `featherAlpha == 0` remain **bit-for-bit identical** to the original source (`outsideMaskDiffCount == 0`), verified programmatically.
-- **Wide-Gamut Color & Metadata Preservation:** Preserves embedded ICC profiles byte-for-byte (`sRGB`, `Display P3`, `Adobe RGB (1998)`, `ProPhoto / ROMM RGB`) and EXIF/TIFF/IPTC/XMP metadata, while bijectively normalizing EXIF orientations `1...8` to upright coordinates.
-- **Non-Destructive Guard:** Refuses to overwrite the source image (`PrecisionImageIOError.cannotOverwriteSource`, resolving symlinks and standardized paths).
-- **Structural Protection Shields:** Dedicated `textShield` (engraved serials, logos, barcodes), `edgeShield` (crisp product bevels/silhouettes), anisotropic/periodic `textureShield` (brushed metal striations & FDM 3D-print layer ridges), and `specularShield` (studio highlights).
-- **Float32 ROI Restoration + Optional Core ML LaMa:** Native Accelerate/vImage/vDSP Float32 inpainters (`harmonic`, `directional`, `telea`, `navierStokes`, `patchTexture`, `adaptive` router) plus optional local Core ML `LaMaFP32.mlmodelc` (`Float32` Tensor I/O, automatic memory unload after batch or 30s idle).
+- **Wide-Gamut Color & Scene-Linear ROI Restoration:** Preserves embedded ICC profiles byte-for-byte (`sRGB`, `Display P3`, `Adobe RGB (1998)`, `ProPhoto / ROMM RGB`) and EXIF/TIFF/IPTC/XMP metadata (with bijective EXIF `1...8` normalization), while linearizing local Float32 ROIs before solving restoration PDEs (`linearLightRestoration`).
+- **Two-Stage ANE Cascade Classifier (`DustClassifierANE`):** Bundled `294.4 KB` FP16 Core ML `DualScaleDefectNet` (`batchSize = 32`, ANE+GPU `.all`) filtering Stage 1 proposals into 8 semantic classes with temperature-calibrated confidence and a calibrated pure-Swift 16-feature fallback (`--no-ane-cascade`).
+- **Optical PSF + USM `HaloRefiner`:** Fits a local clean-annulus background plane and expands radially to capture soft PSF halo tails and 1–2 px opposite-polarity sharpening rings while stopping cleanly at `edgeShield` and `textShield` boundaries.
+- **Screened `PoissonBlender`, RK2 `DirectionalInpainter` & `SensorNoiseModel`:** Gradient-domain Red-Black SOR Poisson blending, curve-aligned RK2 streamline Hermite restoration for brushed metal and FDM ridges, and signal-dependent Poisson-Gaussian sensor grain synthesis (`sigma^2(I) = a*I + b`).
+- **Non-Destructive Guard & Structural Shields:** Refuses to overwrite source files (`PrecisionImageIOError.cannotOverwriteSource`) and protects logos/serials (`textShield`), bevels (`edgeShield`), periodic striations (`textureShield`), and studio highlights (`specularShield`).
 - **Native macOS GUI + CLI + MCP Server:** SwiftUI + AppKit 3-pane workspace (EN/RU, Light/Dark), `dustgone` CLI, Capture One workflow integration, and stdio JSON-RPC 2.0 MCP server.
 
 ---
@@ -26,11 +27,12 @@
 | :---: | :---: | :---: |
 | ![Light EN](docs/screenshots/dustgone_light_en.png) | ![Dark RU](docs/screenshots/dustgone_dark_ru.png) | ![Split Light](docs/screenshots/dustgone_split_light.png) |
 
-Crop comparisons in [`testdata/examples/`](testdata/examples/):
-- [`example_01_matte_plastic_before_after.png`](testdata/examples/example_01_matte_plastic_before_after.png) — 16-bit matte plastic specular highlight gradient with dust removed cleanly.
-- [`example_02_fdm_print_before_after.png`](testdata/examples/example_02_fdm_print_before_after.png) — curved hair removed across periodic FDM 3D-print layer ridges.
-- [`example_03_anodized_metal_before_after.png`](testdata/examples/example_03_anodized_metal_before_after.png) — straight/curved hairs and dust removed on anodized metal.
-- [`example_04_real_molded_plastic_before_after.png`](testdata/examples/example_04_real_molded_plastic_before_after.png) — real CC0 molded plastic surface dust/scuff cleanup.
+`v0.1.0` vs `v0.2.0` before/after comparison crops in [`testdata/examples/`](testdata/examples/):
+- [`v020_compare_01_matte_plastic.png`](testdata/examples/v020_compare_01_matte_plastic.png) — bright dust and smudge removed cleanly near `DUSTGONE` lettering on matte plastic where `v0.1.0` left residue.
+- [`v020_compare_02_fdm_print.png`](testdata/examples/v020_compare_02_fdm_print.png) — long curved hair removed across periodic FDM layer ridges while keeping ridges and barcode intact.
+- [`v020_compare_03_brushed_metal.png`](testdata/examples/v020_compare_03_brushed_metal.png) — bright specular dust and curved strands removed on brushed metal while preserving `-BRU` embossed text.
+- [`v020_compare_04_real_aqua_metal.png`](testdata/examples/v020_compare_04_real_aqua_metal.png) — real CC0 coated aqua metal macro dust specks removed cleanly without smear residues.
+- Plus original `v0.1.0` examples (`example_01`–`example_05`).
 
 ---
 
@@ -42,10 +44,10 @@ Crop comparisons in [`testdata/examples/`](testdata/examples/):
 ### Build & Run / Сборка и запуск
 
 ```bash
-# 1. Run full Swift test suite (23 tests across 4 suites)
+# 1. Run full Swift test suite (29 tests across 5 suites)
 swift test
 
-# 2. Build Release DustGone.app and CLI, assemble bundle, generate icon, and ad-hoc sign
+# 2. Build Release DustGone.app and CLI, assemble bundle, compile DustClassifierANE.mlmodelc, generate icon, and ad-hoc sign
 ./scripts/build_app.sh
 
 # 3. Launch the native macOS app
@@ -65,7 +67,7 @@ open build/Release/DustGone.app
 
 ### Processing Modes (`ProcessingMode`)
 1. **Auto (`automatic`):** Applies restoration to all `.confirmed` defects automatically.
-2. **Semi-Auto (`semiAutomatic`):** Applies `.confirmed` defects and highlights `.uncertain` candidates in amber rings (bottom review bar + inspector list) for click-to-approve/reject triage.
+2. **Semi-Auto (`semiAutomatic`):** Applies `.confirmed` defects and highlights `.uncertain` candidates in amber rings (with semantic class and `% ANE` badges) for click-to-approve/reject triage.
 3. **Manual (`manual`):** Disables automatic candidates so you paint/heal strictly with manual tools.
 
 ### 7 Material Profiles (`MaterialProfile`)
@@ -81,6 +83,7 @@ open build/Release/DustGone.app
 
 ### Canvas Tools, View Modes & Shortcuts
 - **Tools:** Pan / Inspect (`V`, or Spacebar-drag), Mask Brush (`B`), Mask Eraser (`E`), Spot Heal (`J`), Hair Trace (`L`), Brush Radius (`[` / `]`).
+- **Inspector Controls (`v0.2.0`):** `Sensitivity`, `Halo Refinement` (`0–100%`, default `75%`), `Restoration Intensity`, `ANE Cascade Filter` (`ANE Ready` badge), and `Linear-Light Restoration` toggle (under Advanced Settings).
 - **View Modes:** Result, Original, Draggable Split Before/After (`\`), Mask Overlay (crimson confirmed + pulsing amber uncertain rings).
 - **Zoom & Navigation:** Trackpad pinch-to-zoom, two-finger scroll pan, Fit (`⌘0`), 100% (`⌘1`), 200% (`⌘2`), up to 800% nearest-neighbor pixel zoom with subtle pixel grid at `>= 400%`.
 - **Actions:** Open (`⌘O`), Open Folder (`⇧⌘O`), Export (`⌘E`), Batch Export (`⇧⌘E`), Undo (`⌘Z`), Redo (`⇧⌘Z`), Reset (`⌘R`).
@@ -100,7 +103,10 @@ dustgone mask input.tiff --out mask.png --profile brushedMetal
 # Non-destructive single-image cleaning (defaults to <stem>_cleaned.<ext>)
 dustgone clean input.tiff --out cleaned.tiff --profile fdmPrint --format tiff-lzw
 
-# Optional Core ML LaMaFP32 acceleration for large/complex defects
+# Optional ablation / compatibility flags
+dustgone clean input.tiff --out cleaned.tiff --halo-strength 0.75 --no-ane-cascade --no-halo-refinement --no-linear-light
+
+# Optional Core ML LaMaFP32 / MicroInpaintFP32 acceleration
 dustgone clean input.tiff --out cleaned.tiff --profile mattePlastic --allow-ml
 
 # Batch clean a folder with ResourceGovernor adaptive concurrency
@@ -110,7 +116,7 @@ dustgone batch ./01_To_Clean --out-dir ./02_Cleaned --profile metal --format tif
 dustgone profiles --json
 
 # Benchmark on paired synthetic dataset
-dustgone benchmark testdata/generated/eval --json
+dustgone benchmark testdata/generated/eval_v1 --json
 
 # Start local stdio JSON-RPC 2.0 MCP server (for Antigravity / Codex)
 dustgone mcp
@@ -123,20 +129,20 @@ dustgone mcp
 
 ## Optional Core ML LaMa (`LaMaFP32.mlmodelc`)
 
-DustGone runs **100% natively without ML** using its Accelerate/vImage/vDSP classical Float32 pipeline. For large smudges or complex textures, you can optionally install the Float32 Big-LaMa Core ML model (`[1,3,512,512]` Float32 tensor I/O — zero 8-bit `ct.ImageType` quantization):
+DustGone runs **100% natively** with its bundled `DustClassifierANE` (`294.4 KB`) and Accelerate/vImage/vDSP Float32 restoration pipeline. For large smudges or complex textures, you can optionally install the Float32 Big-LaMa Core ML model (`[1,3,512,512]` Float32 tensor I/O — zero 8-bit `ct.ImageType` quantization):
 
 ```bash
 ./scripts/install_optional_lama_coreml.sh
 ```
 
-This downloads the upstream Apache-2.0 Big-LaMa checkpoint (pinned MD5/SHA-256 verified), converts 2D RFFT/IRFFT Fourier convolutions to exact Float32 DFT matrix multiplications via `scripts/lama_experiment.py`, compiles `LaMaFP32.mlmodelc` (~195 MB), and installs it into `~/Library/Application Support/DustGone/Models/LaMaFP32.mlmodelc` with checksum verification and an Apache-2.0 notice.
+This downloads the upstream Apache-2.0 Big-LaMa checkpoint (pinned MD5/SHA-256 verified), converts 2D RFFT/IRFFT Fourier convolutions to exact Float32 DFT matrix multiplications via `scripts/lama_experiment.py`, compiles `LaMaFP32.mlmodelc`, and installs it into `~/Library/Application Support/DustGone/Models/LaMaFP32.mlmodelc` with checksum verification and an Apache-2.0 notice.
 
 ---
 
 ## Reproducible Benchmarks & Verification
 
 - Full architecture details: [ARCHITECTURE.md](ARCHITECTURE.md)
-- Reproducible metrics, scaling, batch throughput, memory/leak diagnostics, and Stage 3 A/B/C study: [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md)
+- Reproducible metrics, open-source head-to-head comparisons, 12–60 MP scaling, batch throughput, and memory/leak diagnostics: [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md)
 - Readiness checklist & known limitations: [PROJECT_STATE.md](PROJECT_STATE.md)
-- Run resolution scaling benchmarks yourself: `./scripts/run_benchmarks.sh --include-batch`
+- Run resolution scaling benchmarks yourself: `./scripts/run_benchmarks.sh --warm-runs 3 --include-batch`
 - Capture Light/Dark EN/RU UI screenshots: `./scripts/capture_gui_screenshots.sh`

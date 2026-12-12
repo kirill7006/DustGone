@@ -1,141 +1,190 @@
-# DustGone Benchmark & Diagnostics Report
+# DustGone Benchmark & Diagnostics Report (`v0.2.0`)
 
 ## 1. Test Environment & Reproducibility
 
-- **Hardware:** Apple M2 Pro (10-core CPU, 16 GB Unified Memory, Metal GPU `Apple M2 Pro`)
+- **Hardware:** Apple M2 Pro (10-core CPU, 16 GB Unified Memory, Metal GPU `Apple M2 Pro`, Apple Neural Engine)
 - **OS & Toolchain:** macOS `27.2.1` (Build `26B131`), Swift 6.0 Release builds
 - **Reproducible Commands:**
   - `swift test`
-  - `.build/release/dustgone benchmark testdata/generated/cal --json`
-  - `.build/release/dustgone benchmark testdata/generated/eval --json`
+  - `.build/release/dustgone benchmark testdata/generated/eval_v1 --json`
+  - `.build/release/dustgone benchmark testdata/generated/test_v2 --json`
   - `./scripts/run_benchmarks.sh --warm-runs 3 --include-batch`
-  - `build/Release/DustGone.app/Contents/MacOS/DustGone --gui-functional-test /tmp/dg_gui_final.json`
+  - `build/Release/DustGone.app/Contents/MacOS/DustGone --gui-functional-test /tmp/dg_v020_gui_final.json`
+  - `.bench-venv/bin/python scripts/compare_open_source.py --dataset testdata/generated/eval_v1`
 
 ---
 
-## 2. Detection Quality: Calibration vs Held-Out Evaluation (`testdata/generated/`)
+## 2. Two-Stage ANE Cascade Progression (`val_v2`, Iter 0 → Iter 4)
 
-Evaluated in Release mode using frozen parameters (`MaterialProfile` defaults, `.confirmed` candidates). Calibration (`cal`, seed `1001`, 12 x `1280x960` 16-bit TIFFs) was used for tuning; Evaluation (`eval`, seed `2026`, 18 x `1280x960` 16-bit TIFFs) was strictly held out.
+Measured in Release mode on `val_v2` (16 x `1280x960` 16-bit TIFFs). `DualScaleDefectNet` (`130,828` parameters, `294.4 KB` FP16 `DustClassifierANE.mlpackage`, `304.6 KB` compiled `.mlmodelc`) was trained on `train_v2` + `real_dev` proposals without ever touching `eval_v1`, `test_v2`, or `real_test`.
 
-| Dataset | Samples | Simple-Surface Obj Precision | All-Surface Obj Precision | Pixel Precision | Pixel Recall | Pixel F1 | Pixel IoU | Dust Recall | Hair Recall | Shield FPs (`text / edge / tex`) | Wall Time | Peak `phys_footprint` |
+| Iteration | Classifier | Best Val Acc / Prec / Rec (`T`) | Simple Obj Prec | Matte/Glossy Obj Prec | All Obj Prec | Obj Recall | Dust Recall | Hair Recall | Shield FPs (`text / edge / tex`) | PSNR (16-bit) | Local SSIM | $\Delta E_{00}$ Mean | Seam Jump | Peak `phys_footprint` |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Iter 0 (`v0.1.0` flags off)** | Pure-Swift baseline | — | 0.549 | 0.612 | 0.623 | 0.686 | 0.739 | 0.664 | `33 / 10 / 10` | 18.42 dB | 0.6969 | 6.523 | 1.191 | 284.3 MB |
+| **Iter 1 (pre-95)** | `DustClassifierANE` (90.4K) | `0.934 / 0.891 / 0.510` (`T=0.855`) | 0.904 | 0.936 | 0.807 | 0.495 | 0.526 | 0.511 | `5 / 2 / 8` | 19.29 dB | 0.6924 | 6.544 | 1.233 | 1,018.3 MB |
+| **Iter 1c (post-95)** | `DustClassifierANE` (90.4K) | `0.934 / 0.891 / 0.510` (`T=0.855`) | 0.870 | 0.867 | 0.873 | 0.686 | 0.718 | 0.744 | `4 / 6 / 3` | 18.91 dB | 0.7166 | 6.215 | 1.216 | 787.2 MB |
+| **Iter 2** | `DustClassifierANE` (130.8K) | `0.941 / 0.878 / 0.672` (`T=0.850`) | 0.883 | 0.914 | 0.880 | 0.752 | 0.789 | 0.759 | `2 / 5 / 4` | 19.36 dB | 0.7362 | 5.858 | 1.203 | 871.6 MB |
+| **Iter 3 (Classical)** | `DustClassifierANE` (130.8K) | `0.953 / 0.861 / 0.595` (`T=1.020`) | **0.917** | 0.889 | 0.868 | 0.740 | 0.768 | 0.735 | `3 / 6 / 5` | 19.48 dB | 0.7383 | 5.894 | 1.174 | 891.9 MB |
+| **Iter 3 (+ MicroInpaint)** | `DustClassifierANE` (130.8K) | `0.953 / 0.861 / 0.595` (`T=1.020`) | **0.917** | 0.889 | 0.868 | 0.740 | 0.768 | 0.735 | `3 / 6 / 5` | 19.59 dB | 0.7339 | 5.849 | 1.185 | 959.7 MB |
+| **Iter 4 (`v0.2.0` final)** | `DustClassifierANE` (130.8K) | `0.947 / 0.841 / 0.628` (`T=0.950`) | 0.911 | **0.910** | 0.849 | **0.780** | **0.812** | **0.798** | `5 / 8 / 8` | **19.96 dB** | **0.7478** | **5.686** | **1.159** | 892.6 MB |
+
+---
+
+## 3. Locked Held-Out Synthetic Benchmarks (`eval_v1` & `test_v2`)
+
+Evaluated in Release mode on `5d157aa` (commit `v0.2.0`) with zero parameter tuning against held-out splits. Across **all** runs below: `totalOutsideMaskDiffs = 0`, `allBitDepthMatch = true`, and `allICCMatch = true` (`sRGB`, `Display P3`, `Adobe RGB (1998)`, `ProPhoto RGB`).
+
+### `eval_v1` (18 x `1280x960` 16-bit TIFFs): `v0.1.0` vs `v0.2.0`
+
+| Configuration | Core ML ANE | Simple Obj Prec | Matte/Glossy Obj Prec | All Obj Prec | Obj Recall | Dust Recall | Hair Recall | Pixel F1 / IoU | Shield FPs (`text / edge / tex`) | PSNR (16-bit) | Local SSIM | $\Delta E_{00}$ Mean / P95 | Sharpness Ratio | Seam Jump | Wall Time | Peak `phys_footprint` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`v0.1.0` (flags off)** | `false` | 0.927 | 0.951 | **0.875** | 0.650 | 0.750 | 0.559 | `0.495 / 0.352` | `0 / 6 / 6` (`27` FP) | 13.25 dB | 0.6216 | `12.021 / 73.823` | 16.038 | 8.723 | 13.92 s | 283.2 MB |
+| **`v0.2.0` (final default)** | `true` | **0.983** | **1.000** | 0.868 | **0.764** | **0.816** | **0.725** | **`0.525 / 0.385`** | `5 / 8 / 6` (`38` FP) | **14.20 dB** | **0.6989** | **`9.711 / 73.693`** | **12.502** | **6.608** | 17.32 s | 345.2 MB |
+
+- **Key `v0.2.0` gains on `eval_v1`:** Hair recall jumped `+16.6 pp` (`0.559 → 0.725`), dust recall `+6.6 pp` (`0.750 → 0.816`), simple-surface object precision reached `0.983` (`matte/glossy = 1.000`), SSIM improved `+0.0773`, PSNR `+0.96 dB`, mean $\Delta E_{00}$ dropped `12.021 → 9.711`, and seam jump dropped `8.723 → 6.608`.
+
+### `test_v2` (24 x `1280x960` 16-bit TIFFs, harder curves/halos/textures): `v0.1.0` vs `v0.2.0` vs Block D Ablation
+
+| Configuration | Core ML ANE | MicroInpaint | Simple Obj Prec | Matte/Glossy Obj Prec | All Obj Prec | Obj Recall | Dust Recall | Hair Recall | Shield FPs (`text / edge / tex`) | PSNR (16-bit) | Local SSIM | $\Delta E_{00}$ Mean / P95 | Sharpness Ratio | Seam Jump | Wall Time | Peak `phys_footprint` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`v0.1.0` (flags off)** | `false` | `false` | 0.692 | 0.601 | 0.732 | 0.652 | 0.633 | 0.768 | `39 / 9 / 12` (`180` FP) | 17.49 dB | 0.6990 | `6.996 / 44.797` | 7.171 | 1.365 | 22.93 s | 275.6 MB |
+| **`v0.2.0` (final default)** | `true` | `false` | **0.835** | **0.803** | **0.818** | **0.695** | **0.694** | **0.820** | `9 / 16 / 12` (`92` FP) | **19.11 dB** | **0.7553** | **`5.904 / 56.309`** | **5.848** | **1.250** | 35.44 s | 331.9 MB |
+| **`v0.2.0` + `MicroInpaintFP32`** *(pre-final ablation)* | `true` | `true` | 0.811 | 0.781 | 0.807 | 0.690 | 0.695 | 0.820 | `8 / 20 / 12` (`96` FP) | 18.88 dB | 0.7448 | `5.971 / 40.545` | 8.122 | 1.273 | 43.18 s | 1,374.3 MB |
+
+*(Note: `v0.2.0 + MicroInpaintFP32` was measured on the pre-final linear-light build where classical baseline scored `18.69 dB / SSIM 0.7514 / dE2000 6.054 / 1,279.8 MB`.)*
+
+### Block D (`MicroInpaintFP32.mlmodelc`, 13.76 MB) Ablation Verdict
+- On `val_v2` (Iter 3), enabling `MicroInpaintFP32` raised PSNR by `+0.107 dB` (`19.48 → 19.59 dB`) and lowered mean $\Delta E_{00}$ (`5.894 → 5.849`), while lowering local SSIM (`0.7383 → 0.7339`), increasing sharpness ratio (`1.880 → 2.530`), increasing boundary seam jump (`1.174 → 1.185`), and adding `+67.8 MB` footprint (`891.9 → 959.7 MB`).
+- On `test_v2`, enabling `MicroInpaintFP32` lowered P95 $\Delta E_{00}$ (`56.42 → 40.54`) and nudged PSNR (`18.69 → 18.88 dB`), at the cost of lower SSIM (`0.7514 → 0.7448`), higher sharpness ratio (`5.768 → 8.122`), higher seam jump (`1.262 → 1.273`), and `+94.5 MB` peak footprint (`1,279.8 → 1,374.3 MB`).
+- **Verdict:** Shipped strictly as an **opt-in** flag (`--allow-micro-inpaint`); default `v0.2.0` uses the pure Swift/Accelerate linear-light `DirectionalInpainter` + `PoissonBlender` + `SensorNoiseModel` path, which achieves higher SSIM, lower seam jumps, and lower memory without requiring the `13.76 MB` model.
+
+---
+
+## 4. Locked Real-World Held-Out Split (`real_test`, 6 CC0/PD Photographs)
+
+Measured on `5d157aa` Release `dustgone clean` (`useANECascade=true`, `haloRefinementStrength=0.75`, `linearLightRestoration=true`, `usedLaMa=false`):
+
+| Image (`real_test`) | Dimensions | Profile | `v0.1.0` Detected / Applied | `v0.2.0` Detected (`Conf / Unc`) | `v0.2.0` Breakdown (`bright / dark / hair / smudge`) | `v0.2.0` Changed Pixels | `v0.2.0` Engine / Wall (s) |
+| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: |
+| `anodized_rings_macro.jpg` | `2124x3191` | `metal` | `1,926 / 497` | `1,679` (`1,554 / 125`) | `842 / 485 / 161 / 191` | 617,648 | `27.086 / 31.044` |
+| `aqua_dusty_metal.jpg` | `1774x1774` | `metal` | `5,554 / 1,473` | `780` (`723 / 57`) | `56 / 0 / 0 / 724` | 428,627 | `13.987 / 16.758` |
+| `coarse_matte_plastic.jpg` | `993x993` | `mattePlastic` | `2,481 / 772` | **`4`** (`2 / 2`) | `0 / 1 / 3 / 0` | **1,998** | **`0.029 / 0.959`** |
+| `ic_laser_markings.jpg` | `1920x1440` | `mattePlastic` | `552 / 184` | `423` (`360 / 63`) | `126 / 86 / 171 / 40` | 171,250 | `5.455 / 7.505` |
+| `pale_blue_plastic.jpg` | `1132x1132` | `mattePlastic` | `778 / 76` | `363` (`179 / 184`) | `3 / 0 / 3 / 357` | 20,921 | `0.892 / 1.962` |
+| `woven_fabric_macro.jpg` | `1920x1440` | `complexTexture` | `1,410 / 701` | `724` (`662 / 62`) | `53 / 273 / 390 / 8` | 219,786 | `10.232 / 12.604` |
+
+Notice on coarse clean plastic (`coarse_matte_plastic.jpg`), the ANE cascade eliminated `> 99%` of texture false positives (`2,481` raw proposals in `v0.1.0` → `4` in `v0.2.0`, cutting elapsed time from `1.715s` to `0.029s`).
+
+---
+
+## 5. Head-to-Head Open-Source Comparative Benchmarks (`scripts/compare_open_source.py`)
+
+Measured on `eval_v1` (18 16-bit TIFFs), `test_v2` (24 16-bit TIFFs), and `real_test` (6 real photographs) with isolated RSS measurements (`[auto]` uses each tool's native detector or DustGone's masks for inpainting-only baselines; `[oracle]` feeds ground-truth `gtMask` to measure pure restoration ceiling).
+
+### 5A. `eval_v1` (18 x `1280x960` 16-bit TIFFs)
+
+| System / Baseline | Mode | Obj Prec / Rec / F1 | Dust / Hair Rec | Shield FPs (any) | Outside-Mask Diffs | Unique 16-bit Levels (`ROI / GT`) | PSNR (16-bit) | Local SSIM | $\Delta E_{00}$ Mean / P95 | Seam Jump | Wall (s) | Peak RSS |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`cal` (seed 1001)** | 12 | **0.986** | **0.951** | 0.849 | 0.480 | 0.585 | 0.431 | **0.842** | **0.774** | `0 / 0 / 4` | 6.98 s | 254.3 MB |
-| **`eval` (seed 2026, held-out)** | 18 | **0.923** | **0.869** | 0.773 | 0.406 | 0.504 | 0.358 | **0.812** | **0.601** | `0 / 9 / 8` | 10.65 s | 258.0 MB |
+| **`DustGone v0.2.0` (Swift Release)** | `auto` | **`0.868 / 0.764 / 0.813`** | **`0.816 / 0.725`** | **19** (`38` total FP) | **`0`** | **16-bit native** | 14.20 dB | 0.6989 | `9.711 / 73.693` | 6.608 | 17.32 s | **345.2 MB** |
+| **`ishaanpilar/pristine` (bright)** | `auto` | `0.425 / 0.460 / 0.422` | `0.553 / 0.292` | 190 | **21,494,519** | `218.4 / 31,605.9` (8-bit!) | 16.30 dB | 0.4884 | `8.067 / 53.659` | 1.091 | 24.65 s | 1,126.6 MB |
+| **`ishaanpilar/pristine` (both)** | `auto` | `0.621 / 0.320 / 0.377` | `0.400 / 0.197` | 99 | **22,013,110** | `184.8 / 7,965.1` (8-bit!) | 22.23 dB | 0.7170 | `4.199 / 64.949` | 3.985 | 43.51 s | 1,028.8 MB |
+| **OpenCV `TELEA` (`cv2`)** | `auto` | *(DustGone mask)* | *(DustGone)* | *(23)* | `0` | `201.7 / 10,488.2` (8-bit!) | 23.13 dB | 0.7383 | `4.059 / 50.933` | 3.015 | 0.27 s | 977.0 MB |
+| **OpenCV `NS` (`cv2`)** | `auto` | *(DustGone mask)* | *(DustGone)* | *(23)* | `0` | `198.4 / 10,488.2` (8-bit!) | 22.76 dB | 0.7540 | `3.842 / 62.013` | 1.979 | 0.29 s | 979.2 MB |
+| **`skimage` Biharmonic (`Float32`)** | `auto` | *(DustGone mask)* | *(DustGone)* | *(23)* | `0` | `10,611.8 / 10,488.2` | 23.29 dB | 0.7752 | `3.393 / 54.510` | 1.782 | 0.86 s | 1,019.6 MB |
+| **IOPaint / `Big-LaMa` (`uint8`)** | `auto` | *(DustGone mask)* | *(DustGone)* | *(23)* | `0` | `209.9 / 10,488.2` (8-bit!) | **23.62 dB** | **0.9154** | `2.607 / 57.716` | 2.838 | 18.69 s | 1,397.8 MB |
+| **`Big-LaMa` (`Float32` Core ML)** | `auto` | *(DustGone mask)* | *(DustGone)* | *(23)* | `0` | **`11,758.3 / 10,488.2`** | 23.60 dB | 0.9153 | **`2.562 / 57.238`** | 2.824 | 18.52 s | 1,399.8 MB |
+| **OpenCV `TELEA` (`oracle` GT)** | `oracle` | — | — | — | `0` | `187.6 / 9,192.6` | 26.24 dB | 0.8038 | `2.902 / 22.824` | 1.857 | 0.20 s | 944.0 MB |
+| **OpenCV `NS` (`oracle` GT)** | `oracle` | — | — | — | `0` | `183.4 / 9,192.6` | 27.01 dB | 0.8255 | `2.471 / 21.610` | 1.211 | 0.20 s | 940.1 MB |
+| **`skimage` Biharmonic (`oracle` GT)** | `oracle` | — | — | — | `0` | `9,333.3 / 9,192.6` | 28.50 dB | 0.8487 | `2.000 / 17.526` | 1.058 | 0.60 s | 945.8 MB |
+| **`Big-LaMa` (`uint8`, `oracle` GT)** | `oracle` | — | — | — | `0` | `198.1 / 9,192.6` | **34.29 dB** | 0.9718 | `1.493 / 10.217` | 1.461 | 21.13 s | 1,239.1 MB |
+| **`Big-LaMa` (`Float32`, `oracle` GT)** | `oracle` | — | — | — | `0` | **`10,386.3 / 9,192.6`** | 34.25 dB | **0.9719** | **`1.439 / 10.149`** | 1.456 | 19.72 s | 1,375.8 MB |
 
-- **Simple surfaces** = `mattePlastic`, `glossyPlastic`, `anodizedMetal`.
-- **16-Bit & Color Invariance across both `cal` and `eval`:** `outsideMaskDiffs = 0` (`100%` bit-exact invariance outside processed ROIs), `allBitDepthMatch = true`, `allICCMatch = true` across `sRGB`, `Display P3`, `Adobe RGB (1998)`, and `ProPhoto RGB`.
+### 5B. `test_v2` (24 x `1280x960` 16-bit TIFFs)
 
----
+| System / Baseline | Mode | Obj Prec / Rec / F1 | Dust / Hair Rec | Shield FPs (any) | Outside-Mask Diffs | Unique 16-bit Levels (`ROI / GT`) | PSNR (16-bit) | Local SSIM | $\Delta E_{00}$ Mean / P95 | Seam Jump | Wall (s) | Peak RSS |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`DustGone v0.2.0` (Swift Release)** | `auto` | **`0.818 / 0.695 / 0.752`** | **`0.694 / 0.820`** | **37** (`92` total FP) | **`0`** | **16-bit native** | 19.11 dB | 0.7553 | `5.904 / 56.309` | **1.250** | 35.44 s | **331.9 MB** |
+| **`ishaanpilar/pristine` (bright)** | `auto` | `0.295 / 0.327 / 0.293` | `0.382 / 0.242` | 381 | **28,637,484** | `205.5 / 30,485.8` | 18.50 dB | 0.5326 | `7.292 / 54.480` | 2.051 | 30.30 s | 1,232.9 MB |
+| **`ishaanpilar/pristine` (both)** | `auto` | `0.244 / 0.217 / 0.211` | `0.301 / 0.094` | 173 | **29,308,831** | `191.2 / 11,035.3` | **23.57 dB** | 0.7324 | `4.554 / 43.740` | 2.981 | 53.75 s | 1,140.8 MB |
+| **OpenCV `TELEA` (`auto`)** | `auto` | *(DustGone mask)* | *(DustGone)* | *(22)* | `0` | `196.5 / 16,894.4` | 21.90 dB | 0.6617 | `5.099 / 59.562` | 2.221 | 0.77 s | 1,127.2 MB |
+| **OpenCV `NS` (`auto`)** | `auto` | *(DustGone mask)* | *(DustGone)* | *(22)* | `0` | `197.0 / 16,894.4` | 21.82 dB | 0.6696 | `5.005 / 70.964` | 1.192 | 0.97 s | 1,121.9 MB |
+| **`skimage` Biharmonic (`auto`)** | `auto` | *(DustGone mask)* | *(DustGone)* | *(22)* | `0` | `17,266.0 / 16,894.4` | 22.32 dB | 0.6915 | `5.332 / 56.860` | 1.581 | 2.67 s | 1,293.5 MB |
+| **IOPaint / `Big-LaMa` (`uint8`, `auto`)** | `auto` | *(DustGone mask)* | *(DustGone)* | *(22)* | `0` | `214.0 / 16,894.4` | 22.09 dB | 0.7804 | `4.667 / 65.677` | 2.338 | 30.13 s | 1,382.5 MB |
+| **`Big-LaMa` (`Float32`, `auto`)** | `auto` | *(DustGone mask)* | *(DustGone)* | *(22)* | `0` | **`16,894.3 / 16,894.4`** | 22.10 dB | **0.7814** | **`4.616 / 65.173`** | 2.322 | 28.99 s | 1,529.5 MB |
+| **OpenCV `TELEA` (`oracle` GT)** | `oracle` | — | — | — | `0` | `197.4 / 15,249.8` | 26.04 dB | 0.7635 | `3.305 / 38.331` | 1.493 | 0.45 s | 1,060.1 MB |
+| **OpenCV `NS` (`oracle` GT)** | `oracle` | — | — | — | `0` | `199.8 / 15,249.8` | 26.35 dB | 0.7760 | `3.045 / 38.379` | 0.966 | 0.52 s | 1,063.0 MB |
+| **`skimage` Biharmonic (`oracle` GT)** | `oracle` | — | — | — | `0` | `18,144.2 / 15,249.8` | 26.50 dB | 0.7938 | `3.582 / 41.007` | 0.935 | 1.51 s | 1,070.7 MB |
+| **`Big-LaMa` (`uint8`, `oracle` GT)** | `oracle` | — | — | — | `0` | `214.7 / 15,249.8` | 34.02 dB | 0.9613 | `1.582 / 11.120` | 1.382 | 29.47 s | 1,492.0 MB |
+| **`Big-LaMa` (`Float32`, `oracle` GT)** | `oracle` | — | — | — | `0` | **`17,484.6 / 15,249.8`** | **34.03 dB** | **0.9618** | **`1.515 / 11.016`** | 1.373 | 29.56 s | 1,492.9 MB |
 
-## 3. Real-World CC0 / Public Domain Photographs (`testdata/real_samples/`)
+### 5C. `real_test` (6 Real-World Photographs) Open-Source Baselines
 
-Processed with Release Hybrid Config B (`allowML: true`, `adaptive` router):
+| System / Baseline | Wall (s) | Mean (s/img) | Peak RSS | Mean Detected Pixels | Outside-Mask Diffs | Mean Unique 16-bit Levels |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`ishaanpilar/pristine` (bright)** | 30.71 s | 5.119 s | 1,572.4 MB | 35,271.5 | **518,374** | 163.3 |
+| **`ishaanpilar/pristine` (both)** | 48.98 s | 8.164 s | 2,229.7 MB | 21,461.5 | **230,543** | 184.0 |
+| **OpenCV `TELEA` (`auto`)** | 3.63 s | 0.605 s | 1,577.7 MB | 225,549.8 | `0` | 151.5 |
+| **OpenCV `NS` (`auto`)** | 3.86 s | 0.644 s | 1,578.1 MB | 225,549.8 | `0` | 156.0 |
+| **`skimage` Biharmonic (`auto`)** | 13.24 s | 2.207 s | 1,578.0 MB | 225,549.8 | `0` | 33,855.3 |
+| **IOPaint / `Big-LaMa` (`uint8`, `auto`)** | 36.71 s | 6.119 s | 1,571.0 MB | 225,549.8 | `0` | 182.8 |
+| **`Big-LaMa` (`Float32`, `auto`)** | 36.61 s | 6.101 s | 1,577.9 MB | 225,549.8 | `0` | **35,524.3** |
 
-| Image | Dimensions & Depth | Profile | Confirmed | Uncertain | Breakdown (`bright / dark / hair / smudge`) | Changed Pixels | Detect / Restore / Total (s) | Used LaMa | Outside-Mask Diffs | Export Integrity |
-| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `anodized_carabiners.jpg` | `1600x1200`, 8-bit | `metal` | 18 | 21 | `9 / 3 / 27 / 0` | 3,122 | `0.883 / 0.027 / 0.910` | `false` | `0` | Pass |
-| `brushed_metal.jpg` | `4000x2256`, 8-bit | `brushedMetal` | 448 | 4,053 | `906 / 1202 / 2376 / 17` | 47,922 | `5.617 / 0.475 / 6.092` | `false` | `0` | Pass |
-| `fdm_3d_print.jpg` | `887x875`, 8-bit | `fdmPrint` | 30 | 104 | `0 / 0 / 134 / 0` | 4,870 | `0.377 / 0.056 / 0.432` | `false` | `0` | Pass |
-| `knurled_metal.jpg` | `1991x1120`, 8-bit | `complexTexture` | 23 | 419 | `163 / 194 / 85 / 0` | 3,591 | `1.054 / 0.043 / 1.097` | `false` | `0` | Pass |
-| `molded_plastic.jpg` | `1087x1087`, 8-bit | `mattePlastic` | 12 | 145 | `93 / 55 / 9 / 0` | 1,971 | `0.512 / 0.016 / 0.528` | `false` | `0` | Pass |
+*(Note on `compare_open_source.py` vs Swift `QualityEvaluator` metrics: in `compare_open_source.py`, restoration PSNR/SSIM/$\Delta E_{00}$ are computed over the union of `eval_mask` (`gtMask` $\cup$ `detectedMask`), whereas Swift `dustgone benchmark` evaluates `QualityEvaluator` inside `gtMask` for full-pipeline runs.)*
 
----
-
-## 4. Stage 3 A/B/C Study: Classical vs Hybrid vs Core ML LaMaFP32 (Swift Release on `eval`)
-
-Evaluated across all 18 held-out `eval` 16-bit TIFFs (`build/models/LaMaFP32.mlmodelc`). All configs achieved **`totalOutsideMaskDiffs = 0`**, **`allBitDepthMatch = true`**, and **`allICCMatch = true`**.
-
-### Experiment 3A: Oracle Ground-Truth Masks (`gtMask`, metrics strictly inside `gtMask`)
-
-| Config | LaMa Used | PSNR (16-bit) | Local SSIM | MAE (16-bit) | RMSE (16-bit) | $\Delta E_{00}$ Mean / P95 | Sharpness Ratio | Seam Jump Ratio | Cold / Warm Mean (s) | Total Wall (s) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **A: Classical Only** (`allowML=false, .adaptive`) | `0 / 18` | 28.83 dB | 0.8954 | 1,237.3 | 3,152.6 | `1.718 / 18.12` | 1.383 | 1.311 | `0.066 / 0.074` | **1.92 s** |
-| **B: Hybrid** (`allowML=true, .adaptive`) | `10 / 18` | 29.49 dB | 0.9167 | 1,051.0 | 2,836.6 | `1.527 / 15.54` | 1.316 | 1.308 | `1.996 / 0.201` (`0.345` LaMa) | **5.98 s** |
-| **C: LaMa All Defects** (`allowML=true, .lamaCoreML`) | `18 / 18` | **34.31 dB** | **0.9746** | **675.7** | **1,499.9** | **`1.307 / 8.12`** | 0.732 | 1.441 | `2.857 / 2.687` | 49.14 s |
-
-### Experiment 3B: Full Automatic Pipeline (Detect + Restore on `eval`)
-
-| Config | LaMa Used | Inside `changedMask` PSNR / SSIM / $\Delta E_{00}$ | Inside `gtMask` PSNR / SSIM / $\Delta E_{00}$ | Cold / Warm Mean (s) | Total Wall (s) |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **A: Classical Only** | `0 / 18` | `21.79 dB / 0.8005 / 3.217` | `13.43 dB / 0.6187 / 11.587` | `0.510 / 0.516` | **10.40 s** |
-| **B: Hybrid** | `4 / 18` | `21.75 dB / 0.7936 / 3.298` | `13.42 dB / 0.6095 / 11.691` | `0.474 / 0.604` (`0.783` LaMa) | **11.86 s** |
-| **C: LaMa All Defects** | `18 / 18` | `19.18 dB / 0.7488 / 5.475` | `12.77 dB / 0.5755 / 13.168` | `3.107 / 2.871` | 53.04 s |
-
-*Note on Exp 3A/3B footprint:* The benchmark harness kept all 18 16-bit buffers preloaded in memory (`1,412–2,127 MB` process footprint, dropping `75–514 MB` on `LaMaInpainter.unload()`), whereas streaming CLI `dustgone benchmark` peaked at `254.3 MB` (`cal`) and `258.0 MB` (`eval`).
-
----
-
-## 5. Python Stage 3: `uint8` Quantization vs Direct `Float32` vs Core ML `Float32`
-
-### Core ML DFT-Matmul Export Equivalence (`big-lama.pt` -> `LaMaFP32.mlmodelc`)
-- **DFT Matmul PyTorch vs original PyTorch JIT (`fft_rfft2`):** `MAE = 7.14e-9`, `RMSE = 3.02e-8`, `max_abs_diff = 6.56e-7`, `PSNR = 150.41 dB`
-- **Core ML `LaMaFP32.mlmodelc` vs PyTorch JIT:** `MAE = 3.49e-8`, `RMSE = 1.42e-7`, `max_abs_diff = 2.56e-6`, `PSNR = 136.98 dB`
-
-### 8 Representative `512x512` 16-Bit Crops from `eval` (`sRGB`, `Display P3`, `ProPhoto RGB`)
-
-| Runner | Cold (ms) | Warm Median (ms) | Warm Mean (ms) | Masked PSNR | Masked SSIM | Masked MAE | Masked RMSE | $\Delta E_{00}$ Mean / P95 | Unmasked Crop MAE (16-bit) | Unique 16-bit R Levels (`Clean -> Crop`) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`mps_uint8` (IOPaint-style)** | 658.8 | 218.2 | 229.9 | 42.70 dB | 0.9874 | 0.00606 | 0.00939 | `1.021 / 2.256` | **64.26 u16** (`maxErr=128`) | `26,734.9 -> 177.9` (**99.3% collapsed**) |
-| **`mps_fp32` (Direct Float32)** | 473.7 | 231.4 | 242.3 | **42.86 dB** | **0.9881** | **0.00600** | **0.00935** | **`0.969 / 2.216`** | **0.0 u16** (`0` err) | `26,734.9 -> 26,734.9` (100% preserved) |
-| **`coreml_fp32` (`LaMaFP32`)** | **389.2** | **197.3** | **198.0** | **42.86 dB** | **0.9881** | **0.00600** | **0.00935** | **`0.969 / 2.216`** | **0.0 u16** (`0` err) | `26,734.9 -> 26,734.9` (100% preserved) |
-
-- Combined Python benchmark Peak RSS: `949.8 MB` (`mps_fp32` allocated `392.1 MB`; isolated Core ML Peak RSS `676.9 MB`).
+### Key Comparative Findings
+1. **Detection & Shield Superiority:** On `eval_v1` and `test_v2`, DustGone v0.2.0 outperforms `ishaanpilar/pristine` by **`+0.39 to +0.54` Object F1** (`0.813` vs `0.422` on `eval_v1`; `0.752` vs `0.293` on `test_v2`), achieves **`3.4×–8.7×` higher hair recall** (`0.820` vs `0.094–0.242` on `test_v2`), and cuts shield false positives by **`5×–10×`** (`19–37` vs `99–381`).
+2. **Bit-Exact Invariance & 16-bit Precision:** `pristine` overwrites the entire frame through `uint8` normalization, corrupting **21.5M–29.3M outside-mask pixels** per dataset and collapsing `> 30,000` 16-bit levels down to `~185–237`. OpenCV `TELEA`/`NS` and IOPaint-style `Big-LaMa uint8` likewise collapse ROI tonal precision to `~183–215` levels. DustGone's native Float32 ROI pipeline and optional `LaMaFP32` preserve full 16-bit tonal resolution (`10,386–35,524` levels) with **`0` outside-mask diffs**.
 
 ---
 
 ## 6. Resolution Scaling Benchmarks (12 MP – 60 MP 16-Bit TIFFs)
 
-Measured sequentially via `./scripts/run_benchmarks.sh --warm-runs 3` + `/usr/bin/time -l` (full `load + detect + restore + 16-bit LZW TIFF export`):
+Measured sequentially on `5d157aa` via `./scripts/run_benchmarks.sh --warm-runs 3 --include-batch`:
 
-- **Idle Footprints:** `DustGone.app` (GUI idle) = **48.00 MB** (`/usr/bin/footprint`), `dustgone doctor` CLI = **1.80 MB**.
+- **Idle Footprints:** `DustGone.app` (GUI idle) = **64.00 MB** (`/usr/bin/footprint`), `dustgone doctor` CLI = **1.88 MB**.
 
-| Resolution | Dimensions | File Size | Profile | Analyze (s) | Cold Clean (s) | Warm Median (s) | Warm P95 (s) | Restore-Only Median (s) | Peak `phys_footprint` | Peak RSS |
-| :---: | :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **12 MP** | `4242x2828` | 69 MB | `brushedMetal` | 5.62 s | 6.19 s | **6.200 s** | 6.209 s | 0.0412 s | **921.6 MB** | 928.6 MB |
-| **24 MP** | `6000x4000` | 137 MB | `fdmPrint` | 11.75 s | 12.95 s | **12.840 s** | 12.858 s | 0.0551 s | **1,132.0 MB** | 1,139.2 MB |
-| **45 MP** | `8256x5504` | 260 MB | `metal` | 20.23 s | 22.69 s | **22.690 s** | 22.798 s | 0.0788 s | **1,487.4 MB** | 1,495.1 MB |
-| **60 MP** | `9504x6336` | 345 MB | `mattePlastic` | 27.50 s | 30.81 s | **30.770 s** | 31.085 s | 0.1224 s | **1,746.6 MB** | 1,753.9 MB |
+| Resolution | Dimensions | Profile | Analyze (s) | Cold Clean (s) | Warm Median (s) | Warm P95 (s) | Restore-Only Median (s) | Peak `phys_footprint` | Peak RSS |
+| :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **12 MP** | `4242x2828` | `brushedMetal` | 3.32 s | 4.41 s | **4.440 s** | 4.449 s | 0.6245 s | **1,466.9 MB** | 1,475.0 MB |
+| **24 MP** | `6000x4000` | `fdmPrint` | 5.41 s | 9.69 s | **9.760 s** | 9.787 s | 3.0848 s | **1,626.6 MB** | 1,619.9 MB |
+| **45 MP** | `8256x5504` | `metal` | 9.23 s | 11.74 s | **11.710 s** | 11.764 s | 0.3050 s | **2,029.2 MB** | 2,037.0 MB |
+| **60 MP** | `9504x6336` | `mattePlastic` | 12.51 s | 16.25 s | **16.250 s** | 16.322 s | 0.6708 s | **2,237.7 MB** | 2,245.4 MB |
 
-All 4 resolutions stayed well below the 2 GB classical RAM budget (`1.71 GiB` max at 60 MP), and 24 MP completed in `12.84s` (< 15s target).
+Compared to `v0.1.0`, end-to-end wall time improved dramatically across all resolutions: **12 MP `6.20s → 4.44s`**, **24 MP `12.84s → 9.76s`**, **45 MP `22.69s → 11.71s`**, and **60 MP `30.77s → 16.25s`** (`1.89×` faster at 60 MP).
 
 ---
 
 ## 7. Batch Throughput Benchmarks (10, 20, and 50 Images)
 
-Measured sequentially using Release `dustgone batch` on `1280x960` 16-bit TIFFs (`7.0 MB` each, `mattePlastic`, `tiff-lzw`, adaptive concurrency = `4`):
+Measured sequentially via `dustgone batch` on `1280x960` 16-bit TIFFs (`mattePlastic`, `tiff-lzw`, `ResourceGovernor` concurrency = `4`, ANE Core ML classifier active):
 
-| Batch Size | Completed / Failed | Batch Elapsed (s) | Wall (s) | Sec / Image | Throughput | Pre `phys_footprint` | During Range (`/usr/bin/footprint`) | `BatchSummary` Peak | Process Peak (`time -l`) | Lingering Processes |
-| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **10** | `10 / 0` | 1.863 s | 1.87 s | 0.186 s | 322.1 img/min | 1.81 MB | `228–602 MB` | 461.36 MB | 695.53 MB | **0** |
-| **20** | `20 / 0` | 3.227 s | 3.23 s | 0.161 s | 371.8 img/min | 1.81 MB | `242–596 MB` | 555.10 MB | 715.67 MB | **0** |
-| **50** | `50 / 0` | 8.178 s | 8.19 s | 0.164 s | 366.8 img/min | 1.83 MB | `214–611 MB` | 596.80 MB | 722.38 MB | **0** |
+| Batch Size | Completed / Failed | Batch Elapsed (s) | Sec / Image | `BatchSummary` Peak | Process Peak (`time -l`) | Lingering Processes |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **10** | `10 / 0` | 2.642 s | 0.264 s | 520.69 MB | 814.72 MB | **0** |
+| **20** | `20 / 0` | 4.410 s | 0.221 s | 540.35 MB | 840.13 MB | **0** |
+| **50** | `50 / 0` | 10.906 s | 0.218 s | 528.58 MB | 809.63 MB | **0** |
 
-Memory stayed flat (~`460–611 MB` sampled) from 10 through 50 images with zero accumulation.
+Peak memory stayed completely flat (`520.7–540.4 MB` `BatchSummary` peak, `809.6–840.1 MB` process peak) from 10 through 50 images with zero memory accumulation.
 
 ---
 
-## 8. Memory, Leak & Lifecycle Diagnostics
+## 8. Memory, Leak & GUI Diagnostics
 
-### `/usr/bin/leaks --atExit` (Release Binaries)
-- **20-Image Batch (`dustgone batch`):** `0 leaks for 0 total leaked bytes` (`2,402 nodes malloced for 394 KB`, exit footprint `382.4 MB`, peak `724.9 MB`).
-- **2-Cycle 60 MP Sequential Batch (`dustgone batch --concurrency 1`):** `0 leaks for 0 total leaked bytes` (`2,384 nodes malloced for 934 KB`, `BatchSummary` peak `1,510.0 MiB`, `leaks` peak `2.1 GB` including MallocStackLogging).
-- **Core ML `LaMaFP32.mlmodelc` Lifecycle (`preload -> inpaint -> unload`):**
-  - `0 leaks for 0 total leaked bytes` (`20,838 nodes malloced for 2,891 KB`).
-  - Footprint progression: `3.95 MB` (baseline) -> `189.70 MB` (load+detect) -> `53.38 MB` (after `preload()`) -> `691.44 MB` (after inference, peak `713.6 MB`) -> **`382.86 MB`** (after `unload()`, `-308.58 MB` immediate drop; `142.9 MB` at exit).
+### `/usr/bin/leaks --atExit` & `/usr/bin/footprint`
+- **20-Image Batch (`dustgone batch` + ANE Core ML `DustClassifierANE`):**
+  - `Process 9057: 5642 nodes malloced for 5605 KB`
+  - **`Process 9057: 0 leaks for 0 total leaked bytes.`**
+  - Physical footprint at exit: `465.6 MB`; peak: `849.8 MB`; **0** lingering child processes (`pgrep -fl "dustgone|DustGone"` empty).
+- **24 MP Live `/usr/bin/footprint` (`perf_24MP_6000x4000`, `fdmPrint`):**
+  - Peaked at **`1,399 MB`** during Stage 1/2 detection, settled to **`921–1,060 MB`** during restoration and export, and exited cleanly with `0` lingering processes.
 
-### Live Process `/usr/bin/footprint` & `/usr/bin/vmmap -summary` (24 MP Classical Run)
-- `/usr/bin/footprint`: `Footprint: 782 MB` (`775 MB` Malloc Large, `3.6 MB` Malloc Small, `0 B` Swapped).
-- `/usr/bin/vmmap -summary`: `RESIDENT 1.1G`, `DIRTY 782.3M`, `SWAPPED 0K`, `Malloc Large 308.7M + Malloc Large (empty) 474.2M`.
-
-### GUI End-to-End Functional Test & Cancellation Verification
-- `build/Release/DustGone.app/Contents/MacOS/DustGone --gui-functional-test`: **`passed: true`** in `3.69s`:
-  - `imageWidth: 1280, imageHeight: 960, sourceBitDepth: 16`, `autoCandidateCount: 14`, `semiAutoUncertainCount: 2`
-  - Manual revision deltas (`brush`, `eraser`, `spotHeal`, `hairTrace`): all `1`
+### GUI End-to-End Functional Test (`DustGone.app --gui-functional-test`)
+- **`passed: true`** in **`8.64 s`** (`cal_01_mattePlastic_sRGB`, `1280x960`, `sourceBitDepth: 16`):
+  - `aneClassifierAvailable: true`, `aneCascadeVerified: true`, `classifierScoreCount: 14`, `semanticClassPresent: true`
+  - `haloRefinementToggleVerified: true`, `linearLightToggleVerified: true`
+  - `autoCandidateCount: 14`, `brushRevisionDelta: 1`, `eraserRevisionDelta: 1`, `spotHealRevisionDelta: 1`, `hairTraceRevisionDelta: 1`
   - `splitModeVerified: true`, `undoRedoVerified: true`, `batchCompletedCount: 3`, `batchCancelledVerified: true`
   - `exportOutsideMaskDiffCount: 0`, `exportBitDepthMatch: true`, `exportICCProfileByteMatch: true`, `exportIntegrityPassed: true`
-
-### Energy / Power Telemetry Limitation
-- `/usr/bin/powermetrics -n 1` exited with `powermetrics must be invoked as the superuser`. Because no privileged (`sudo`) commands are run, hardware wattage telemetry could not be captured; `ProcessInfo.thermalState` remained `.nominal` throughout all benchmarks.
 
 ---
 
@@ -143,9 +192,10 @@ Memory stayed flat (~`460–611 MB` sampled) from 10 through 50 images with zero
 
 | Artifact | Measured Size |
 | :--- | :---: |
-| `build/Release/DustGone.app` (universal/arm64 bundle + CLI helper + icon + EN/RU `.lproj`) | **6.5 MB** |
-| `.build/release/dustgone` (standalone CLI + MCP binary) | **1.8 MB** |
-| `build/models/LaMaFP32.mlmodelc` (optional Core ML Float32 model) | **195 MB** (`195.44 MB`) |
-| `testdata/real_samples/` (5 CC0/PD real photographs) | **3.2 MB** |
-| `testdata/examples/` (5 before/after crop comparisons) | **880 KB** |
-| `docs/screenshots/` (4 Light/Dark EN/RU & Split UI screenshots) | **3.4 MB** |
+| `build/Release/DustGone.app` (arm64 bundle + CLI helper + icon + EN/RU `.lproj` + compiled `DustClassifierANE.mlmodelc`) | **8.28 MB** (`8,677,599` bytes) |
+| `.build/release/dustgone` (standalone CLI + MCP binary) | **2.46 MB** (`2,583,288` bytes) |
+| `Sources/DustGoneCore/Resources/DustClassifierANE.mlpackage` | **294.4 KB** (`301,448` bytes) |
+| `DustClassifierANE.mlmodelc` (compiled inside `.app`) | **304.6 KB** (`311,907` bytes) |
+| `build/models/MicroInpaintFP32.mlmodelc` (optional opt-in Block D model) | **13.76 MB** (`14,426,062` bytes) |
+| `testdata/real_samples/` (13 CC0/PD real photographs) | **9.43 MiB** |
+| `testdata/examples/` (9 before/after & `v0.1.0` vs `v0.2.0` comparison crops) | **2.3 MB** |

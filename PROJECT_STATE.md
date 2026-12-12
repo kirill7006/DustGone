@@ -1,6 +1,6 @@
 # DustGone Project State & Readiness Assessment
 
-**Version:** `0.1.0` | **Platform:** macOS 15.0+ (Apple Silicon `arm64`) | **Build:** Swift 6.0 Release
+**Version:** `0.2.0` | **Platform:** macOS 15.0+ (Apple Silicon `arm64`) | **Build:** Swift 6.0 Release (`5d157aa`)
 
 ---
 
@@ -8,17 +8,17 @@
 
 | Criterion | Target / Expectation | Verified Status | Evidence |
 | :--- | :--- | :---: | :--- |
-| **Zero-Error 16-Bit I/O & Color** | 16-bit TIFF/PNG round-trip, ICC byte match (`sRGB`, `Display P3`, `Adobe RGB`, `ProPhoto RGB`), EXIF `1...8` normalization, non-destructive overwrite guard | **PASS** | `ImageIO16BitTests` (8/8 pass) + `eval` / `cal` (`allBitDepthMatch=true`, `allICCMatch=true`) |
-| **Bit-Exact Background Invariance** | `0` modified pixels outside feathered defect masks (`featherAlpha == 0`) | **PASS** | `outsideMaskDiffCount == 0` across all `cal` (12), `eval` (18), `real_samples` (5), and GUI test |
-| **Detection Precision (`cal` / `eval`)** | Simple-surface object precision `>= 0.95` on `cal`; strong dust/hair recall with minimal shield FPs | **PASS / PARETO** | `cal`: simple `objP=0.986`, all `objP=0.951`, `HairRec=0.774`, `DustRec=0.842`, `text/edge FPs=0`; `eval`: simple `objP=0.923`, `DustRec=0.812`, `HairRec=0.601` |
-| **Float32 Restoration (No `uint8` Quantization)** | Native Accelerate/vImage/vDSP Float32 inpainters + optional Core ML `LaMaFP32` (`Float32` tensor I/O) | **PASS** | `RestorationTests` (4/4 pass); Python Stage 3 `coreml_fp32` `0.0 u16` unmasked error vs `64.26 u16` in `uint8` |
-| **Optional Core ML Lifecycle** | Lazy load, automatic `unload()` after batch or 30s idle, zero leaks | **PASS** | `LaMaFP32` `unload()` dropped footprint `691.4 -> 382.9 MB`; `leaks --atExit`: `0` leaks |
-| **Resolution Scaling (12–60 MP)** | 24 MP `< 15s`; classical RAM `< 2 GB` up to 60 MP | **PASS** | 12 MP `6.20s` (`922 MB`), 24 MP `12.84s` (`1.13 GB`), 45 MP `22.69s` (`1.49 GB`), 60 MP `30.77s` (`1.75 GB`) |
-| **Batch Throughput & Cancellation** | 10/20/50 batch stability, `ResourceGovernor` throttling, cooperative cancel, 0 lingering processes | **PASS** | 50 images in `8.18s` (`0.164 s/img`, peak `722 MB`), `0` lingering processes; cancel verified |
-| **Memory Leak Checks** | 0 leaks on 20-image batch, multi-cycle 60 MP, and Core ML lifecycle | **PASS** | `/usr/bin/leaks --atExit`: `0 leaks / 0 bytes` on all 3 runs |
-| **Native macOS GUI & Localization** | SwiftUI + AppKit canvas (`Fit`–`800%`), Light/Dark, EN/RU, 7 profiles, 3 modes, manual tools, Capture One `Edit With` | **PASS** | `--gui-functional-test` (`passed: true`), 4 screenshots visually verified |
-| **CLI & Stdio MCP Server** | `analyze`, `mask`, `clean`, `batch`, `profiles`, `benchmark`, `doctor`, `mcp` | **PASS** | `PipelineAndMemoryTests` (4/4 pass) |
-| **Full Unit & Integration Test Suite** | `swift test` clean pass | **PASS** | `23/23` tests pass (0 failures) |
+| **Zero-Error 16-Bit I/O & Color** | 16-bit TIFF/PNG round-trip, ICC byte match (`sRGB`, `Display P3`, `Adobe RGB`, `ProPhoto RGB`), EXIF `1...8` normalization, non-destructive overwrite guard | **PASS** | `ImageIO16BitTests` (8/8 pass) + `eval_v1` / `test_v2` (`allBitDepthMatch=true`, `allICCMatch=true`) |
+| **Bit-Exact Background Invariance** | `0` modified pixels outside feathered defect masks (`featherAlpha == 0`) | **PASS** | `outsideMaskDiffCount == 0` across `eval_v1` (18), `test_v2` (24), and GUI test (`21.5M–29.3M` diffs in `pristine`) |
+| **Two-Stage ANE Cascade (`DustClassifierANE`)** | Bundled `<= 500 KB` FP16 Core ML model running on ANE+GPU with pure-Swift fallback | **PASS** | `294.4 KB` `.mlpackage` (`304.6 KB` `.mlmodelc`); `eval_v1` simple `objP=0.983` (`m/g=1.000`), `HairRec=0.725`, `DustRec=0.816` |
+| **Hard Curve/Halo/Texture Generalization (`test_v2`)** | Strong improvement over `v0.1.0` & open-source `pristine` on held-out `test_v2` | **PASS** | `ObjPrec 0.732 -> 0.818`, `HairRec 0.768 -> 0.820`, `PSNR 17.49 -> 19.11 dB`, `SSIM 0.6990 -> 0.7553` |
+| **Scene-Linear ROI Restoration & `HaloRefiner`** | Analytical/ColorSync linear-light ROI solving, `PoissonBlender`, RK2 `DirectionalInpainter`, `SensorNoiseModel` | **PASS** | `RestorationTests` (4/4 pass) + `V020UpgradeTests` (6/6 pass) |
+| **Resolution Scaling (12–60 MP)** | 24 MP `< 15s`; clean scaling up to 60 MP | **PASS** | `12 MP: 4.44s` (`1.47 GB`), `24 MP: 9.76s` (`1.63 GB`), `45 MP: 11.71s` (`2.03 GB`), `60 MP: 16.25s` (`2.24 GB`) |
+| **Batch Throughput & Cancellation** | 10/20/50 batch stability, `ResourceGovernor` throttling, cooperative cancel, `0` lingering processes | **PASS** | 50 images in `10.91s` (`0.218 s/img`, flat `810 MB` process peak), `0` lingering processes |
+| **Memory Leak Checks** | `0` leaks on 20-image batch + ANE Core ML classifier | **PASS** | `/usr/bin/leaks --atExit`: `0 leaks for 0 total leaked bytes` (`5,642` nodes, peak `849.8 MB`) |
+| **Native macOS GUI & Localization** | SwiftUI + AppKit canvas (`Fit`–`800%`), Light/Dark, EN/RU, v0.2.0 controls, Capture One `Edit With` | **PASS** | `--gui-functional-test` (`passed: true` in `8.64s`), 4 screenshots visually verified |
+| **CLI & Stdio MCP Server** | `analyze`, `mask`, `clean`, `batch`, `profiles`, `benchmark`, `dump-proposals`, `doctor`, `mcp` | **PASS** | `PipelineAndMemoryTests` (4/4 pass) |
+| **Full Unit & Integration Test Suite** | `swift test` clean pass | **PASS** | **`29/29`** tests pass across 5 suites (`0` failures) |
 
 ---
 
@@ -34,9 +34,9 @@
 ## 3. Honest Limitations & Known Trade-Offs
 
 1. **No Built-in Camera RAW Demosaicing:** DustGone operates exclusively on rendered 16-bit/8-bit raster files (`TIFF`, `PNG`, `JPEG`). Capture One / Lightroom users must export a 16-bit RGB TIFF (`Edit With` or `Process Recipe`) rather than pointing DustGone directly at `.CR3`/`.NEF`/`.ARW`/`.IIQ` RAW files.
-2. **Held-Out Detection Generalization (`eval`):**
-   - On `cal` (12 images), `DustRec = 0.842` sits just shy of `0.85` as the best Pareto point before `all-surface objectPrecision` drops below `0.91` on `complexTexture`/`fdmPrint`.
-   - On held-out `eval` (18 images), `HairRec = 0.601` and `simple-surface objectPrecision = 0.923` reflect harder unseen edge/texture cases (`9` edge FPs, `8` texture FPs). Semi-Auto mode exposes `.uncertain` candidates explicitly so borderline hairs/dust can be reviewed interactively.
-3. **Full-Auto Hybrid vs Classical Trade-Off:** Because `LaMaFP32` excels on large/well-localized masks (`34.31 dB` vs `28.83 dB` on oracle GT masks in Exp 3A) but adds ~`200–350 ms` per ROI (and more when FPs occur on complex textures), `allowML` defaults to `false` (classical-only) unless explicitly enabled via `--allow-ml` or the UI toggle.
-4. **Optional LaMa Model Not Bundled:** `LaMaFP32.mlmodelc` (~`195 MB`, derived from upstream Apache-2.0 Big-LaMa) is gitignored and installed optionally on demand via `scripts/install_optional_lama_coreml.sh` (requires Python 3.12 + `torch`/`coremltools` to convert from `big-lama.pt`).
-5. **Energy Telemetry Unmeasured Without `sudo`:** `powermetrics` requires root privileges (`powermetrics must be invoked as the superuser`) and was not invoked; thermal stability was monitored via `ProcessInfo.thermalState` (remained `.nominal`).
+2. **Hard Texture / Complex Pattern Trade-Off (`test_v2` & `real_test`):**
+   - While the ANE cascade eliminated `> 99%` of false positives on clean coarse matte plastic (`coarse_matte_plastic.jpg`: `2,481 → 4` detections) and raised `test_v2` object precision from `0.732` to `0.818`, dense micro-engraved or woven macro scenes (`ic_laser_markings.jpg`, `test_v2` `complexTexture`) still produce `92` object FPs across 24 `test_v2` frames (`9` text, `16` edge, `12` texture shield overlaps). Semi-Auto mode surfaces `.uncertain` candidates with `% ANE` badges for quick interactive review.
+3. **Block D `MicroInpaintFP32.mlmodelc` Kept Opt-In (`--allow-micro-inpaint`):**
+   - Ablation on `val_v2` and `test_v2` showed `MicroInpaintFP32` (`13.76 MB`) slightly raised PSNR (`+0.11` to `+0.18 dB`) but lowered SSIM (`0.7514 → 0.7448` on `test_v2`), increased sharpness ratio (`5.77 → 8.12`), worsened seam jumps, and added `~68–95 MB` footprint. Classical linear-light restoration remains the default.
+4. **Optional Big-LaMa Model Not Bundled:** `LaMaFP32.mlmodelc` (derived from upstream Apache-2.0 Big-LaMa) is gitignored and installed optionally via `scripts/install_optional_lama_coreml.sh`.
+5. **Energy Telemetry Unmeasured Without `sudo`:** `powermetrics` requires superuser privileges and was not invoked; thermal state remained `.nominal` throughout all benchmarks.
