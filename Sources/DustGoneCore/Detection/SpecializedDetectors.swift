@@ -816,12 +816,18 @@ public enum SpecializedDetectors: Sendable {
         let bgP75 = Float(p75Bin) / 4095.0
         let darkThreshold = min(config.darkFeatureCeiling, bgP75 - config.darkFeatureMargin)
 
-        // Build dilated dark digit/icon protection mask + caller protectMask
+        // Build dilated dark digit/icon protection mask (excluding tiny isolated compact spots and >42% tile over-masks) + caller protectMask
         var darkFeatureRaw = [UInt8](repeating: 0, count: count)
         for i in 0..<count where luma[i] < darkThreshold {
             darkFeatureRaw[i] = 1
         }
-        var darkProtected = dilateMaskBytes(darkFeatureRaw, width: width, height: height, radius: config.darkFeatureBufferPx)
+        var darkProtected = buildFilteredGlassDigitProtect(
+            rawDigits: &darkFeatureRaw,
+            baseInclusion: baseInclusion,
+            width: width,
+            height: height,
+            dilateRadius: config.darkFeatureBufferPx
+        )
 
         // Also guard high-contrast digit/icon boundary halos where darkProtected meets bright bezel
         if let protectMask, protectMask.count >= count {
@@ -1808,7 +1814,13 @@ public enum SpecializedDetectors: Sendable {
                 for i in 0..<count where lStar[i] < darkCeiling {
                     rawDarkDigits[i] = 1
                 }
-                darkProtected = dilateMaskBytes(rawDarkDigits, width: width, height: height, radius: 7)
+                darkProtected = buildFilteredGlassDigitProtect(
+                    rawDigits: &rawDarkDigits,
+                    baseInclusion: baseInclusion,
+                    width: width,
+                    height: height,
+                    dilateRadius: 7
+                )
             }
         }
         if let protectMask, protectMask.count >= count {
@@ -1852,7 +1864,6 @@ public enum SpecializedDetectors: Sendable {
                 let specPlateauBlocked = med[i] >= 0.82 || lStar[i] >= 0.88
                 smoothArea[i] = localGrad < 0.024 && !textBlocked && !edgeBlocked && !specPlateauBlocked && darkProtected[i] == 0 && sharpStepGuard[i] == 0
                 if !smoothArea[i] {
-                    guardMask.set(x, y, true)
                     continue
                 }
                 guard innerMask[i] != 0 else { continue }
@@ -2134,6 +2145,62 @@ public enum SpecializedDetectors: Sendable {
             compactTangentVerifiedMask: compactVerifiedMask,
             tangentZMap: tangentZMap
         )
+    }
+
+    /// Removes isolated tiny compact spots (`area < 16` & `aspectRatio < 2.2`) from raw glass digit
+    /// masks before dilation and clears the mask if dilated protection exceeds 42% of glass pixels.
+    private static func buildFilteredGlassDigitProtect(
+        rawDigits: inout [UInt8],
+        baseInclusion: [UInt8],
+        width: Int,
+        height: Int,
+        dilateRadius: Int
+    ) -> [UInt8] {
+        let count = width * height
+        var visited = [UInt8](repeating: 0, count: count)
+        var queue: [Int] = []
+        var comp: [Int] = []
+        for start in 0..<count where rawDigits[start] != 0 && visited[start] == 0 {
+            visited[start] = 1
+            queue.removeAll(keepingCapacity: true)
+            comp.removeAll(keepingCapacity: true)
+            queue.append(start)
+            var head = 0
+            var minX = width, maxX = -1, minY = height, maxY = -1
+            while head < queue.count {
+                let cur = queue[head]
+                head += 1
+                comp.append(cur)
+                let cx = cur % width
+                let cy = cur / width
+                if cx < minX { minX = cx }
+                if cx > maxX { maxX = cx }
+                if cy < minY { minY = cy }
+                if cy > maxY { maxY = cy }
+                if cx > 0 && rawDigits[cur - 1] != 0 && visited[cur - 1] == 0 { visited[cur - 1] = 1; queue.append(cur - 1) }
+                if cx + 1 < width && rawDigits[cur + 1] != 0 && visited[cur + 1] == 0 { visited[cur + 1] = 1; queue.append(cur + 1) }
+                if cy > 0 && rawDigits[cur - width] != 0 && visited[cur - width] == 0 { visited[cur - width] = 1; queue.append(cur - width) }
+                if cy + 1 < height && rawDigits[cur + width] != 0 && visited[cur + width] == 0 { visited[cur + width] = 1; queue.append(cur + width) }
+            }
+            let bw = maxX - minX + 1
+            let bh = maxY - minY + 1
+            let aspect = Float(max(bw, bh)) / Float(max(1, min(bw, bh)))
+            if comp.count < 16 && aspect < 2.2 {
+                for p in comp { rawDigits[p] = 0 }
+            }
+        }
+
+        var dilated = dilateMaskBytes(rawDigits, width: width, height: height, radius: dilateRadius)
+        var glassTotal = 0
+        var protTotal = 0
+        for i in 0..<count where baseInclusion[i] != 0 {
+            glassTotal += 1
+            if dilated[i] != 0 { protTotal += 1 }
+        }
+        if glassTotal > 0 && Float(protTotal) / Float(glassTotal) > 0.42 {
+            for i in 0..<count { dilated[i] = 0 }
+        }
+        return dilated
     }
 
     // MARK: - 7. Out-of-Focus Bokeh Dust & Wide-Hair Detector

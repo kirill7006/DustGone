@@ -5,8 +5,8 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 echo "[1/6] Building DustGoneApp and dustgone CLI in Release mode..."
-swift build -c release --product DustGoneApp
-swift build -c release --product dustgone
+swift build -j 3 -c release --product DustGoneApp
+swift build -j 3 -c release --product dustgone
 
 BIN_DIR="$(swift build -c release --show-bin-path)"
 APP_BIN="$BIN_DIR/DustGoneApp"

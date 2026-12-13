@@ -100,6 +100,7 @@ public actor RetouchSession {
     private let maxUndoEntries: Int
 
     public let previewCache: PreviewCache<PreviewCacheKey>
+    private var cachedDisplayPreview: (maxDim: Int, width: Int, height: Int, rgba8: [UInt8])?
 
     public init(
         id: UUID = UUID(),
@@ -482,6 +483,9 @@ public actor RetouchSession {
         self.lastDetectionResult = result
         self.candidates = filteredCandidates
         applyModeDefaultsToCandidates()
+        if cachedDisplayPreview == nil && workingBuffer.width > 0 && workingBuffer.height > 0 {
+            rebuildDisplayPreview(maxDimension: 1600)
+        }
         return result
     }
 
@@ -545,17 +549,236 @@ public actor RetouchSession {
     public func setCandidateEnabled(id candidateID: UUID, enabled: Bool) {
         guard let idx = candidates.firstIndex(where: { $0.id == candidateID }) else { return }
         candidates[idx].isEnabled = enabled
+        updateDisplayPreview(in: candidates[idx].bounds)
+    }
+
+    @discardableResult
+    public func setCandidateEnabledAndRestore(
+        id candidateID: UUID,
+        enabled: Bool,
+        options: RestorationOptions = RestorationOptions()
+    ) async throws -> PixelRect {
+        try Task.checkCancellation()
+        guard let idx = candidates.firstIndex(where: { $0.id == candidateID }) else { return .zero }
+        if candidates[idx].isEnabled == enabled {
+            return .zero
+        }
+        return try await applyCandidateEnabledDelta(indices: [idx], enabled: enabled, options: options)
+    }
+
+    @discardableResult
+    public func setUncertainCandidatesEnabledAndRestore(
+        ids: [UUID]? = nil,
+        enabled: Bool,
+        options: RestorationOptions = RestorationOptions()
+    ) async throws -> PixelRect {
+        try Task.checkCancellation()
+        let filterSet = ids.map(Set.init)
+        let targetIndices = candidates.indices.filter { i in
+            let c = candidates[i]
+            guard c.tier == .uncertain, c.isEnabled != enabled else { return false }
+            if let filterSet {
+                return filterSet.contains(c.id)
+            }
+            return true
+        }
+        guard !targetIndices.isEmpty else { return .zero }
+        return try await applyCandidateEnabledDelta(indices: targetIndices, enabled: enabled, options: options)
+    }
+
+    private func applyCandidateEnabledDelta(
+        indices: [Int],
+        enabled: Bool,
+        options: RestorationOptions
+    ) async throws -> PixelRect {
+        let w = workingBuffer.width
+        let h = workingBuffer.height
+        guard w > 0, h > 0, !indices.isEmpty else { return .zero }
+
+        var unionBounds = PixelRect.zero
+        var affectedIDs: [UUID] = []
+        affectedIDs.reserveCapacity(indices.count)
+        for i in indices {
+            candidates[i].isEnabled = enabled
+            affectedIDs.append(candidates[i].id)
+            if !candidates[i].bounds.isEmpty {
+                unionBounds = unionBounds.isEmpty ? candidates[i].bounds : unionBounds.union(candidates[i].bounds)
+            }
+        }
+        guard !unionBounds.isEmpty else {
+            bumpRevision()
+            return .zero
+        }
+
+        let featherPad = max(2, Int(ceil(options.featherRadiusOverride ?? settings.featherRadius)))
+        let roiPad = max(options.roiPaddingOverride ?? settings.roiPadding, 16) + options.maskExpansion + featherPad + 2
+        let dirtyRect = unionBounds.expanded(by: roiPad, clampedToWidth: w, height: h)
+        guard !dirtyRect.isEmpty else {
+            bumpRevision()
+            return .zero
+        }
+
+        let recordDelta = dirtyRect.area <= 8_000_000
+        let before16 = recordDelta ? workingBuffer.sliceRGB16(rect: dirtyRect) : nil
+        let before8 = recordDelta ? workingBuffer.sliceRGB8(rect: dirtyRect) : nil
+
+        if enabled {
+            let selected = indices.map { candidates[$0] }
+            let filtered = filterCandidatesByZones(
+                selected,
+                zones: zones,
+                useZoneMasking: settings.useZoneMasking
+            )
+            if !filtered.isEmpty {
+                let router = RestorationRouter()
+                var buf = workingBuffer
+                workingBuffer = Self.emptyPlaceholder(basedOn: originalBuffer)
+                let result: RestorationResult
+                do {
+                    result = try await router.restore(
+                        buffer: &buf,
+                        candidates: filtered,
+                        manualMask: nil,
+                        settings: settings,
+                        profile: profile,
+                        options: options,
+                        protectionMaps: lastDetectionResult?.protectionMaps,
+                        defocusMap: lastDetectionResult?.defocusMap,
+                        zones: zones
+                    )
+                    workingBuffer = buf
+                } catch {
+                    workingBuffer = buf
+                    throw error
+                }
+                changedMask.union(result.changedMask)
+            }
+        } else {
+            let revertMargin = options.maskExpansion + featherPad + 1
+            var revertMask = BitMask(width: dirtyRect.width, height: dirtyRect.height)
+            for i in indices {
+                let cand = candidates[i]
+                let candExpanded = cand.bounds.expanded(by: revertMargin, clampedToWidth: w, height: h)
+                    .intersection(dirtyRect)
+                guard !candExpanded.isEmpty else { continue }
+                for gy in candExpanded.y..<candExpanded.maxY {
+                    let ly = gy - dirtyRect.y
+                    for gx in candExpanded.x..<candExpanded.maxX {
+                        let lx = gx - dirtyRect.x
+                        // Check within revertMargin around cand.localMask
+                        var hits = false
+                        let cMinY = max(0, gy - cand.bounds.y - revertMargin)
+                        let cMaxY = min(cand.localMask.height - 1, gy - cand.bounds.y + revertMargin)
+                        let cMinX = max(0, gx - cand.bounds.x - revertMargin)
+                        let cMaxX = min(cand.localMask.width - 1, gx - cand.bounds.x + revertMargin)
+                        if cMinX <= cMaxX, cMinY <= cMaxY {
+                            outer: for cy in cMinY...cMaxY {
+                                for cx in cMinX...cMaxX where cand.localMask[cx, cy] {
+                                    hits = true
+                                    break outer
+                                }
+                            }
+                        }
+                        if hits {
+                            revertMask.set(lx, ly, true)
+                        }
+                    }
+                }
+            }
+
+            // Preserve pixels covered by remaining enabled candidates or manual brush strokes
+            for other in candidates where other.isEnabled && !other.bounds.isEmpty {
+                let inter = other.bounds.expanded(by: revertMargin, clampedToWidth: w, height: h)
+                    .intersection(dirtyRect)
+                guard !inter.isEmpty else { continue }
+                for gy in inter.y..<inter.maxY {
+                    let ly = gy - dirtyRect.y
+                    for gx in inter.x..<inter.maxX {
+                        let cx = gx - other.bounds.x
+                        let cy = gy - other.bounds.y
+                        if cx >= 0, cy >= 0, cx < other.localMask.width, cy < other.localMask.height, other.localMask[cx, cy] {
+                            revertMask.set(gx - dirtyRect.x, ly, false)
+                        }
+                    }
+                }
+            }
+            if !manualBrushMask.isEmpty {
+                for ly in 0..<dirtyRect.height {
+                    let gy = dirtyRect.y + ly
+                    for lx in 0..<dirtyRect.width where revertMask[lx, ly] {
+                        let gx = dirtyRect.x + lx
+                        if manualBrushMask[gx, gy] && !manualEraserMask[gx, gy] {
+                            revertMask.set(lx, ly, false)
+                        }
+                    }
+                }
+            }
+
+            let orig16 = originalBuffer.sliceRGB16(rect: dirtyRect)
+            let orig8 = originalBuffer.sliceRGB8(rect: dirtyRect)
+            var current16 = workingBuffer.sliceRGB16(rect: dirtyRect)
+            var current8 = workingBuffer.sliceRGB8(rect: dirtyRect)
+            var modified = false
+            for ly in 0..<dirtyRect.height {
+                for lx in 0..<dirtyRect.width where revertMask[lx, ly] {
+                    let base = (ly * dirtyRect.width + lx) * 3
+                    if current16[base] != orig16[base] ||
+                       current16[base + 1] != orig16[base + 1] ||
+                       current16[base + 2] != orig16[base + 2] {
+                        current16[base] = orig16[base]
+                        current16[base + 1] = orig16[base + 1]
+                        current16[base + 2] = orig16[base + 2]
+                        if current8 != nil, let o8 = orig8 {
+                            current8![base] = o8[base]
+                            current8![base + 1] = o8[base + 1]
+                            current8![base + 2] = o8[base + 2]
+                        }
+                        modified = true
+                    }
+                }
+            }
+            if modified {
+                workingBuffer.writeSlice(rect: dirtyRect, rgb16: current16, rgb8: current8)
+            }
+            syncChangedMask(in: dirtyRect)
+        }
+
+        updateDisplayPreview(in: dirtyRect)
+        if let b16 = before16 {
+            let cmd = EditCommand.capture(
+                label: enabled ? "Approve Defect" : "Reject Defect",
+                rect: dirtyRect,
+                beforeRGB16: b16,
+                beforeRGB8: before8,
+                afterBuffer: workingBuffer,
+                affectedDefectIDs: affectedIDs
+            )
+            recordPixelCommand(cmd)
+        } else {
+            bumpRevision()
+        }
+        return dirtyRect
     }
 
     public func approveAllUncertain() {
+        var dirty = PixelRect.zero
         for i in candidates.indices where candidates[i].tier == .uncertain {
             candidates[i].isEnabled = true
+            dirty = dirty.isEmpty ? candidates[i].bounds : dirty.union(candidates[i].bounds)
+        }
+        if !dirty.isEmpty {
+            updateDisplayPreview(in: dirty)
         }
     }
 
     public func rejectAllUncertain() {
+        var dirty = PixelRect.zero
         for i in candidates.indices where candidates[i].tier == .uncertain {
             candidates[i].isEnabled = false
+            dirty = dirty.isEmpty ? candidates[i].bounds : dirty.union(candidates[i].bounds)
+        }
+        if !dirty.isEmpty {
+            updateDisplayPreview(in: dirty)
         }
     }
 
@@ -704,6 +927,7 @@ public actor RetouchSession {
 
             if modified {
                 workingBuffer.writeSlice(rect: dirtyRect, rgb16: current16, rgb8: current8)
+                updateDisplayPreview(in: dirtyRect)
                 let cmd = EditCommand.capture(
                     label: "Eraser",
                     rect: dirtyRect,
@@ -885,6 +1109,7 @@ public actor RetouchSession {
             throw error
         }
         changedMask.union(result.changedMask)
+        updateDisplayPreview(in: roiMask.rect)
 
         let cmd = EditCommand.capture(
             label: label,
@@ -990,6 +1215,7 @@ public actor RetouchSession {
 
         changedMask.union(result.changedMask)
         self.lastRestorationResult = result
+        rebuildDisplayPreview(maxDimension: cachedDisplayPreview?.maxDim ?? 1600)
 
         if let deltaRect = recordDeltaRect, let b16 = before16 {
             let cmd = EditCommand.capture(
@@ -1017,6 +1243,7 @@ public actor RetouchSession {
             case .pixelEdit:
                 guard let cmd = editHistory.undo(on: &workingBuffer) else { return false }
                 syncChangedMask(in: cmd.rect)
+                updateDisplayPreview(in: cmd.rect)
                 sessionRedoStack.append(.pixelEdit)
                 bumpRevision()
                 return true
@@ -1029,6 +1256,7 @@ public actor RetouchSession {
         }
         guard let cmd = editHistory.undo(on: &workingBuffer) else { return false }
         syncChangedMask(in: cmd.rect)
+        updateDisplayPreview(in: cmd.rect)
         bumpRevision()
         return true
     }
@@ -1040,6 +1268,7 @@ public actor RetouchSession {
             case .pixelEdit:
                 guard let cmd = editHistory.redo(on: &workingBuffer) else { return false }
                 syncChangedMask(in: cmd.rect)
+                updateDisplayPreview(in: cmd.rect)
                 sessionUndoStack.append(.pixelEdit)
                 bumpRevision()
                 return true
@@ -1052,6 +1281,7 @@ public actor RetouchSession {
         }
         guard let cmd = editHistory.redo(on: &workingBuffer) else { return false }
         syncChangedMask(in: cmd.rect)
+        updateDisplayPreview(in: cmd.rect)
         bumpRevision()
         return true
     }
@@ -1070,6 +1300,7 @@ public actor RetouchSession {
             zones.removeAll()
         }
         lastRestorationResult = nil
+        rebuildDisplayPreview(maxDimension: cachedDisplayPreview?.maxDim ?? 1600)
         bumpRevision()
     }
 
@@ -1291,7 +1522,7 @@ public actor RetouchSession {
         previewCache.removeAll { $0.documentID == id && ($0.variant == "restored" || $0.variant.hasPrefix("spotcheck")) }
     }
 
-    // MARK: - Fast Preview Rendering (LRU <= 128 MB)
+    // MARK: - Fast Preview Rendering (LRU <= 128 MB + Incremental Dirty-Rect Buffer)
 
     public func renderPreview(maxDimension: Int = 1600, showOriginal: Bool = false) throws -> CGImage {
         let clampedDim = max(64, maxDimension)
@@ -1305,10 +1536,136 @@ public actor RetouchSession {
             return cached
         }
 
-        let source = showOriginal ? originalBuffer : workingBuffer
-        let cgImage = try Self.makeDownscaledPreviewCGImage(from: source, maxDimension: clampedDim)
+        if showOriginal {
+            let cgImage = try Self.makeDownscaledPreviewCGImage(from: originalBuffer, maxDimension: clampedDim)
+            previewCache.insert(cgImage, forKey: key)
+            return cgImage
+        }
+
+        if cachedDisplayPreview == nil || cachedDisplayPreview?.maxDim != clampedDim {
+            rebuildDisplayPreview(maxDimension: clampedDim)
+        }
+        guard let preview = cachedDisplayPreview else {
+            throw PrecisionImageIOError.failedToCreateCGImage
+        }
+        let cgImage = try Self.makeCGImage(
+            width: preview.width,
+            height: preview.height,
+            rgba8: preview.rgba8,
+            colorSpace: workingBuffer.colorSpace
+        )
         previewCache.insert(cgImage, forKey: key)
         return cgImage
+    }
+
+    private func rebuildDisplayPreview(maxDimension: Int) {
+        let srcW = workingBuffer.width
+        let srcH = workingBuffer.height
+        guard srcW > 0, srcH > 0 else {
+            cachedDisplayPreview = nil
+            return
+        }
+        let clampedDim = max(64, maxDimension)
+        let scale = min(1.0, Double(clampedDim) / Double(max(srcW, srcH)))
+        let dstW = max(1, Int((Double(srcW) * scale).rounded()))
+        let dstH = max(1, Int((Double(srcH) * scale).rounded()))
+        var rgba8 = [UInt8](repeating: 255, count: dstW * dstH * 4)
+        Self.blitDownscaledRegion(
+            from: workingBuffer,
+            into: &rgba8,
+            dstWidth: dstW,
+            dstHeight: dstH,
+            dxRange: 0..<dstW,
+            dyRange: 0..<dstH
+        )
+        cachedDisplayPreview = (maxDim: clampedDim, width: dstW, height: dstH, rgba8: rgba8)
+    }
+
+    private func updateDisplayPreview(in dirtyRect: PixelRect) {
+        guard var cache = cachedDisplayPreview else { return }
+        let srcW = workingBuffer.width
+        let srcH = workingBuffer.height
+        guard srcW > 0, srcH > 0, cache.width > 0, cache.height > 0 else { return }
+
+        let clamped = dirtyRect.clamped(toWidth: srcW, height: srcH)
+        guard !clamped.isEmpty else { return }
+
+        let dx0 = max(0, (clamped.x * cache.width) / srcW - 1)
+        let dx1 = min(cache.width - 1, ((clamped.maxX * cache.width) + srcW - 1) / srcW)
+        let dy0 = max(0, (clamped.y * cache.height) / srcH - 1)
+        let dy1 = min(cache.height - 1, ((clamped.maxY * cache.height) + srcH - 1) / srcH)
+        guard dx0 <= dx1, dy0 <= dy1 else { return }
+
+        // Nil out before mutating so rgba8 maintains refcount == 1 (zero CoW copy).
+        cachedDisplayPreview = nil
+        Self.blitDownscaledRegion(
+            from: workingBuffer,
+            into: &cache.rgba8,
+            dstWidth: cache.width,
+            dstHeight: cache.height,
+            dxRange: dx0...dx1,
+            dyRange: dy0...dy1
+        )
+        cachedDisplayPreview = cache
+    }
+
+    private static func blitDownscaledRegion<RX: Sequence, RY: Sequence>(
+        from buffer: ImageBuffer16,
+        into rgba8: inout [UInt8],
+        dstWidth: Int,
+        dstHeight: Int,
+        dxRange: RX,
+        dyRange: RY
+    ) where RX.Element == Int, RY.Element == Int {
+        let srcW = buffer.width
+        let srcH = buffer.height
+        guard srcW > 0, srcH > 0 else { return }
+        let dxList = Array(dxRange)
+        guard !dxList.isEmpty else { return }
+        let dxStart = dxList[0]
+        let dxEnd = dxList[dxList.count - 1]
+
+        if let px8 = buffer.pixels8 {
+            px8.withUnsafeBufferPointer { sPtr in
+                rgba8.withUnsafeMutableBufferPointer { dPtr in
+                    guard let s = sPtr.baseAddress, let d = dPtr.baseAddress else { return }
+                    for dy in dyRange {
+                        let sy = min(srcH - 1, (dy * srcH) / dstHeight)
+                        let srcRow = sy * srcW
+                        let dstRow = dy * dstWidth
+                        for dx in dxStart...dxEnd {
+                            let sx = min(srcW - 1, (dx * srcW) / dstWidth)
+                            let sIdx = (srcRow + sx) * 3
+                            let dIdx = (dstRow + dx) * 4
+                            d[dIdx] = s[sIdx]
+                            d[dIdx + 1] = s[sIdx + 1]
+                            d[dIdx + 2] = s[sIdx + 2]
+                            d[dIdx + 3] = 255
+                        }
+                    }
+                }
+            }
+        } else {
+            buffer.pixels.withUnsafeBufferPointer { sPtr in
+                rgba8.withUnsafeMutableBufferPointer { dPtr in
+                    guard let s = sPtr.baseAddress, let d = dPtr.baseAddress else { return }
+                    for dy in dyRange {
+                        let sy = min(srcH - 1, (dy * srcH) / dstHeight)
+                        let srcRow = sy * srcW
+                        let dstRow = dy * dstWidth
+                        for dx in dxStart...dxEnd {
+                            let sx = min(srcW - 1, (dx * srcW) / dstWidth)
+                            let sIdx = (srcRow + sx) * 3
+                            let dIdx = (dstRow + dx) * 4
+                            d[dIdx] = UInt8((UInt32(s[sIdx]) &+ 128) / 257)
+                            d[dIdx + 1] = UInt8((UInt32(s[sIdx + 1]) &+ 128) / 257)
+                            d[dIdx + 2] = UInt8((UInt32(s[sIdx + 2]) &+ 128) / 257)
+                            d[dIdx + 3] = 255
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Fast non-destructive CLAHE + high-pass micro-contrast diagnostic preview (`H` hotkey)
@@ -1424,6 +1781,32 @@ public actor RetouchSession {
         return image
     }
 
+    private static func makeCGImage(
+        width: Int,
+        height: Int,
+        rgba8: [UInt8],
+        colorSpace: CGColorSpace
+    ) throws -> CGImage {
+        let data = Data(rgba8)
+        guard let provider = CGDataProvider(data: data as CFData),
+              let image = CGImage(
+                  width: width,
+                  height: height,
+                  bitsPerComponent: 8,
+                  bitsPerPixel: 32,
+                  bytesPerRow: width * 4,
+                  space: colorSpace,
+                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+                  provider: provider,
+                  decode: nil,
+                  shouldInterpolate: true,
+                  intent: .defaultIntent
+              ) else {
+            throw PrecisionImageIOError.failedToCreateCGImage
+        }
+        return image
+    }
+
     private static func makeDownscaledPreviewCGImage(from buffer: ImageBuffer16, maxDimension: Int) throws -> CGImage {
         let srcW = buffer.width
         let srcH = buffer.height
@@ -1436,42 +1819,15 @@ public actor RetouchSession {
         let dstH = max(1, Int((Double(srcH) * scale).rounded()))
 
         var rgba8 = [UInt8](repeating: 255, count: dstW * dstH * 4)
-        let inv257 = 1.0 / 257.0
-
-        for dy in 0..<dstH {
-            let sy = min(srcH - 1, (dy * srcH) / dstH)
-            let srcRow = sy * srcW
-            let dstRow = dy * dstW
-            for dx in 0..<dstW {
-                let sx = min(srcW - 1, (dx * srcW) / dstW)
-                let sIdx = (srcRow + sx) * 3
-                let dIdx = (dstRow + dx) * 4
-
-                rgba8[dIdx] = UInt8(min(255.0, max(0.0, (Double(buffer.pixels[sIdx]) * inv257).rounded())))
-                rgba8[dIdx + 1] = UInt8(min(255.0, max(0.0, (Double(buffer.pixels[sIdx + 1]) * inv257).rounded())))
-                rgba8[dIdx + 2] = UInt8(min(255.0, max(0.0, (Double(buffer.pixels[sIdx + 2]) * inv257).rounded())))
-                rgba8[dIdx + 3] = 255
-            }
-        }
-
-        let data = Data(rgba8)
-        guard let provider = CGDataProvider(data: data as CFData),
-              let image = CGImage(
-                  width: dstW,
-                  height: dstH,
-                  bitsPerComponent: 8,
-                  bitsPerPixel: 32,
-                  bytesPerRow: dstW * 4,
-                  space: buffer.colorSpace,
-                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
-                  provider: provider,
-                  decode: nil,
-                  shouldInterpolate: true,
-                  intent: .defaultIntent
-              ) else {
-            throw PrecisionImageIOError.failedToCreateCGImage
-        }
-        return image
+        blitDownscaledRegion(
+            from: buffer,
+            into: &rgba8,
+            dstWidth: dstW,
+            dstHeight: dstH,
+            dxRange: 0..<dstW,
+            dyRange: 0..<dstH
+        )
+        return try makeCGImage(width: dstW, height: dstH, rgba8: rgba8, colorSpace: buffer.colorSpace)
     }
 
     private static func emptyPlaceholder(basedOn buffer: ImageBuffer16) -> ImageBuffer16 {

@@ -79,6 +79,7 @@ public struct InspectorView: View {
                         Text(localizedProfileName(prof)).tag(prof)
                     }
                 }
+                .pickerStyle(.menu)
                 .labelsHidden()
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityLabel(L("profile.label"))
@@ -98,6 +99,7 @@ public struct InspectorView: View {
                         Text(localizedBackendName(backend)).tag(backend)
                     }
                 }
+                .pickerStyle(.menu)
                 .labelsHidden()
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityLabel(L("backend.label"))
@@ -164,7 +166,7 @@ public struct InspectorView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(viewModel.session == nil || viewModel.isBusy)
+                .disabled(viewModel.session == nil || viewModel.isLoading)
                 .accessibilityLabel(L("zones.select_subject"))
                 .accessibilityIdentifier("inspector.select_subject_button")
 
@@ -176,7 +178,7 @@ public struct InspectorView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(viewModel.session == nil || viewModel.isBusy)
+                .disabled(viewModel.session == nil || viewModel.isLoading)
                 .accessibilityLabel(L("zones.auto_material"))
                 .accessibilityIdentifier("inspector.auto_zones_button")
             }
@@ -265,7 +267,7 @@ public struct InspectorView: View {
                     }
                     .buttonStyle(.borderless)
                     .font(.caption)
-                    .disabled(viewModel.isBusy)
+                    .disabled(viewModel.isLoading)
                     .accessibilityIdentifier("inspector.clear_zones_button")
                 }
             }
@@ -282,28 +284,34 @@ public struct InspectorView: View {
 
         return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
-                Image(systemName: iconForZoneKind(zone.kind))
-                    .font(.caption)
-                    .foregroundStyle(colorForZoneKind(zone.kind))
-                    .frame(width: 14)
+                HStack(spacing: 6) {
+                    Image(systemName: iconForZoneKind(zone.kind))
+                        .font(.caption)
+                        .foregroundStyle(colorForZoneKind(zone.kind))
+                        .frame(width: 14)
 
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(zone.name)
-                        .font(.caption.weight(.medium))
-                        .lineLimit(1)
-                    HStack(spacing: 4) {
-                        Text(localizedZoneKindName(zone.kind))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        if viewModel.snapshot != nil {
-                            Text(String(format: "• %.1f%%", pct))
-                                .font(.caption2.monospacedDigit())
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(zone.name)
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                        HStack(spacing: 4) {
+                            Text(localizedZoneKindName(zone.kind))
+                                .font(.caption2)
                                 .foregroundStyle(.secondary)
+                            if viewModel.snapshot != nil {
+                                Text(String(format: "• %.1f%%", pct))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
+                    Spacer(minLength: 0)
                 }
-
-                Spacer()
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    viewModel.selectedZoneID = zone.id
+                    viewModel.showZoneOverlay = true
+                }
 
                 Button {
                     viewModel.setZoneEnabled(id: zone.id, enabled: !zone.enabled)
@@ -352,6 +360,7 @@ public struct InspectorView: View {
                         Text(localizedProfileName(prof)).tag(MaterialProfile?.some(prof))
                     }
                 }
+                .pickerStyle(.menu)
                 .labelsHidden()
                 .controlSize(.mini)
                 .accessibilityLabel("\(zone.name) \(L("profile.label"))")
@@ -364,11 +373,6 @@ public struct InspectorView: View {
             RoundedRectangle(cornerRadius: 6)
                 .fill(isSelected ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.04))
         )
-        .contentShape(Rectangle())
-        .onTapGesture {
-            viewModel.selectedZoneID = zone.id
-            viewModel.showZoneOverlay = true
-        }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(zone.name), \(localizedZoneKindName(zone.kind))")
         .accessibilityIdentifier("inspector.zone_row_\(zone.kind.rawValue)")
@@ -720,6 +724,7 @@ public struct InspectorView: View {
                             Text(localizedAlgorithmName(algo)).tag(algo)
                         }
                     }
+                    .pickerStyle(.menu)
                     .labelsHidden()
                     .accessibilityLabel(L("control.algorithm"))
                     .accessibilityValue(localizedAlgorithmName(viewModel.settings.preferredAlgorithm))
@@ -859,32 +864,44 @@ public struct InspectorView: View {
         let semLabel = localizedSemanticClassName(cand)
         let confPct = Int((cand.confidence * 100).rounded())
         return HStack(spacing: 6) {
-            Image(systemName: iconForDefect(cand.type))
-                .font(.caption)
-                .foregroundStyle(cand.isEnabled ? .green : accentColor)
-                .frame(width: 14)
+            HStack(spacing: 6) {
+                Image(systemName: iconForDefect(cand.type))
+                    .font(.caption)
+                    .foregroundStyle(cand.isEnabled ? .green : accentColor)
+                    .frame(width: 14)
 
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    Text(semLabel)
-                        .font(.caption.weight(.medium))
-                        .lineLimit(1)
-                    if let aneScore = cand.classifierScore {
-                        Text(LF("review.ane_badge", Int((aneScore * 100).rounded())))
-                            .font(.caption2.monospacedDigit().weight(.semibold))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color.accentColor.opacity(0.16))
-                            .foregroundStyle(Color.accentColor)
-                            .clipShape(Capsule())
-                            .accessibilityIdentifier("inspector.candidate_ane_badge")
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(semLabel)
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                        if let aneScore = cand.classifierScore {
+                            Text(LF("review.ane_badge", Int((aneScore * 100).rounded())))
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.accentColor.opacity(0.16))
+                                .foregroundStyle(Color.accentColor)
+                                .clipShape(Capsule())
+                                .accessibilityIdentifier("inspector.candidate_ane_badge")
+                        }
                     }
+                    Text("\(cand.area) px • \(confPct)%")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
-                Text("\(cand.area) px • \(confPct)%")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
             }
-            Spacer()
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(candidateAccessibilityLabel(cand, semLabel: semLabel, confPct: confPct))
+            .onTapGesture {
+                viewModel.selectedCandidateID = cand.id
+                viewModel.focusRequestID = cand.id
+                if viewModel.viewMode != .maskOverlay {
+                    viewModel.viewMode = .maskOverlay
+                }
+            }
 
             Button {
                 viewModel.setCandidateApproved(id: cand.id, approved: !cand.isEnabled)
@@ -894,6 +911,7 @@ public struct InspectorView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(cand.isEnabled ? L("review.reject") : L("review.approve"))
+            .accessibilityIdentifier("inspector.candidate_toggle_\(cand.id.uuidString)")
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
@@ -901,16 +919,7 @@ public struct InspectorView: View {
             RoundedRectangle(cornerRadius: 6)
                 .fill(viewModel.selectedCandidateID == cand.id ? Color.accentColor.opacity(0.15) : Color.primary.opacity(0.04))
         )
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(candidateAccessibilityLabel(cand, semLabel: semLabel, confPct: confPct))
-        .onTapGesture {
-            viewModel.selectedCandidateID = cand.id
-            viewModel.focusRequestID = cand.id
-            if viewModel.viewMode != .maskOverlay {
-                viewModel.viewMode = .maskOverlay
-            }
-        }
+        .accessibilityElement(children: .contain)
     }
 
     // MARK: - Helpers

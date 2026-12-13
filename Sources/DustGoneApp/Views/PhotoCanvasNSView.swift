@@ -4,6 +4,7 @@ import DustGoneCore
 import SwiftUI
 
 public struct PhotoCanvasNSView: NSViewRepresentable {
+    @MainActor public static var debugUpdateNSViewCount: Int = 0
     @Bindable var viewModel: AppViewModel
 
     public init(viewModel: AppViewModel) {
@@ -18,48 +19,146 @@ public struct PhotoCanvasNSView: NSViewRepresentable {
     }
 
     public func updateNSView(_ nsView: PhotoCanvasAppKitView, context: Context) {
+        Self.debugUpdateNSViewCount += 1
         context.coordinator.viewModel = viewModel
         context.coordinator.attachCallbacks(to: nsView)
 
-        nsView.resultImage = viewModel.previewResultCGImage
-        nsView.originalImage = viewModel.previewOriginalCGImage
-        nsView.spotCheckResultImage = viewModel.previewSpotCheckResultCGImage
-        nsView.spotCheckOriginalImage = viewModel.previewSpotCheckOriginalCGImage
-        nsView.isSpotCheckEnabled = viewModel.isSpotCheckEnabled
-        nsView.isHoldingBeforePreview = viewModel.isHoldingBeforePreview
-        nsView.imagePixelWidth = viewModel.snapshot?.width ?? viewModel.previewResultCGImage?.width ?? 0
-        nsView.imagePixelHeight = viewModel.snapshot?.height ?? viewModel.previewResultCGImage?.height ?? 0
-        nsView.viewMode = viewModel.viewMode
-        nsView.activeTool = viewModel.activeTool
-        nsView.processingMode = viewModel.mode
-        nsView.splitPosition = viewModel.splitPosition
-        nsView.brushRadius = viewModel.brushRadius
-        nsView.zoomMode = viewModel.zoomMode
-        nsView.panOffset = nsView.clampedPanOffset(viewModel.panOffset)
-        nsView.showPixelGrid = viewModel.showPixelGridAtHighZoom
-        nsView.candidates = viewModel.candidates
-        nsView.selectedCandidateID = viewModel.selectedCandidateID
-        nsView.manualBrushMask = viewModel.manualBrushMask
-        nsView.manualEraserMask = viewModel.manualEraserMask
-        nsView.mergedMask = viewModel.mergedMask
-        nsView.zones = viewModel.zones
-        nsView.showZoneOverlay = viewModel.showZoneOverlay
-        nsView.useZoneMasking = viewModel.settings.useZoneMasking
-        nsView.selectedZoneID = viewModel.selectedZoneID
-        nsView.autoBrushRadius = viewModel.autoBrushRadius
-        nsView.haloRefinementEnabled = viewModel.settings.haloRefinementStrength > 0.01
-        nsView.beforeBadgeTitle = L("split.before")
-        nsView.afterBadgeTitle = L("split.after")
+        var visualChanged = false
+        if nsView.resultImage !== viewModel.previewResultCGImage {
+            nsView.resultImage = viewModel.previewResultCGImage
+            visualChanged = true
+        }
+        if nsView.originalImage !== viewModel.previewOriginalCGImage {
+            nsView.originalImage = viewModel.previewOriginalCGImage
+            visualChanged = true
+        }
+        if nsView.spotCheckResultImage !== viewModel.previewSpotCheckResultCGImage {
+            nsView.spotCheckResultImage = viewModel.previewSpotCheckResultCGImage
+            visualChanged = true
+        }
+        if nsView.spotCheckOriginalImage !== viewModel.previewSpotCheckOriginalCGImage {
+            nsView.spotCheckOriginalImage = viewModel.previewSpotCheckOriginalCGImage
+            visualChanged = true
+        }
+        if nsView.isSpotCheckEnabled != viewModel.isSpotCheckEnabled {
+            nsView.isSpotCheckEnabled = viewModel.isSpotCheckEnabled
+            visualChanged = true
+        }
+        if nsView.isHoldingBeforePreview != viewModel.isHoldingBeforePreview {
+            nsView.isHoldingBeforePreview = viewModel.isHoldingBeforePreview
+            visualChanged = true
+        }
+        let nextW = viewModel.snapshot?.width ?? viewModel.previewResultCGImage?.width ?? 0
+        let nextH = viewModel.snapshot?.height ?? viewModel.previewResultCGImage?.height ?? 0
+        if nsView.imagePixelWidth != nextW {
+            nsView.imagePixelWidth = nextW
+            visualChanged = true
+        }
+        if nsView.imagePixelHeight != nextH {
+            nsView.imagePixelHeight = nextH
+            visualChanged = true
+        }
+        if nsView.viewMode != viewModel.viewMode {
+            nsView.viewMode = viewModel.viewMode
+            visualChanged = true
+        }
+        if nsView.activeTool != viewModel.activeTool {
+            nsView.activeTool = viewModel.activeTool
+            visualChanged = true
+        }
+        if nsView.processingMode != viewModel.mode {
+            nsView.processingMode = viewModel.mode
+            visualChanged = true
+        }
+        if abs(nsView.splitPosition - viewModel.splitPosition) > 0.0001 {
+            nsView.splitPosition = viewModel.splitPosition
+            visualChanged = true
+        }
+        if abs(nsView.brushRadius - viewModel.brushRadius) > 0.01 {
+            nsView.brushRadius = viewModel.brushRadius
+            visualChanged = true
+        }
+        if nsView.zoomMode != viewModel.zoomMode {
+            nsView.zoomMode = viewModel.zoomMode
+            visualChanged = true
+        }
+        let clampedPan = nsView.clampedPanOffset(viewModel.panOffset)
+        if abs(nsView.panOffset.width - clampedPan.width) > 0.01 || abs(nsView.panOffset.height - clampedPan.height) > 0.01 {
+            nsView.panOffset = clampedPan
+            visualChanged = true
+        }
+        if nsView.showPixelGrid != viewModel.showPixelGridAtHighZoom {
+            nsView.showPixelGrid = viewModel.showPixelGridAtHighZoom
+            visualChanged = true
+        }
+        if nsView.candidates != viewModel.candidates {
+            nsView.candidates = viewModel.candidates
+            visualChanged = true
+        }
+        if nsView.selectedCandidateID != viewModel.selectedCandidateID {
+            nsView.selectedCandidateID = viewModel.selectedCandidateID
+            visualChanged = true
+        }
+        if nsView.manualBrushMask != viewModel.manualBrushMask {
+            nsView.manualBrushMask = viewModel.manualBrushMask
+            visualChanged = true
+        }
+        if nsView.manualEraserMask != viewModel.manualEraserMask {
+            nsView.manualEraserMask = viewModel.manualEraserMask
+            visualChanged = true
+        }
+        if nsView.mergedMask != viewModel.mergedMask {
+            nsView.mergedMask = viewModel.mergedMask
+            visualChanged = true
+        }
+        if nsView.zones != viewModel.zones {
+            nsView.zones = viewModel.zones
+            visualChanged = true
+        }
+        if nsView.showZoneOverlay != viewModel.showZoneOverlay {
+            nsView.showZoneOverlay = viewModel.showZoneOverlay
+            visualChanged = true
+        }
+        if nsView.useZoneMasking != viewModel.settings.useZoneMasking {
+            nsView.useZoneMasking = viewModel.settings.useZoneMasking
+            visualChanged = true
+        }
+        if nsView.selectedZoneID != viewModel.selectedZoneID {
+            nsView.selectedZoneID = viewModel.selectedZoneID
+            visualChanged = true
+        }
+        if abs(nsView.autoBrushRadius - viewModel.autoBrushRadius) > 0.01 {
+            nsView.autoBrushRadius = viewModel.autoBrushRadius
+            visualChanged = true
+        }
+        let nextHalo = viewModel.settings.haloRefinementStrength > 0.01
+        if nsView.haloRefinementEnabled != nextHalo {
+            nsView.haloRefinementEnabled = nextHalo
+            visualChanged = true
+        }
+        let nextBefore = L("split.before")
+        let nextAfter = L("split.after")
+        if nsView.beforeBadgeTitle != nextBefore {
+            nsView.beforeBadgeTitle = nextBefore
+            visualChanged = true
+        }
+        if nsView.afterBadgeTitle != nextAfter {
+            nsView.afterBadgeTitle = nextAfter
+            visualChanged = true
+        }
 
         if let focusID = viewModel.focusRequestID, focusID != context.coordinator.lastHandledFocusID {
             context.coordinator.lastHandledFocusID = focusID
             if let cand = viewModel.candidates.first(where: { $0.id == focusID }) {
                 nsView.focus(on: cand.bounds)
+                visualChanged = true
             }
         }
 
         nsView.recomputeMetricsAndOverlay()
-        nsView.needsDisplay = true
+        if visualChanged {
+            nsView.needsDisplay = true
+        }
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -70,6 +169,9 @@ public struct PhotoCanvasNSView: NSViewRepresentable {
     public final class Coordinator {
         var viewModel: AppViewModel
         var lastHandledFocusID: UUID?
+        var lastReportedZoomMode: ZoomMode?
+        var lastReportedEffectiveZoom: CGFloat = -1
+        var lastReportedFitZoom: CGFloat = -1
 
         init(viewModel: AppViewModel) {
             self.viewModel = viewModel
@@ -78,9 +180,15 @@ public struct PhotoCanvasNSView: NSViewRepresentable {
         func attachCallbacks(to view: PhotoCanvasAppKitView) {
             view.onZoomChanged = { [weak self] mode, effective, fit in
                 guard let self else { return }
-                self.viewModel.zoomMode = mode
-                self.viewModel.effectiveZoom = effective
-                self.viewModel.fitZoom = fit
+                if self.lastReportedZoomMode == mode,
+                   abs(self.lastReportedEffectiveZoom - effective) <= 0.001,
+                   abs(self.lastReportedFitZoom - fit) <= 0.001 {
+                    return
+                }
+                self.lastReportedZoomMode = mode
+                self.lastReportedEffectiveZoom = effective
+                self.lastReportedFitZoom = fit
+                self.viewModel.updateZoomMetricsIfChanged(mode: mode, effective: effective, fit: fit)
             }
             view.onPanChanged = { [weak self] newPan in
                 self?.viewModel.panOffset = newPan
@@ -192,7 +300,14 @@ public final class PhotoCanvasAppKitView: NSView {
             maskOverlayDirty = true
         }
     }
-    var selectedCandidateID: UUID?
+    var selectedCandidateID: UUID? {
+        didSet {
+            if selectedCandidateID != oldValue {
+                updatePulseTimerState()
+                needsDisplay = true
+            }
+        }
+    }
     var manualBrushMask: BitMask? { didSet { maskOverlayDirty = true } }
     var manualEraserMask: BitMask? { didSet { maskOverlayDirty = true } }
     var mergedMask: BitMask? { didSet { maskOverlayDirty = true } }
@@ -263,6 +378,12 @@ public final class PhotoCanvasAppKitView: NSView {
     // Pulsing animation for uncertain defects in Semi-Auto mode
     nonisolated(unsafe) private var pulseTimer: Timer?
     private var pulsePhase: Double = 0.0
+    nonisolated(unsafe) private var notificationObservers: [NSObjectProtocol] = []
+
+    // Cached zoom metrics to prevent redundant SwiftUI @Observable mutations
+    private var lastReportedZoomMode: ZoomMode?
+    private var lastReportedEffectiveZoom: CGFloat = -1
+    private var lastReportedFitZoom: CGFloat = -1
 
     // Optional high-res tile cache for >3200px images zoomed >= 1.5x
     private var highResTileImage: CGImage?
@@ -289,6 +410,9 @@ public final class PhotoCanvasAppKitView: NSView {
         if let keyMonitor {
             NSEvent.removeMonitor(keyMonitor)
         }
+        for observer in notificationObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     private func commonInit() {
@@ -296,6 +420,23 @@ public final class PhotoCanvasAppKitView: NSView {
         clipsToBounds = true
         layer?.masksToBounds = true
         registerForDraggedTypes([.fileURL])
+        let nc = NotificationCenter.default
+        notificationObservers.append(nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.updatePulseTimerState() }
+        })
+        notificationObservers.append(nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.updatePulseTimerState() }
+        })
+        notificationObservers.append(nc.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.updatePulseTimerState()
+            }
+        })
+        notificationObservers.append(nc.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.updatePulseTimerState()
+            }
+        })
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
             guard let self, event.window === self.window else { return event }
             if Self.isTextInputFirstResponder(in: event.window) {
@@ -326,20 +467,52 @@ public final class PhotoCanvasAppKitView: NSView {
         highResTileRect = .zero
     }
 
+    private var hasUncertainOrSelectedOverlay: Bool {
+        viewMode == .maskOverlay && (candidates.contains(where: { $0.tier == .uncertain }) || selectedCandidateID != nil)
+    }
+
+    private var shouldRunPulseTimer: Bool {
+        hasUncertainOrSelectedOverlay && (window?.isVisible == true) && NSApp.isActive
+    }
+
+    private func stopPulseTimer() {
+        if let timer = pulseTimer {
+            timer.invalidate()
+            pulseTimer = nil
+        }
+    }
+
     private func updatePulseTimerState() {
-        let shouldPulse = viewMode == .maskOverlay && candidates.contains(where: { $0.tier == .uncertain })
-        if shouldPulse && pulseTimer == nil {
+        if shouldRunPulseTimer && pulseTimer == nil {
             pulseTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 20.0, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
+                    if !self.shouldRunPulseTimer {
+                        self.stopPulseTimer()
+                        return
+                    }
                     self.pulsePhase += 0.18
                     self.needsDisplay = true
                 }
             }
-        } else if !shouldPulse, let timer = pulseTimer {
-            timer.invalidate()
-            pulseTimer = nil
+        } else if !shouldRunPulseTimer {
+            stopPulseTimer()
         }
+    }
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updatePulseTimerState()
+    }
+
+    public override func viewDidHide() {
+        super.viewDidHide()
+        stopPulseTimer()
+    }
+
+    public override func viewDidUnhide() {
+        super.viewDidUnhide()
+        updatePulseTimerState()
     }
 
     public override func updateTrackingAreas() {
@@ -379,11 +552,19 @@ public final class PhotoCanvasAppKitView: NSView {
     func recomputeMetricsAndOverlay() {
         let fit = computeFitScale()
         let eff = computeEffectiveScale(fitScale: fit)
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.onZoomChanged?(self.zoomMode, eff, fit)
+        if lastReportedZoomMode != zoomMode ||
+           abs(eff - lastReportedEffectiveZoom) > 0.001 ||
+           abs(fit - lastReportedFitZoom) > 0.001 {
+            lastReportedZoomMode = zoomMode
+            lastReportedEffectiveZoom = eff
+            lastReportedFitZoom = fit
+            let modeSnapshot = zoomMode
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.onZoomChanged?(modeSnapshot, eff, fit)
+            }
         }
-        if maskOverlayDirty {
+        if viewMode == .maskOverlay && maskOverlayDirty {
             rebuildMaskOverlayImage()
         }
         if zoneOverlayDirty {
@@ -542,6 +723,9 @@ public final class PhotoCanvasAppKitView: NSView {
         zoomMode = .custom(targetScale)
         let newPan = clampedPanOffset(rawPan, scale: targetScale)
         panOffset = newPan
+        lastReportedZoomMode = zoomMode
+        lastReportedEffectiveZoom = targetScale
+        lastReportedFitZoom = fit
         onZoomChanged?(.custom(targetScale), targetScale, fit)
         onPanChanged?(newPan)
         needsDisplay = true

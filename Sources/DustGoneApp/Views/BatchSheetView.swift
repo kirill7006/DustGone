@@ -159,6 +159,7 @@ public struct ExportQueuePanelView: View {
                             Text(preset.name).tag(preset.id)
                         }
                     }
+                    .pickerStyle(.menu)
                     .labelsHidden()
                     .controlSize(.small)
                     .frame(maxWidth: 190)
@@ -269,6 +270,7 @@ public struct ExportQueuePanelView: View {
                             Text(kind.localizedTitle).tag(kind)
                         }
                     }
+                    .pickerStyle(.menu)
                     .labelsHidden()
                     .controlSize(.small)
                     .disabled(viewModel.isBatchRunning)
@@ -279,6 +281,7 @@ public struct ExportQueuePanelView: View {
                             Text("16-bit").tag(16)
                             Text("8-bit").tag(8)
                         }
+                        .pickerStyle(.menu)
                         .labelsHidden()
                         .controlSize(.small)
                         .frame(width: 78)
@@ -326,6 +329,7 @@ public struct ExportQueuePanelView: View {
                             Text(L("recipe.collision.skip")).tag(ExportCollisionPolicy.skipExisting)
                             Text(L("recipe.collision.overwrite")).tag(ExportCollisionPolicy.overwritePreviousExport)
                         }
+                        .pickerStyle(.menu)
                         .labelsHidden()
                         .controlSize(.small)
                         .disabled(viewModel.isBatchRunning)
@@ -340,6 +344,7 @@ public struct ExportQueuePanelView: View {
                             Text(L("recipe.post_action.none")).tag(ExportPostAction.none)
                             Text(L("recipe.post_action.reveal_in_finder")).tag(ExportPostAction.revealInFinder)
                         }
+                        .pickerStyle(.menu)
                         .labelsHidden()
                         .controlSize(.small)
                         .disabled(viewModel.isBatchRunning)

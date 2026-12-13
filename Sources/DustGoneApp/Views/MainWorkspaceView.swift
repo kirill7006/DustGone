@@ -16,9 +16,15 @@ public struct MainWorkspaceView: View {
         let _ = viewModel.localeRefreshToken
         NavigationSplitView(columnVisibility: $columnVisibility) {
             sidebarGallery
+                .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+                    handleDrop(providers: providers)
+                }
                 .navigationSplitViewColumnWidth(min: 215, ideal: 250, max: 305)
         } detail: {
             centerCanvasStage
+                .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+                    handleDrop(providers: providers)
+                }
         }
         .navigationSplitViewStyle(.balanced)
         .navigationTitle(viewModel.navigationTitleText)
@@ -45,9 +51,6 @@ public struct MainWorkspaceView: View {
             }
         } message: {
             Text(viewModel.lastErrorMessage ?? "")
-        }
-        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-            handleDrop(providers: providers)
         }
         .background(
             WindowKeyMonitorView(viewModel: viewModel)
@@ -321,6 +324,7 @@ public struct MainWorkspaceView: View {
             Divider()
             bottomStatusBar
         }
+        .clipped()
     }
 
     private var studioToolStrip: some View {
@@ -413,7 +417,7 @@ public struct MainWorkspaceView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(viewModel.session == nil || viewModel.isBusy)
+                    .disabled(viewModel.session == nil || viewModel.isLoading)
                     .accessibilityIdentifier("studio.select_subject_button")
 
                     Button {
@@ -423,7 +427,7 @@ public struct MainWorkspaceView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(viewModel.session == nil || viewModel.isBusy)
+                    .disabled(viewModel.session == nil || viewModel.isLoading)
                     .accessibilityIdentifier("studio.auto_zones_button")
                 }
 

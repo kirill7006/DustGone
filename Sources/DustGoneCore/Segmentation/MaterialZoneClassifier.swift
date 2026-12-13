@@ -8,116 +8,94 @@ public enum MaterialZoneClassifier: Sendable {
 
     public static let defaultMaxAnalysisDimension = 1024
 
+    private struct GlassAndLCDAnalysis {
+        let analysisRect: PixelRect
+        let gridW: Int
+        let gridH: Int
+        let count: Int
+        let subjectPixels: Int
+        let luma: [Float]
+        let meanL: [Float]
+        let meanChroma: [Float]
+        let localStd: [Float]
+        let coherence: [Float]
+        let energy: [Float]
+        let ridgeAngleDeg: [Float]
+        let gx: [Float]
+        let gy: [Float]
+        let insideSubject: [UInt8]
+        let strokeDensity: [Float]
+        let glassGrid: [UInt8]
+        let glassDigitProtectGrid: [UInt8]
+    }
+
+    public static func detectPassiveLCDDigitProtectZone(
+        in buffer: ImageBuffer16,
+        subjectZone: RetouchZone? = nil,
+        maxDimension: Int = defaultMaxAnalysisDimension,
+        order: Int = 199
+    ) throws -> RetouchZone? {
+        guard let analysis = try analyzeGlassAndLCD(
+            in: buffer,
+            subjectZone: subjectZone,
+            maxDimension: maxDimension,
+            passiveLCDOnly: true
+        ) else {
+            return nil
+        }
+        return buildZone(
+            gridMask: analysis.glassDigitProtectGrid,
+            gridW: analysis.gridW,
+            gridH: analysis.gridH,
+            analysisRect: analysis.analysisRect,
+            bufferWidth: buffer.width,
+            bufferHeight: buffer.height,
+            subjectZone: subjectZone,
+            kind: .protect,
+            name: "Display Digits Protect",
+            order: order,
+            luma: analysis.luma,
+            coherence: analysis.coherence,
+            ridgeAngleDeg: analysis.ridgeAngleDeg
+        )
+    }
+
     public static func classifyZones(
         in buffer: ImageBuffer16,
         subjectZone: RetouchZone? = nil,
         maxDimension: Int = defaultMaxAnalysisDimension,
         startingOrder: Int = 100
     ) throws -> [RetouchZone] {
-        try Task.checkCancellation()
-        guard buffer.width >= 16, buffer.height >= 16 else { return [] }
-
-        let analysisRect: PixelRect
-        if let subject = subjectZone, !subject.inverted, !subject.rect.isEmpty {
-            analysisRect = subject.rect.clamped(toWidth: buffer.width, height: buffer.height)
-        } else {
-            analysisRect = PixelRect(x: 0, y: 0, width: buffer.width, height: buffer.height)
-        }
-        guard analysisRect.width >= 16, analysisRect.height >= 16 else { return [] }
-
-        let maxDim = max(analysisRect.width, analysisRect.height)
-        let scale = maxDim > maxDimension ? Float(maxDimension) / Float(maxDim) : 1.0
-        let gridW = max(16, Int((Float(analysisRect.width) * scale).rounded()))
-        let gridH = max(16, Int((Float(analysisRect.height) * scale).rounded()))
-        let count = gridW * gridH
-
-        var luma = [Float](repeating: 0, count: count)
-        var chroma = [Float](repeating: 0, count: count)
-        var insideSubject = [UInt8](repeating: 1, count: count)
-        let inv65535: Float = 1.0 / 65535.0
-
-        buffer.pixels.withUnsafeBufferPointer { pxPtr in
-            guard let px = pxPtr.baseAddress else { return }
-            for gy in 0..<gridH {
-                let sy = min(buffer.height - 1, analysisRect.y + (gy * analysisRect.height) / gridH)
-                let srcRow = sy * buffer.width
-                let dstRow = gy * gridW
-                for gx in 0..<gridW {
-                    let sx = min(buffer.width - 1, analysisRect.x + (gx * analysisRect.width) / gridW)
-                    let idx = dstRow + gx
-                    if let subject = subjectZone, !subject.contains(x: sx, y: sy) {
-                        insideSubject[idx] = 0
-                    }
-                    let idx3 = (srcRow + sx) * 3
-                    let r = Float(px[idx3]) * inv65535
-                    let g = Float(px[idx3 + 1]) * inv65535
-                    let b = Float(px[idx3 + 2]) * inv65535
-                    luma[idx] = 0.2126 * r + 0.7152 * g + 0.0722 * b
-                    chroma[idx] = max(r, max(g, b)) - min(r, min(g, b))
-                }
-            }
+        guard let analysis = try analyzeGlassAndLCD(
+            in: buffer,
+            subjectZone: subjectZone,
+            maxDimension: maxDimension,
+            passiveLCDOnly: false
+        ) else {
+            return []
         }
 
-        let subjectPixels = insideSubject.reduce(0) { $0 + Int($1) }
-        guard subjectPixels >= 64 else { return [] }
-
-        try Task.checkCancellation()
-
-        // Local statistics on the working grid.
-        let meanL = boxBlur(luma, width: gridW, height: gridH, radius: 5)
-        let bgMeanL = boxBlur(luma, width: gridW, height: gridH, radius: 16)
-        var lumaSq = [Float](repeating: 0, count: count)
-        for i in 0..<count { lumaSq[i] = luma[i] * luma[i] }
-        let meanL2 = boxBlur(lumaSq, width: gridW, height: gridH, radius: 5)
-        var localStd = [Float](repeating: 0, count: count)
-        for i in 0..<count {
-            localStd[i] = sqrt(max(0.0, meanL2[i] - meanL[i] * meanL[i]))
-        }
-        let meanChroma = boxBlur(chroma, width: gridW, height: gridH, radius: 5)
-
-        // Gradients & structure tensor for periodic FDM layer coherence + dominant angle.
-        let (gx, gy, gradMag) = sobelGradients(luma, width: gridW, height: gridH)
-        var jxxRaw = [Float](repeating: 0, count: count)
-        var jxyRaw = [Float](repeating: 0, count: count)
-        var jyyRaw = [Float](repeating: 0, count: count)
-        for i in 0..<count {
-            let dx = gx[i]
-            let dy = gy[i]
-            // Suppress hard outer step edges so bevels do not masquerade as FDM striations.
-            let g2 = dx * dx + dy * dy
-            let w: Float = g2 > 0.008 ? 0.0 : 1.0
-            jxxRaw[i] = dx * dx * w
-            jxyRaw[i] = dx * dy * w
-            jyyRaw[i] = dy * dy * w
-        }
-        let jxx = boxBlur(jxxRaw, width: gridW, height: gridH, radius: 7)
-        let jxy = boxBlur(jxyRaw, width: gridW, height: gridH, radius: 7)
-        let jyy = boxBlur(jyyRaw, width: gridW, height: gridH, radius: 7)
-
-        var coherence = [Float](repeating: 0, count: count)
-        var energy = [Float](repeating: 0, count: count)
-        var ridgeAngleDeg = [Float](repeating: 0, count: count)
-        for i in 0..<count {
-            let a = jxx[i]
-            let b = jxy[i]
-            let c = jyy[i]
-            let tr = a + c
-            energy[i] = tr
-            if tr > 1e-7 {
-                let diff = a - c
-                let disc = sqrt(diff * diff + 4.0 * b * b)
-                let lPlus = 0.5 * (tr + disc)
-                let lMinus = 0.5 * (tr - disc)
-                let ratio = (lPlus - lMinus) / tr
-                coherence[i] = ratio * ratio
-                // Ridge tangent is perpendicular to dominant gradient direction.
-                let thetaGrad = 0.5 * atan2(2.0 * b, diff)
-                var deg = (-thetaGrad) * (180.0 / Float.pi) + 90.0
-                while deg > 90.0 { deg -= 180.0 }
-                while deg <= -90.0 { deg += 180.0 }
-                ridgeAngleDeg[i] = deg
-            }
-        }
+        let analysisRect = analysis.analysisRect
+        let gridW = analysis.gridW
+        let gridH = analysis.gridH
+        let count = analysis.count
+        let scale = max(analysisRect.width, analysisRect.height) > maxDimension
+            ? Float(maxDimension) / Float(max(analysisRect.width, analysisRect.height))
+            : 1.0
+        let subjectPixels = analysis.subjectPixels
+        let luma = analysis.luma
+        let meanL = analysis.meanL
+        let meanChroma = analysis.meanChroma
+        let localStd = analysis.localStd
+        let coherence = analysis.coherence
+        let energy = analysis.energy
+        let ridgeAngleDeg = analysis.ridgeAngleDeg
+        let gx = analysis.gx
+        let gy = analysis.gy
+        let insideSubject = analysis.insideSubject
+        let strokeDensity = analysis.strokeDensity
+        var glassGrid = analysis.glassGrid
+        let glassDigitProtectGrid = analysis.glassDigitProtectGrid
 
         // Compute inward chamfer safety margin (~14 full-res px from outer subject boundary)
         // for .materialFDM and .materialPlastic when subjectZone is provided.
@@ -126,85 +104,6 @@ public enum MaterialZoneClassifier: Sendable {
             let baseMargin: Float = min(analysisRect.width, analysisRect.height) >= 256 ? 14.0 : 10.0
             let marginGrid = max(1, Int((baseMargin * scale).rounded()))
             erodeFromZeros(&interiorFromSubject, width: gridW, height: gridH, radius: marginGrid)
-        }
-
-        // 1. Detect dark glossy OLED/glass AND passive reflective monochrome LCD panels FIRST.
-        var glassGrid = [UInt8](repeating: 0, count: count)
-        var strokeInd = [Float](repeating: 0, count: count)
-        for i in 0..<count where insideSubject[i] != 0 {
-            if meanL[i] <= 0.30 && meanChroma[i] <= 0.11 && localStd[i] <= 0.045 && coherence[i] < 0.48 {
-                glassGrid[i] = 1
-            }
-            if gradMag[i] >= 0.028 && abs(luma[i] - bgMeanL[i]) >= 0.075 && meanChroma[i] <= 0.24 && coherence[i] < 0.44 {
-                strokeInd[i] = 1.0
-            }
-        }
-
-        // Passive reflective / olive-gray LCD panels (e.g. hygrometer displays with dark digits)
-        // contain dense multi-character stroke clusters inside a smooth-to-fine low-coherence panel.
-        let strokeDensity = boxBlur(strokeInd, width: gridW, height: gridH, radius: 18)
-        var lcdCluster = [UInt8](repeating: 0, count: count)
-        var lcdUniform = [UInt8](repeating: 0, count: count)
-        for i in 0..<count where insideSubject[i] != 0 {
-            let maxAllowedStd: Float = strokeDensity[i] >= 0.030 ? 0.145 : 0.085
-            if coherence[i] < 0.44 && meanChroma[i] <= 0.22 && localStd[i] <= maxAllowedStd {
-                lcdUniform[i] = 1
-                if strokeDensity[i] >= 0.034 {
-                    lcdCluster[i] = 1
-                }
-            }
-        }
-        // Grow from confirmed digit clusters across contiguous uniform LCD background.
-        let lcdGrown = growConnectedMask(
-            seeds: lcdCluster,
-            domain: lcdUniform,
-            bgLuma: bgMeanL,
-            width: gridW,
-            height: gridH,
-            maxLumaDrift: 0.18
-        )
-        for i in 0..<count where lcdGrown[i] != 0 {
-            glassGrid[i] = 1
-        }
-
-        // Close small gaps & fill enclosed LCD digits inside the glass display panel.
-        morphClose(&glassGrid, width: gridW, height: gridH, iterations: 3)
-        let minGlassPixels = max(64, Int(Float(subjectPixels) * 0.015))
-        keepLargeComponents(&glassGrid, width: gridW, height: gridH, minArea: minGlassPixels)
-        fillEnclosedHolesInMask(&glassGrid, width: gridW, height: gridH, maxHolePixels: max(32, subjectPixels / 4))
-        for i in 0..<count where insideSubject[i] == 0 {
-            glassGrid[i] = 0
-        }
-
-        // Carve out internal high-contrast LCD digits / icons / text inside glass as `.protect`.
-        var glassDigitProtectGrid = [UInt8](repeating: 0, count: count)
-        if glassGrid.contains(where: { $0 != 0 }) {
-            // Compute local glass background luminance ignoring dark/bright stroke outliers.
-            let localGlassBg = computeMaskedLocalBackground(luma: luma, mask: glassGrid, width: gridW, height: gridH, radius: 22)
-            var rawDigits = [UInt8](repeating: 0, count: count)
-            for y in 1..<(gridH - 1) {
-                let row = y * gridW
-                for x in 1..<(gridW - 1) {
-                    let i = row + x
-                    guard glassGrid[i] != 0 else { continue }
-                    let bgL = localGlassBg[i]
-                    let darkDelta = bgL - luma[i]
-                    let brightDelta = luma[i] - bgL
-                    // Dark passive LCD digits/icons OR bright active OLED/LED segments
-                    if darkDelta >= 0.065
-                        || (darkDelta >= 0.042 && gradMag[i] >= 0.020)
-                        || (brightDelta >= 0.11 && (gradMag[i] >= 0.020 || localStd[i] >= 0.035)) {
-                        rawDigits[i] = 1
-                    }
-                }
-            }
-            // Only protect connected digit/icon clusters (area >= 3 grid px), keeping isolated 1-2px dust specks detectable.
-            keepLargeComponents(&rawDigits, width: gridW, height: gridH, minArea: 3)
-            let digitDilateRadius = max(2, Int((7.5 * scale).rounded()))
-            dilateBinary(&rawDigits, into: &glassDigitProtectGrid, width: gridW, height: gridH, radius: digitDilateRadius)
-            for i in 0..<count where glassGrid[i] == 0 {
-                glassDigitProtectGrid[i] = 0
-            }
         }
 
         // Safety buffer around glass/LCD so metal/brushedMetal never steal LCD borders or digits.
@@ -254,6 +153,10 @@ public enum MaterialZoneClassifier: Sendable {
         let minFDMPixels = max(64, Int(Float(subjectPixels) * 0.02))
         keepLargeComponents(&fdmGrid, width: gridW, height: gridH, minArea: minFDMPixels)
         keepLargeComponents(&brushedMetalGrid, width: gridW, height: gridH, minArea: minFDMPixels)
+        // Close interior dust/speck holes inside FDM and brushed metal surfaces so they never punch excluded voids in inclusionMask.
+        let maxDustHolePixels = max(48, subjectPixels / 32)
+        fillEnclosedHolesInMask(&fdmGrid, width: gridW, height: gridH, maxHolePixels: maxDustHolePixels)
+        fillEnclosedHolesInMask(&brushedMetalGrid, width: gridW, height: gridH, maxHolePixels: maxDustHolePixels)
         for i in 0..<count where glassGrid[i] != 0 || interiorFromSubject[i] == 0 {
             fdmGrid[i] = 0
             brushedMetalGrid[i] = 0
@@ -281,6 +184,15 @@ public enum MaterialZoneClassifier: Sendable {
         let minPlasticPixels = max(64, Int(Float(subjectPixels) * 0.015))
         keepLargeComponents(&metalGrid, width: gridW, height: gridH, minArea: minPlasticPixels)
         keepLargeComponents(&plasticGrid, width: gridW, height: gridH, minArea: minPlasticPixels)
+        fillEnclosedHolesInMask(&metalGrid, width: gridW, height: gridH, maxHolePixels: maxDustHolePixels)
+        fillEnclosedHolesInMask(&plasticGrid, width: gridW, height: gridH, maxHolePixels: maxDustHolePixels)
+        for i in 0..<count where glassGrid[i] != 0 || fdmGrid[i] != 0 || brushedMetalGrid[i] != 0 || interiorFromSubject[i] == 0 {
+            metalGrid[i] = 0
+            plasticGrid[i] = 0
+        }
+        for i in 0..<count where metalGrid[i] != 0 {
+            plasticGrid[i] = 0
+        }
 
         // Build RetouchZone outputs, strictly clipped to subjectZone when provided.
         var zones: [RetouchZone] = []
@@ -402,6 +314,380 @@ public enum MaterialZoneClassifier: Sendable {
         }
 
         return zones
+    }
+
+    private static func analyzeGlassAndLCD(
+        in buffer: ImageBuffer16,
+        subjectZone: RetouchZone?,
+        maxDimension: Int,
+        passiveLCDOnly: Bool
+    ) throws -> GlassAndLCDAnalysis? {
+        try Task.checkCancellation()
+        guard buffer.width >= 16, buffer.height >= 16 else { return nil }
+
+        let analysisRect: PixelRect
+        if let subject = subjectZone, !subject.inverted, !subject.rect.isEmpty {
+            analysisRect = subject.rect.clamped(toWidth: buffer.width, height: buffer.height)
+        } else {
+            analysisRect = PixelRect(x: 0, y: 0, width: buffer.width, height: buffer.height)
+        }
+        guard analysisRect.width >= 16, analysisRect.height >= 16 else { return nil }
+
+        let maxDim = max(analysisRect.width, analysisRect.height)
+        let scale = maxDim > maxDimension ? Float(maxDimension) / Float(maxDim) : 1.0
+        let gridW = max(16, Int((Float(analysisRect.width) * scale).rounded()))
+        let gridH = max(16, Int((Float(analysisRect.height) * scale).rounded()))
+        let count = gridW * gridH
+
+        var luma = [Float](repeating: 0, count: count)
+        var chroma = [Float](repeating: 0, count: count)
+        var insideSubject = [UInt8](repeating: 1, count: count)
+        let inv65535: Float = 1.0 / 65535.0
+
+        buffer.pixels.withUnsafeBufferPointer { pxPtr in
+            guard let px = pxPtr.baseAddress else { return }
+            for gy in 0..<gridH {
+                let sy = min(buffer.height - 1, analysisRect.y + (gy * analysisRect.height) / gridH)
+                let srcRow = sy * buffer.width
+                let dstRow = gy * gridW
+                for gx in 0..<gridW {
+                    let sx = min(buffer.width - 1, analysisRect.x + (gx * analysisRect.width) / gridW)
+                    let idx = dstRow + gx
+                    if let subject = subjectZone, !subject.contains(x: sx, y: sy) {
+                        insideSubject[idx] = 0
+                    }
+                    let idx3 = (srcRow + sx) * 3
+                    let r = Float(px[idx3]) * inv65535
+                    let g = Float(px[idx3 + 1]) * inv65535
+                    let b = Float(px[idx3 + 2]) * inv65535
+                    luma[idx] = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                    chroma[idx] = max(r, max(g, b)) - min(r, min(g, b))
+                }
+            }
+        }
+
+        let subjectPixels = insideSubject.reduce(0) { $0 + Int($1) }
+        guard subjectPixels >= 64 else { return nil }
+
+        try Task.checkCancellation()
+
+        let meanL = boxBlur(luma, width: gridW, height: gridH, radius: 5)
+        let bgMeanL = boxBlur(luma, width: gridW, height: gridH, radius: 16)
+        var lumaSq = [Float](repeating: 0, count: count)
+        for i in 0..<count { lumaSq[i] = luma[i] * luma[i] }
+        let meanL2 = boxBlur(lumaSq, width: gridW, height: gridH, radius: 5)
+        var localStd = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            localStd[i] = sqrt(max(0.0, meanL2[i] - meanL[i] * meanL[i]))
+        }
+        let meanChroma = boxBlur(chroma, width: gridW, height: gridH, radius: 5)
+
+        let (gx, gy, gradMag) = sobelGradients(luma, width: gridW, height: gridH)
+        var jxxRaw = [Float](repeating: 0, count: count)
+        var jxyRaw = [Float](repeating: 0, count: count)
+        var jyyRaw = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            let dx = gx[i]
+            let dy = gy[i]
+            let g2 = dx * dx + dy * dy
+            let w: Float = g2 > 0.008 ? 0.0 : 1.0
+            jxxRaw[i] = dx * dx * w
+            jxyRaw[i] = dx * dy * w
+            jyyRaw[i] = dy * dy * w
+        }
+        let jxx = boxBlur(jxxRaw, width: gridW, height: gridH, radius: 7)
+        let jxy = boxBlur(jxyRaw, width: gridW, height: gridH, radius: 7)
+        let jyy = boxBlur(jyyRaw, width: gridW, height: gridH, radius: 7)
+
+        var coherence = [Float](repeating: 0, count: count)
+        var energy = [Float](repeating: 0, count: count)
+        var ridgeAngleDeg = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            let a = jxx[i]
+            let b = jxy[i]
+            let c = jyy[i]
+            let tr = a + c
+            energy[i] = tr
+            if tr > 1e-7 {
+                let diff = a - c
+                let disc = sqrt(diff * diff + 4.0 * b * b)
+                let lPlus = 0.5 * (tr + disc)
+                let lMinus = 0.5 * (tr - disc)
+                let ratio = (lPlus - lMinus) / tr
+                coherence[i] = ratio * ratio
+                let thetaGrad = 0.5 * atan2(2.0 * b, diff)
+                var deg = (-thetaGrad) * (180.0 / Float.pi) + 90.0
+                while deg > 90.0 { deg -= 180.0 }
+                while deg <= -90.0 { deg += 180.0 }
+                ridgeAngleDeg[i] = deg
+            }
+        }
+
+        var glassGrid = [UInt8](repeating: 0, count: count)
+        var strokeInd = [Float](repeating: 0, count: count)
+        let oppOffset = max(7, min(14, Int((14.0 * scale).rounded())))
+        for y in 0..<gridH {
+            let row = y * gridW
+            let yUp = max(0, y - oppOffset) * gridW
+            let yDn = min(gridH - 1, y + oppOffset) * gridW
+            for x in 0..<gridW {
+                let i = row + x
+                guard insideSubject[i] != 0 else { continue }
+                if !passiveLCDOnly && meanL[i] <= 0.28 && meanChroma[i] <= 0.08 && localStd[i] <= 0.024 && coherence[i] < 0.34 {
+                    glassGrid[i] = 1
+                }
+                let xL = max(0, x - oppOffset)
+                let xR = min(gridW - 1, x + oppOffset)
+                let hMin = min(meanL[row + xL], meanL[row + xR])
+                let hStdMax = max(localStd[row + xL], localStd[row + xR])
+                let vMin = min(meanL[yUp + x], meanL[yDn + x])
+                let vStdMax = max(localStd[yUp + x], localStd[yDn + x])
+                let hasUniformOppH = (hMin - luma[i]) >= 0.045 && hStdMax <= 0.075
+                let hasUniformOppV = (vMin - luma[i]) >= 0.045 && vStdMax <= 0.075
+                let darkDrop = bgMeanL[i] - luma[i]
+                if bgMeanL[i] >= 0.14
+                    && darkDrop >= 0.055
+                    && (hasUniformOppH || hasUniformOppV)
+                    && (gradMag[i] >= 0.022 || darkDrop >= 0.085)
+                    && meanChroma[i] <= 0.22
+                    && coherence[i] < 0.44
+                {
+                    strokeInd[i] = 1.0
+                }
+            }
+        }
+
+        let strokeDensity = boxBlur(strokeInd, width: gridW, height: gridH, radius: 18)
+        var lcdCluster = [UInt8](repeating: 0, count: count)
+        var lcdUniform = [UInt8](repeating: 0, count: count)
+        for i in 0..<count where insideSubject[i] != 0 {
+            let maxAllowedStd: Float = strokeDensity[i] >= 0.030 ? 0.145 : 0.085
+            if coherence[i] < 0.44 && meanChroma[i] <= 0.22 && localStd[i] <= maxAllowedStd {
+                lcdUniform[i] = 1
+                if strokeDensity[i] >= 0.034 {
+                    lcdCluster[i] = 1
+                }
+            }
+        }
+        var lcdGrown = growConnectedMask(
+            seeds: lcdCluster,
+            domain: lcdUniform,
+            bgLuma: bgMeanL,
+            width: gridW,
+            height: gridH,
+            maxLumaDrift: 0.18
+        )
+        if lcdGrown.contains(where: { $0 != 0 }) {
+            morphClose(&lcdGrown, width: gridW, height: gridH, iterations: 3)
+            fillEnclosedHolesInMask(&lcdGrown, width: gridW, height: gridH, maxHolePixels: max(32, subjectPixels / 4))
+            for i in 0..<count where insideSubject[i] == 0 {
+                lcdGrown[i] = 0
+            }
+        }
+        for i in 0..<count where lcdGrown[i] != 0 {
+            glassGrid[i] = 1
+        }
+
+        morphClose(&glassGrid, width: gridW, height: gridH, iterations: 3)
+        let minGlassPixels = max(64, Int(Float(subjectPixels) * 0.015))
+        keepLargeComponents(&glassGrid, width: gridW, height: gridH, minArea: minGlassPixels)
+        fillEnclosedHolesInMask(&glassGrid, width: gridW, height: gridH, maxHolePixels: max(32, subjectPixels / 4))
+        for i in 0..<count where insideSubject[i] == 0 {
+            glassGrid[i] = 0
+        }
+
+        var glassDigitProtectGrid = [UInt8](repeating: 0, count: count)
+        if glassGrid.contains(where: { $0 != 0 }) {
+            let localGlassBg = computeMaskedLocalBackground(luma: luma, mask: glassGrid, width: gridW, height: gridH, radius: 22)
+            var rawPassiveDigits = [UInt8](repeating: 0, count: count)
+            var rawActiveDigits = [UInt8](repeating: 0, count: count)
+            for y in 1..<(gridH - 1) {
+                let row = y * gridW
+                for x in 1..<(gridW - 1) {
+                    let i = row + x
+                    guard glassGrid[i] != 0 else { continue }
+                    let bgL = localGlassBg[i]
+                    let darkDelta = bgL - luma[i]
+                    let brightDelta = luma[i] - bgL
+                    if (lcdGrown[i] != 0 || bgL >= 0.26)
+                        && bgL >= 0.14
+                        && (darkDelta >= 0.055 || (darkDelta >= 0.038 && gradMag[i] >= 0.018)) {
+                        rawPassiveDigits[i] = 1
+                    } else if !passiveLCDOnly && brightDelta >= 0.14 && (gradMag[i] >= 0.030 || localStd[i] >= 0.045) {
+                        rawActiveDigits[i] = 1
+                    }
+                }
+            }
+
+            // Passive reflective LCD: keep major dark digit strokes (area >= 8) and nearby small dots/symbols
+            // (area >= 2 within 24 grid px of a major digit stroke, e.g. decimal dots, %, degree symbols).
+            var keptPassive = buildPassiveLCDDigitMask(
+                rawPassiveDigits: rawPassiveDigits,
+                lcdGrown: lcdGrown,
+                bgMeanL: bgMeanL,
+                strokeDensity: strokeDensity,
+                width: gridW,
+                height: gridH
+            )
+            var passiveDilated = [UInt8](repeating: 0, count: count)
+            if keptPassive.contains(where: { $0 != 0 }) {
+                let passiveDilateRadius = max(2, Int((5.0 * scale).rounded()))
+                dilateBinary(&keptPassive, into: &passiveDilated, width: gridW, height: gridH, radius: passiveDilateRadius)
+            }
+
+            var activeDilated = [UInt8](repeating: 0, count: count)
+            if !passiveLCDOnly && rawActiveDigits.contains(where: { $0 != 0 }) {
+                keepLargeComponents(&rawActiveDigits, width: gridW, height: gridH, minArea: 10)
+                let activeDilateRadius = max(1, Int((3.5 * scale).rounded()))
+                dilateBinary(&rawActiveDigits, into: &activeDilated, width: gridW, height: gridH, radius: activeDilateRadius)
+            }
+
+            var glassCount = 0
+            var protCount = 0
+            for i in 0..<count where glassGrid[i] != 0 {
+                glassCount += 1
+                if passiveDilated[i] != 0 || activeDilated[i] != 0 {
+                    glassDigitProtectGrid[i] = 1
+                    protCount += 1
+                }
+            }
+            if glassCount > 0 && Float(protCount) / Float(glassCount) > 0.42 {
+                for i in 0..<count {
+                    glassDigitProtectGrid[i] = 0
+                }
+            }
+        }
+
+        if passiveLCDOnly && !glassDigitProtectGrid.contains(where: { $0 != 0 }) {
+            return nil
+        }
+
+        return GlassAndLCDAnalysis(
+            analysisRect: analysisRect,
+            gridW: gridW,
+            gridH: gridH,
+            count: count,
+            subjectPixels: subjectPixels,
+            luma: luma,
+            meanL: meanL,
+            meanChroma: meanChroma,
+            localStd: localStd,
+            coherence: coherence,
+            energy: energy,
+            ridgeAngleDeg: ridgeAngleDeg,
+            gx: gx,
+            gy: gy,
+            insideSubject: insideSubject,
+            strokeDensity: strokeDensity,
+            glassGrid: glassGrid,
+            glassDigitProtectGrid: glassDigitProtectGrid
+        )
+    }
+
+    private static func buildPassiveLCDDigitMask(
+        rawPassiveDigits: [UInt8],
+        lcdGrown: [UInt8],
+        bgMeanL: [Float],
+        strokeDensity: [Float],
+        width: Int,
+        height: Int
+    ) -> [UInt8] {
+        let count = width * height
+        var kept = [UInt8](repeating: 0, count: count)
+        var majorMask = [UInt8](repeating: 0, count: count)
+        var smallCandidates: [(indices: [Int], hasPassiveContext: Bool)] = []
+
+        var visited = [UInt8](repeating: 0, count: count)
+        var queue = [Int]()
+        var component = [Int]()
+
+        for start in 0..<count where rawPassiveDigits[start] != 0 && visited[start] == 0 {
+            queue.removeAll(keepingCapacity: true)
+            component.removeAll(keepingCapacity: true)
+            visited[start] = 1
+            queue.append(start)
+
+            var head = 0
+            var inPassiveLCD = false
+            while head < queue.count {
+                let idx = queue[head]
+                head += 1
+                component.append(idx)
+                if lcdGrown[idx] != 0 && bgMeanL[idx] >= 0.14 && strokeDensity[idx] >= 0.034 {
+                    inPassiveLCD = true
+                }
+                let x = idx % width
+                let y = idx / width
+                if x > 0 && rawPassiveDigits[idx - 1] != 0 && visited[idx - 1] == 0 { visited[idx - 1] = 1; queue.append(idx - 1) }
+                if x + 1 < width && rawPassiveDigits[idx + 1] != 0 && visited[idx + 1] == 0 { visited[idx + 1] = 1; queue.append(idx + 1) }
+                if y > 0 && rawPassiveDigits[idx - width] != 0 && visited[idx - width] == 0 { visited[idx - width] = 1; queue.append(idx - width) }
+                if y + 1 < height && rawPassiveDigits[idx + width] != 0 && visited[idx + width] == 0 { visited[idx + width] = 1; queue.append(idx + width) }
+            }
+
+            if component.count >= 10 || (inPassiveLCD && component.count >= 8) {
+                for idx in component {
+                    kept[idx] = 1
+                    if inPassiveLCD {
+                        majorMask[idx] = 1
+                    }
+                }
+            } else if inPassiveLCD && component.count >= 2 {
+                smallCandidates.append((component, true))
+            }
+        }
+
+        if !smallCandidates.isEmpty && majorMask.contains(where: { $0 != 0 }) {
+            let nearMajor = expandBinaryWindow(majorMask, width: width, height: height, radius: 24)
+            for candidate in smallCandidates where candidate.hasPassiveContext {
+                if candidate.indices.contains(where: { nearMajor[$0] != 0 }) {
+                    for idx in candidate.indices {
+                        kept[idx] = 1
+                    }
+                }
+            }
+        }
+        return kept
+    }
+
+    private static func expandBinaryWindow(
+        _ src: [UInt8],
+        width: Int,
+        height: Int,
+        radius: Int
+    ) -> [UInt8] {
+        let count = width * height
+        var horiz = [Int](repeating: 0, count: count)
+        var out = [UInt8](repeating: 0, count: count)
+
+        for y in 0..<height {
+            let row = y * width
+            var sum = 0
+            for x in 0...min(width - 1, radius) {
+                sum += src[row + x] != 0 ? 1 : 0
+            }
+            for x in 0..<width {
+                horiz[row + x] = sum
+                let addX = x + radius + 1
+                let remX = x - radius
+                if addX < width { sum += src[row + addX] != 0 ? 1 : 0 }
+                if remX >= 0 { sum -= src[row + remX] != 0 ? 1 : 0 }
+            }
+        }
+
+        for x in 0..<width {
+            var sum = 0
+            for y in 0...min(height - 1, radius) {
+                sum += horiz[y * width + x]
+            }
+            for y in 0..<height {
+                if sum > 0 { out[y * width + x] = 1 }
+                let addY = y + radius + 1
+                let remY = y - radius
+                if addY < height { sum += horiz[addY * width + x] }
+                if remY >= 0 { sum -= horiz[remY * width + x] }
+            }
+        }
+        return out
     }
 
     // MARK: - Zone Construction
@@ -763,7 +1049,14 @@ public enum MaterialZoneClassifier: Sendable {
         }
     }
 
-    private static func keepLargeComponents(_ mask: inout [UInt8], width: Int, height: Int, minArea: Int) {
+    private static func keepLargeComponents(
+        _ mask: inout [UInt8],
+        width: Int,
+        height: Int,
+        minArea: Int,
+        passiveLCDMinArea: Int? = nil,
+        strokeDensity: [Float]? = nil
+    ) {
         let count = width * height
         var visited = [UInt8](repeating: 0, count: count)
         var queue = [Int]()
@@ -774,10 +1067,14 @@ public enum MaterialZoneClassifier: Sendable {
             visited[start] = 1
             queue.append(start)
             var head = 0
+            var isPassiveLCD = false
             while head < queue.count {
                 let idx = queue[head]
                 head += 1
                 component.append(idx)
+                if let sd = strokeDensity, idx < sd.count, sd[idx] >= 0.030 {
+                    isPassiveLCD = true
+                }
                 let x = idx % width
                 let y = idx / width
                 if x > 0 && mask[idx - 1] != 0 && visited[idx - 1] == 0 { visited[idx - 1] = 1; queue.append(idx - 1) }
@@ -785,7 +1082,8 @@ public enum MaterialZoneClassifier: Sendable {
                 if y > 0 && mask[idx - width] != 0 && visited[idx - width] == 0 { visited[idx - width] = 1; queue.append(idx - width) }
                 if y + 1 < height && mask[idx + width] != 0 && visited[idx + width] == 0 { visited[idx + width] = 1; queue.append(idx + width) }
             }
-            if component.count < minArea {
+            let effectiveMin = (isPassiveLCD && passiveLCDMinArea != nil) ? passiveLCDMinArea! : minArea
+            if component.count < effectiveMin {
                 for idx in component {
                     mask[idx] = 0
                 }

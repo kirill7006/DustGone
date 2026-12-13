@@ -22,7 +22,7 @@ public enum SubjectIsolator: Sendable {
         guard buffer.width >= 8, buffer.height >= 8 else { return nil }
 
         return try autoreleasepool {
-            let (cgImage, downW, downH, downLuma) = try makeDownscaledCGImageAndLuma(
+            let (cgImage, downW, downH, downLuma, downRGBA8) = try makeDownscaledCGImageAndLuma(
                 from: buffer,
                 maxDimension: max(128, maxDimension)
             )
@@ -104,7 +104,7 @@ public enum SubjectIsolator: Sendable {
             for i in 0..<totalDown where matte[i] >= 0.48 {
                 binaryDown[i] = 1
             }
-            fillInteriorHoles(&binaryDown, width: downW, height: downH)
+            fillInteriorHoles(&binaryDown, rgba8: downRGBA8, width: downW, height: downH)
 
             // Trim outer subject perimeter slightly on high-res photos to keep bright chamfer rims
             // and background-to-subject transitions out of the active inclusion zone.
@@ -206,7 +206,7 @@ public enum SubjectIsolator: Sendable {
     private static func makeDownscaledCGImageAndLuma(
         from buffer: ImageBuffer16,
         maxDimension: Int
-    ) throws -> (cgImage: CGImage, width: Int, height: Int, luma: [Float]) {
+    ) throws -> (cgImage: CGImage, width: Int, height: Int, luma: [Float], rgba8: [UInt8]) {
         let srcW = buffer.width
         let srcH = buffer.height
         let scale = min(1.0, Double(maxDimension) / Double(max(srcW, srcH)))
@@ -259,7 +259,7 @@ public enum SubjectIsolator: Sendable {
               ) else {
             throw PrecisionImageIOError.failedToCreateCGImage
         }
-        return (cgImage, dstW, dstH, luma)
+        return (cgImage, dstW, dstH, luma, rgba8)
     }
 
     private static func resampleBilinear(
@@ -339,19 +339,35 @@ public enum SubjectIsolator: Sendable {
         return out
     }
 
-    /// Fills 0-islands completely enclosed by foreground (no 4-connected path to image border),
-    /// preventing shiny specular highlights or dark LCD displays inside the subject from turning into holes.
-    private static func fillInteriorHoles(_ binary: inout [UInt8], width: Int, height: Int) {
+    /// Fills small 0-islands completely enclosed by foreground (no 4-connected path to image border)
+    /// such as specular highlights, while excluding large background through-holes (e.g. tabletop cutouts).
+    private static func fillInteriorHoles(
+        _ binary: inout [UInt8],
+        rgba8: [UInt8],
+        width: Int,
+        height: Int
+    ) {
         let count = width * height
-        guard count > 0 else { return }
+        guard count > 0, rgba8.count == count * 4 else { return }
         var exterior = [UInt8](repeating: 0, count: count)
         var queue = [Int]()
         queue.reserveCapacity(max(width, height) * 4)
+
+        let inv255: Float = 1.0 / 255.0
+        var extSumR: Float = 0
+        var extSumG: Float = 0
+        var extSumB: Float = 0
+        var extCount = 0
 
         func enqueueIfBg(_ idx: Int) {
             if binary[idx] == 0 && exterior[idx] == 0 {
                 exterior[idx] = 1
                 queue.append(idx)
+                let p = idx * 4
+                extSumR += Float(rgba8[p]) * inv255
+                extSumG += Float(rgba8[p + 1]) * inv255
+                extSumB += Float(rgba8[p + 2]) * inv255
+                extCount += 1
             }
         }
 
@@ -376,8 +392,74 @@ public enum SubjectIsolator: Sendable {
             if y + 1 < height { enqueueIfBg(idx + width) }
         }
 
-        for i in 0..<count where binary[i] == 0 && exterior[i] == 0 {
-            binary[i] = 1
+        var fgCount = 0
+        for i in 0..<count where binary[i] != 0 {
+            fgCount += 1
+        }
+        let maxSmallHoleArea = max(192, Int(Float(fgCount) * 0.04))
+        let hasExteriorColor = extCount > 0
+        let extMeanR = hasExteriorColor ? extSumR / Float(extCount) : 0
+        let extMeanG = hasExteriorColor ? extSumG / Float(extCount) : 0
+        let extMeanB = hasExteriorColor ? extSumB / Float(extCount) : 0
+
+        var visited = [UInt8](repeating: 0, count: count)
+        var holeQueue = [Int]()
+        var component = [Int]()
+
+        for start in 0..<count where binary[start] == 0 && exterior[start] == 0 && visited[start] == 0 {
+            holeQueue.removeAll(keepingCapacity: true)
+            component.removeAll(keepingCapacity: true)
+            visited[start] = 1
+            holeQueue.append(start)
+
+            var hHead = 0
+            var sumR: Float = 0
+            var sumG: Float = 0
+            var sumB: Float = 0
+            var sumChroma: Float = 0
+            while hHead < holeQueue.count {
+                let idx = holeQueue[hHead]
+                hHead += 1
+                component.append(idx)
+
+                let p = idx * 4
+                let r = Float(rgba8[p]) * inv255
+                let g = Float(rgba8[p + 1]) * inv255
+                let b = Float(rgba8[p + 2]) * inv255
+                sumR += r
+                sumG += g
+                sumB += b
+                sumChroma += max(r, max(g, b)) - min(r, min(g, b))
+
+                let x = idx % width
+                let y = idx / width
+                if x > 0 && binary[idx - 1] == 0 && exterior[idx - 1] == 0 && visited[idx - 1] == 0 {
+                    visited[idx - 1] = 1; holeQueue.append(idx - 1)
+                }
+                if x + 1 < width && binary[idx + 1] == 0 && exterior[idx + 1] == 0 && visited[idx + 1] == 0 {
+                    visited[idx + 1] = 1; holeQueue.append(idx + 1)
+                }
+                if y > 0 && binary[idx - width] == 0 && exterior[idx - width] == 0 && visited[idx - width] == 0 {
+                    visited[idx - width] = 1; holeQueue.append(idx - width)
+                }
+                if y + 1 < height && binary[idx + width] == 0 && exterior[idx + width] == 0 && visited[idx + width] == 0 {
+                    visited[idx + width] = 1; holeQueue.append(idx + width)
+                }
+            }
+
+            guard component.count <= maxSmallHoleArea else { continue }
+            if hasExteriorColor {
+                let fArea = Float(max(1, component.count))
+                let holeMeanChroma = sumChroma / fArea
+                let l1Dist = abs(sumR / fArea - extMeanR) + abs(sumG / fArea - extMeanG) + abs(sumB / fArea - extMeanB)
+                if holeMeanChroma > 0.16 && l1Dist < 0.18 {
+                    continue
+                }
+            }
+
+            for idx in component {
+                binary[idx] = 1
+            }
         }
     }
 

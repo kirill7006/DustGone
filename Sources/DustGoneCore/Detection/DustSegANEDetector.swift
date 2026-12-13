@@ -38,6 +38,29 @@ public struct DenseANEProbabilityMaps: Sendable {
     }
 }
 
+/// Global `0.5×` (bounded `<= 960 px`, `<= 4` `512×512` ANE tiles) context probability maps
+/// used for dual-scale fusion (`1.0×` native + `0.5×` global context).
+public struct DualScaleContextMaps: Sendable {
+    public let activeRect: PixelRect
+    public let width: Int
+    public let height: Int
+    public let brightDust: [Float]
+    public let darkDust: [Float]
+    public let hair: [Float]
+    public let protect: [Float]
+    public let tileCount: Int
+    public let elapsedMs: Double
+}
+
+/// Sensitivity-driven hysteresis thresholds for `DustSegANEDetector` and `.hybrid` fusion.
+public struct ANEHysteresisThresholds: Sendable, Equatable {
+    public let seedThresh: Float
+    public let growThresh: Float
+    public let hairSeedThresh: Float
+    public let hairGrowThresh: Float
+    public let minCoreScore: Float
+}
+
 /// Core ML dense semantic dust/hair/protect segmentation wrapper targeting Apple Neural Engine (v2).
 ///
 /// Tensor contract (`[v4-dustseg-spec]`):
@@ -288,23 +311,162 @@ public final class DustSegANEDetector: @unchecked Sendable {
         }
     }
 
+    public static func hysteresisThresholds(for settings: RetouchSettings) -> ANEHysteresisThresholds {
+        let sens = min(max(settings.sensitivity, 0.0), 1.0)
+        let hSens = min(max(0.65 * settings.hairSensitivity + 0.35 * sens, 0.0), 1.0)
+        let seedThresh: Float = max(0.32, 0.58 - 0.26 * sens)
+        let growThresh: Float = max(0.19, 0.34 - 0.15 * sens)
+        let hairSeedThresh: Float = max(0.28, 0.54 - 0.24 * hSens)
+        let hairGrowThresh: Float = max(0.16, 0.32 - 0.15 * hSens)
+        let minCoreScore: Float = max(0.28, seedThresh - 0.08)
+        return ANEHysteresisThresholds(
+            seedThresh: seedThresh,
+            growThresh: growThresh,
+            hairSeedThresh: hairSeedThresh,
+            hairGrowThresh: hairGrowThresh,
+            minCoreScore: minCoreScore
+        )
+    }
+
     // MARK: - Overlapping 512x512 Tile Inference Over Active ROI
 
+    /// Runs a fast `0.5×` downsampled context pass over `activeRect` (bounded to `<= 512 px` max side
+    /// on large frames so context inference fits in `1` `512×512` ANE tile and stays `<= 80 ms` on 24 MP)
+    /// so `protectFeature` sees wide wood grain / bevel seams / text headers / glares and
+    /// `brightDust`/`darkDust`/`hair` lifts broad bokeh dust & long hairs.
+    public func predictContextMaps(
+        in buffer: ImageBuffer16,
+        activeRect: PixelRect,
+        zones: [RetouchZone] = [],
+        useZoneMasking: Bool = true
+    ) throws -> DualScaleContextMaps? {
+        try Task.checkCancellation()
+        guard let modelInfo = ensureModelLoaded() else { return nil }
+
+        let clamped = activeRect.clamped(toWidth: buffer.width, height: buffer.height)
+        guard !clamped.isEmpty, max(clamped.width, clamped.height) >= 768 else { return nil }
+        guard buffer.pixels.count >= buffer.width * buffer.height * 3 else { return nil }
+
+        let startTime = CFAbsoluteTimeGetCurrent()
+        let maxSide = max(clamped.width, clamped.height)
+        let scale = min(0.5, 512.0 / Double(maxSide))
+        let ctxW = max(16, Int((Double(clamped.width) * scale).rounded()))
+        let ctxH = max(16, Int((Double(clamped.height) * scale).rounded()))
+        let ctxCount = ctxW * ctxH
+        let stepX = Double(clamped.width) / Double(ctxW)
+        let stepY = Double(clamped.height) / Double(ctxH)
+        let imgW = buffer.width
+        let imgH = buffer.height
+
+        var red = [Float](repeating: 0, count: ctxCount)
+        var green = [Float](repeating: 0, count: ctxCount)
+        var blue = [Float](repeating: 0, count: ctxCount)
+        let inv65535: Float = 1.0 / 65535.0
+
+        buffer.pixels.withUnsafeBufferPointer { pxPtr in
+            guard let px = pxPtr.baseAddress else { return }
+            red.withUnsafeMutableBufferPointer { rPtr in
+                green.withUnsafeMutableBufferPointer { gPtr in
+                    blue.withUnsafeMutableBufferPointer { bPtr in
+                        guard let rDst = rPtr.baseAddress,
+                              let gDst = gPtr.baseAddress,
+                              let bDst = bPtr.baseAddress else { return }
+                        for dy in 0..<ctxH {
+                            let sy0 = min(max(Int(Double(clamped.y) + (Double(dy) + 0.25) * stepY), 0), imgH - 1)
+                            let sy1 = min(max(Int(Double(clamped.y) + (Double(dy) + 0.75) * stepY), 0), imgH - 1)
+                            let row0 = sy0 * imgW
+                            let row1 = sy1 * imgW
+                            let dRow = dy * ctxW
+                            for dx in 0..<ctxW {
+                                let sx0 = min(max(Int(Double(clamped.x) + (Double(dx) + 0.25) * stepX), 0), imgW - 1)
+                                let sx1 = min(max(Int(Double(clamped.x) + (Double(dx) + 0.75) * stepX), 0), imgW - 1)
+                                let i00 = (row0 + sx0) * 3
+                                let i01 = (row0 + sx1) * 3
+                                let i10 = (row1 + sx0) * 3
+                                let i11 = (row1 + sx1) * 3
+                                let dIdx = dRow + dx
+                                rDst[dIdx] = (0.25 * inv65535) * (Float(px[i00]) + Float(px[i01]) + Float(px[i10]) + Float(px[i11]))
+                                gDst[dIdx] = (0.25 * inv65535) * (Float(px[i00 + 1]) + Float(px[i01 + 1]) + Float(px[i10 + 1]) + Float(px[i11 + 1]))
+                                bDst[dIdx] = (0.25 * inv65535) * (Float(px[i00 + 2]) + Float(px[i01 + 2]) + Float(px[i10 + 2]) + Float(px[i11 + 2]))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let hasConstraints = !zones.isEmpty && (useZoneMasking || zones.contains { $0.enabled && $0.kind == .protect })
+        var ctxZone = [UInt8](repeating: 255, count: ctxCount)
+        if hasConstraints {
+            for dy in 0..<ctxH {
+                let sy = min(max(clamped.y + Int((Double(dy) + 0.5) * stepY), 0), imgH - 1)
+                let dRow = dy * ctxW
+                for dx in 0..<ctxW {
+                    let sx = min(max(clamped.x + Int((Double(dx) + 0.5) * stepX), 0), imgW - 1)
+                    if !ZoneMaskCombiner.isPixelAllowed(x: sx, y: sy, zones: zones, useZoneMasking: useZoneMasking) {
+                        ctxZone[dRow + dx] = 0
+                    }
+                }
+            }
+        }
+
+        let ctxRect = PixelRect(x: 0, y: 0, width: ctxW, height: ctxH)
+        let ctxROI = PlanarFloatROI(rect: ctxRect, red: red, green: green, blue: blue)
+        guard let maps = try predictMapsForROI(
+            roiRGB: ctxROI,
+            outputRect: ctxRect,
+            effectiveZone: ctxZone,
+            modelInfo: modelInfo
+        ) else {
+            return nil
+        }
+
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
+        return DualScaleContextMaps(
+            activeRect: clamped,
+            width: ctxW,
+            height: ctxH,
+            brightDust: maps.brightDust,
+            darkDust: maps.darkDust,
+            hair: maps.hair,
+            protect: maps.protect,
+            tileCount: maps.tileCount,
+            elapsedMs: elapsedMs
+        )
+    }
+
     /// Runs `DustSegANE` across `roiRect` using overlapping `512x512` (stride `448`) Hann-blended
-    /// tiles, skipping any tile whose `effectiveZoneMask` has 0 allowed pixels.
+    /// tiles, skipping any tile whose `effectiveZoneMask` has 0 allowed pixels, and optionally
+    /// fusing a `0.5×` global context pass (`DualScaleContextMaps`).
     /// Returns `nil` cleanly if `DustSegANE.mlmodelc` is not available or fails to load.
     public func predictMaps(
         in buffer: ImageBuffer16,
         roiRect: PixelRect,
         zones: [RetouchZone] = [],
         useZoneMasking: Bool = true,
-        precomputedLStar: [Float]? = nil
+        precomputedLStar: [Float]? = nil,
+        contextMaps: DualScaleContextMaps? = nil,
+        enableDualScaleContext: Bool = true
     ) throws -> DenseANEProbabilityMaps? {
         try Task.checkCancellation()
         guard let modelInfo = ensureModelLoaded() else { return nil }
 
         let clampedROI = roiRect.clamped(toWidth: buffer.width, height: buffer.height)
         guard !clampedROI.isEmpty else { return nil }
+
+        let resolvedContext: DualScaleContextMaps?
+        if let contextMaps {
+            resolvedContext = contextMaps
+        } else if enableDualScaleContext && max(clampedROI.width, clampedROI.height) >= 768 {
+            resolvedContext = try predictContextMaps(
+                in: buffer,
+                activeRect: clampedROI,
+                zones: zones,
+                useZoneMasking: useZoneMasking
+            )
+        } else {
+            resolvedContext = nil
+        }
 
         let imageSize = PixelSize(width: buffer.width, height: buffer.height)
         let effectiveZone = ZoneMaskCombiner.effectiveMask(
@@ -314,12 +476,164 @@ public final class DustSegANEDetector: @unchecked Sendable {
             useZoneMasking: useZoneMasking
         )
         let roiRGB = buffer.extractFloat32ROI(rect: clampedROI)
-        return try predictMapsForROI(
+        guard let nativeMaps = try predictMapsForROI(
             roiRGB: roiRGB,
             outputRect: clampedROI,
             effectiveZone: effectiveZone,
             modelInfo: modelInfo,
             precomputedLStar: precomputedLStar
+        ) else {
+            return nil
+        }
+
+        if let ctx = resolvedContext, ctx.width > 0, ctx.height > 0 {
+            return fuseDualScaleMaps(
+                native: nativeMaps,
+                context: ctx,
+                addedContextMs: contextMaps == nil ? ctx.elapsedMs : 0.0
+            )
+        }
+        return nativeMaps
+    }
+
+    private func fuseDualScaleMaps(
+        native: DenseANEProbabilityMaps,
+        context ctx: DualScaleContextMaps,
+        addedContextMs: Double
+    ) -> DenseANEProbabilityMaps {
+        let w = native.rect.width
+        let h = native.rect.height
+        let area = w * h
+        guard area > 0, ctx.width > 0, ctx.height > 0 else { return native }
+
+        let cw = ctx.width
+        let ch = ctx.height
+        let scaleX = Float(cw) / Float(max(1, ctx.activeRect.width))
+        let scaleY = Float(ch) / Float(max(1, ctx.activeRect.height))
+        let ctxScale = min(scaleX, scaleY)
+        let allowDefectLift = ctxScale >= 0.35
+        let maxCx = Float(cw - 1)
+        let maxCy = Float(ch - 1)
+
+        var x0Arr = [Int](repeating: 0, count: w)
+        var x1Arr = [Int](repeating: 0, count: w)
+        var wxArr = [Float](repeating: 0, count: w)
+        for rx in 0..<w {
+            let gx = native.rect.x + rx
+            let fx = max(0, min(maxCx, (Float(gx - ctx.activeRect.x) + 0.5) * scaleX - 0.5))
+            let x0 = Int(floor(fx))
+            x0Arr[rx] = x0
+            x1Arr[rx] = min(x0 + 1, cw - 1)
+            wxArr[rx] = fx - Float(x0)
+        }
+
+        var fusedB = [Float](repeating: 0, count: area)
+        var fusedD = [Float](repeating: 0, count: area)
+        var fusedH = [Float](repeating: 0, count: area)
+        var fusedP = [Float](repeating: 0, count: area)
+
+        native.brightDust.withUnsafeBufferPointer { nBPtr in
+            native.darkDust.withUnsafeBufferPointer { nDPtr in
+                native.hair.withUnsafeBufferPointer { nHPtr in
+                    native.protect.withUnsafeBufferPointer { nPPtr in
+                        ctx.brightDust.withUnsafeBufferPointer { cBPtr in
+                            ctx.darkDust.withUnsafeBufferPointer { cDPtr in
+                                ctx.hair.withUnsafeBufferPointer { cHPtr in
+                                    ctx.protect.withUnsafeBufferPointer { cPPtr in
+                                        guard let nBA = nBPtr.baseAddress, let nDA = nDPtr.baseAddress,
+                                              let nHA = nHPtr.baseAddress, let nPA = nPPtr.baseAddress,
+                                              let cBA = cBPtr.baseAddress, let cDA = cDPtr.baseAddress,
+                                              let cHA = cHPtr.baseAddress, let cPA = cPPtr.baseAddress else { return }
+
+                                        for ry in 0..<h {
+                                            let gy = native.rect.y + ry
+                                            let fy = max(0, min(maxCy, (Float(gy - ctx.activeRect.y) + 0.5) * scaleY - 0.5))
+                                            let y0 = Int(floor(fy))
+                                            let y1 = min(y0 + 1, ch - 1)
+                                            let wy = fy - Float(y0)
+                                            let cRow0 = y0 * cw
+                                            let cRow1 = y1 * cw
+                                            let dRow = ry * w
+
+                                            for rx in 0..<w {
+                                                let i = dRow + rx
+                                                let x0 = x0Arr[rx]
+                                                let x1 = x1Arr[rx]
+                                                let wx = wxArr[rx]
+
+                                                let i00 = cRow0 + x0
+                                                let i10 = cRow0 + x1
+                                                let i01 = cRow1 + x0
+                                                let i11 = cRow1 + x1
+
+                                                @inline(__always)
+                                                func bilerp(_ p: UnsafePointer<Float>) -> Float {
+                                                    let top = p[i00] + wx * (p[i10] - p[i00])
+                                                    let bot = p[i01] + wx * (p[i11] - p[i01])
+                                                    return top + wy * (bot - top)
+                                                }
+
+                                                let cB = bilerp(cBA)
+                                                let cD = bilerp(cDA)
+                                                let cH = bilerp(cHA)
+                                                let cP = bilerp(cPA)
+
+                                                let nB = nBA[i]
+                                                let nD = nDA[i]
+                                                let nH = nHA[i]
+                                                let nP = nPA[i]
+                                                let nDef = max(nB, max(nD, nH))
+
+                                                // Context protect vetoes broad wood grain, bevels, text headers & glares;
+                                                // crisp native specks resist mild context border spillover.
+                                                let cProtEff: Float = (nDef >= 0.50 && nP < 0.25 && cP < 0.78) ? (cP * 0.55) : cP
+                                                let outP = max(nP, cProtEff)
+                                                let ctxProtGate = max(0.0, min(1.0, (cProtEff - 0.52) / 0.30))
+                                                let natDamp = 1.0 - 0.45 * ctxProtGate
+
+                                                // Context defect lifts broad out-of-focus bokeh dust & long hairs ONLY at true ~0.5x
+                                                // multi-scale context (ctxScale >= 0.35); at extreme downsampling (e.g. 24 MP -> 0.085x)
+                                                // large structural cutouts/vent holes would look like small dust/hairs.
+                                                let liftB: Float
+                                                let liftD: Float
+                                                let liftH: Float
+                                                if allowDefectLift {
+                                                    let ctxNotProt = 1.0 - min(1.0, max(0.0, cP - 0.38) / 0.32)
+                                                    let natNotProt = 1.0 - min(1.0, max(0.0, nP - 0.38) / 0.32)
+                                                    let ctxLiftGate = ctxNotProt * natNotProt
+                                                    liftB = cB >= 0.52 ? (0.85 * cB + 0.15 * nB) * ctxLiftGate : 0.0
+                                                    liftD = cD >= 0.52 ? (0.85 * cD + 0.15 * nD) * ctxLiftGate : 0.0
+                                                    liftH = cH >= 0.44 ? (0.85 * cH + 0.15 * nH) * ctxLiftGate : 0.0
+                                                } else {
+                                                    liftB = 0.0
+                                                    liftD = 0.0
+                                                    liftH = 0.0
+                                                }
+                                                fusedB[i] = max(nB * natDamp, liftB)
+                                                fusedD[i] = max(nD * natDamp, liftD)
+                                                fusedH[i] = max(nH * natDamp, liftH)
+                                                fusedP[i] = outP
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return DenseANEProbabilityMaps(
+            rect: native.rect,
+            brightDust: fusedB,
+            darkDust: fusedD,
+            hair: fusedH,
+            protect: fusedP,
+            tileCount: native.tileCount,
+            skippedTileCount: native.skippedTileCount,
+            elapsedMs: native.elapsedMs + addedContextMs,
+            modelStatus: native.modelStatus
         )
     }
 
@@ -599,10 +913,18 @@ public final class DustSegANEDetector: @unchecked Sendable {
             return ([], diag)
         }
 
+        let contextMaps = try predictContextMaps(
+            in: buffer,
+            activeRect: activeRect,
+            zones: zones,
+            useZoneMasking: settings.useZoneMasking
+        )
+
         let macroCore = Self.tileStride * 3 // 1344
         let macroOverlap = Self.tileSize - Self.tileStride // 64
         var allCandidates: [DefectCandidate] = []
         var totalANEMs: Double = 0
+        let contextANEMs: Double = contextMaps?.elapsedMs ?? 0
         var rawProposals = 0
         var suppressedZone = 0
         var suppressedProtect = 0
@@ -612,7 +934,8 @@ public final class DustSegANEDetector: @unchecked Sendable {
                 in: buffer,
                 roiRect: activeRect,
                 zones: zones,
-                useZoneMasking: settings.useZoneMasking
+                useZoneMasking: settings.useZoneMasking,
+                contextMaps: contextMaps
             ) else {
                 return nil
             }
@@ -643,7 +966,8 @@ public final class DustSegANEDetector: @unchecked Sendable {
                         in: buffer,
                         roiRect: expanded,
                         zones: zones,
-                        useZoneMasking: settings.useZoneMasking
+                        useZoneMasking: settings.useZoneMasking,
+                        contextMaps: contextMaps
                     ) {
                         totalANEMs += maps.elapsedMs
                         let extracted = extractCandidates(
@@ -681,6 +1005,7 @@ public final class DustSegANEDetector: @unchecked Sendable {
             aneModelStatus: modelStatusDescription(),
             zoneCoverageFraction: coverage,
             stageTimingsMs: [
+                "aneContext": contextANEMs,
                 "aneInference": totalANEMs,
                 "total": totalMs
             ],
@@ -722,12 +1047,13 @@ public final class DustSegANEDetector: @unchecked Sendable {
         )
 
         let sens = min(max(settings.sensitivity, 0.0), 1.0)
-        let seedThresh: Float = max(0.34, 0.50 - 0.14 * sens)
-        let growThresh: Float = max(0.20, 0.30 - 0.10 * sens)
-        let hairSeedThresh: Float = max(0.30, 0.46 - 0.14 * min(max(settings.hairSensitivity, 0), 1))
-        let hairGrowThresh: Float = max(0.18, 0.28 - 0.10 * min(max(settings.hairSensitivity, 0), 1))
-        let pixelProtectGate: Float = max(0.45, 0.72 - 0.20 * settings.textProtectionStrength)
-        let componentProtectMeanGate: Float = max(0.38, 0.58 - 0.12 * settings.textProtectionStrength)
+        let thresh = Self.hysteresisThresholds(for: settings)
+        let seedThresh = thresh.seedThresh
+        let growThresh = thresh.growThresh
+        let hairSeedThresh = thresh.hairSeedThresh
+        let hairGrowThresh = thresh.hairGrowThresh
+        let pixelProtectGate: Float = max(0.55, 0.72 - 0.12 * settings.textProtectionStrength)
+        let componentProtectMeanGate: Float = max(0.46, 0.58 - 0.08 * settings.textProtectionStrength)
 
         var fgType = [UInt8](repeating: 0, count: coreArea) // 1=bright, 2=dark, 3=hair
         var fgProb = [Float](repeating: 0, count: coreArea)
@@ -841,17 +1167,18 @@ public final class DustSegANEDetector: @unchecked Sendable {
             for k in 0..<topQCount { topQSum += compProbs[k] }
             let topQuartileProb = topQSum / Float(topQCount)
             let coreScore = 0.65 * maxProb + 0.35 * topQuartileProb
-            guard coreScore >= 0.34 else { continue }
+            guard coreScore >= thresh.minCoreScore else { continue }
 
-            // Map coreScore smoothly so >= 0.55 confirms across all profiles (0.72..0.80)
-            // while 0.34..0.55 stays cleanly in .uncertain.
+            // Smooth continuous confidence curve (no dead-zone cliff around 0.43..0.55)
+            let adjCore = coreScore + (sens - 0.60) * 0.14
             let confidence: Float
-            if coreScore >= 0.55 {
-                let t = min(1.0, (coreScore - 0.55) / 0.35)
-                confidence = min(0.99, 0.81 + t * 0.17)
+            if adjCore >= 0.43 {
+                let t = min(1.0, (adjCore - 0.43) / 0.42)
+                confidence = min(0.99, 0.78 + t * 0.20)
             } else {
-                let t = (coreScore - 0.34) / 0.21
-                confidence = 0.46 + t * 0.24
+                let denom = max(0.05, 0.43 - thresh.minCoreScore)
+                let t = max(0.0, (adjCore - thresh.minCoreScore) / denom)
+                confidence = 0.46 + t * 0.30
             }
 
             let bw = maxX - minX + 1

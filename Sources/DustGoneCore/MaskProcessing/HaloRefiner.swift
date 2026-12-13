@@ -272,14 +272,18 @@ public enum HaloRefiner: Sendable {
                             let nx = x + dx
                             guard nx >= 0, nx < w else { continue }
                             let nIdx = ny * w + nx
-                            guard !coreBool[nIdx], !otherMask[nIdx],
+                            guard !otherMask[nIdx],
                                   resolvedEdge[nIdx] <= 0.50, resolvedText[nIdx] <= 0.45 else { continue }
                             let wx: Float = (dx == 0) ? 2.0 : 1.0
                             let wt = wx * wy
                             wSum += wt
-                            sR += wt * resR[nIdx]
-                            sG += wt * resG[nIdx]
-                            sB += wt * resB[nIdx]
+                            // Clamp every 3x3 neighbor residual to <= 2.5x center residual so boundary smoothing
+                            // is invariant to small targetMask expansions and never leaks core peaks outward.
+                            let nMag = residualMag[nIdx]
+                            let clampScale = nMag > 1e-6 ? min(Float(1.0), (2.5 * residualMag[idx]) / nMag) : 1.0
+                            sR += wt * resR[nIdx] * clampScale
+                            sG += wt * resG[nIdx] * clampScale
+                            sB += wt * resB[nIdx] * clampScale
                         }
                     }
                     if wSum > 0 {

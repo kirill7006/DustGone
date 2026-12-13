@@ -39,6 +39,12 @@ struct GUIFunctionalReport: Codable {
     let newProfilesVerified: Bool
     let canvasClipsToBoundsVerified: Bool
     let inspectorStateVerified: Bool
+    let idleUpdateNSViewCount: Int
+    let inspectorHitTestControlsCount: Int
+    let inspectorPopUpCount: Int
+    let inspectorButtonClickCount: Int
+    let inspectorLiveInteractionVerified: Bool
+    let debounceCancelNotStuckVerified: Bool
     let autoMaterialProfileVerified: Bool
     let defocusDustSensitivityVerified: Bool
     let sampleDustVerified: Bool
@@ -68,16 +74,18 @@ enum GUIRunner {
 
         let vm = AppViewModel()
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1360, height: 860),
+            contentRect: NSRect(x: 0, y: 0, width: 1440, height: 900),
             styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
             defer: false
         )
         window.appearance = NSAppearance(named: .aqua)
-        let host = NSHostingView(rootView: MainWorkspaceView(viewModel: vm))
-        host.frame = window.contentRect(forFrameRect: window.frame)
-        window.contentView = host
+        window.toolbarStyle = .unified
+        let hostController = NSHostingController(rootView: MainWorkspaceView(viewModel: vm))
+        window.contentViewController = hostController
+        window.setContentSize(NSSize(width: 1440, height: 900))
         window.makeKeyAndOrderFront(nil)
+        let host = hostController.view
         await pumpRunLoop(seconds: 0.15)
 
         let fm = FileManager.default
@@ -135,6 +143,12 @@ enum GUIRunner {
                         newProfilesVerified: false,
                         canvasClipsToBoundsVerified: false,
                         inspectorStateVerified: false,
+                        idleUpdateNSViewCount: -1,
+                        inspectorHitTestControlsCount: 0,
+                        inspectorPopUpCount: 0,
+                        inspectorButtonClickCount: 0,
+                        inspectorLiveInteractionVerified: false,
+                        debounceCancelNotStuckVerified: false,
                         autoMaterialProfileVerified: false,
                         defocusDustSensitivityVerified: false,
                         sampleDustVerified: false,
@@ -161,6 +175,42 @@ enum GUIRunner {
             if autoCandidates <= 0 {
                 failures.append("Expected >0 auto detected candidates, got \(autoCandidates)")
             }
+
+            // 1a. Wave 3 Check 1: Idle rebuild storm eliminated (<= 2 updateNSView calls over 500 ms idle)
+            print("[GUIRunner] Step 1a: checking idle updateNSView count...")
+            await pumpRunLoopWithEvents(seconds: 0.20)
+            host.layoutSubtreeIfNeeded()
+            PhotoCanvasNSView.debugUpdateNSViewCount = 0
+            await pumpRunLoopWithEvents(seconds: 0.50)
+            let idleUpdateCount = PhotoCanvasNSView.debugUpdateNSViewCount
+            print("[GUIRunner] Step 1a: idleUpdateNSViewCount=\(idleUpdateCount)")
+            if idleUpdateCount > 2 {
+                failures.append("Idle updateNSView storm detected: \(idleUpdateCount) > 2 in 500 ms")
+            }
+
+            // 1a-ii. Wave 3 Check 2: Real AppKit hitTest & performClick / NSPopUpButton menu on Right Inspector
+            print("[GUIRunner] Step 1a-ii: checking live inspector hitTest & clicks...")
+            vm.isInspectorPresented = true
+            await pumpRunLoopWithEvents(seconds: 0.15)
+            host.layoutSubtreeIfNeeded()
+            let inspectorDiag = await verifyLiveInspectorHitTestAndClicks(window: window, rootView: host, vm: vm)
+            for err in inspectorDiag.errors {
+                failures.append(err)
+            }
+
+            // 1a-iii. Debounce cancellation must never leave isProcessing stuck true
+            print("[GUIRunner] Step 1a-iii: checking debounce cancellation...")
+            vm.setRestorationIntensity(0.75)
+            let busyDuringDebounceSleep = vm.isProcessing
+            vm.cancelCurrentOperation()
+            await pumpRunLoopWithEvents(seconds: 0.20)
+            let debounceCancelOK = !busyDuringDebounceSleep && !vm.isBusy
+            if !debounceCancelOK {
+                failures.append("Cancelled debounce left isProcessing/isBusy stuck (duringSleep=\(busyDuringDebounceSleep), afterCancel=\(vm.isBusy))")
+            }
+            vm.setRestorationIntensity(1.0)
+            _ = await waitUntil(timeout: 10.0) { !vm.isBusy }
+            print("[GUIRunner] Step 1b: ANE cascade + toggles...")
 
             // 1b. Verify v0.2.0 ANE Cascade, semanticClass, classifierScore, HaloRefiner, and Scene-Linear Poisson toggles
             let aneAvailable = DustPatchClassifier.isCoreMLAvailable()
@@ -218,6 +268,7 @@ enum GUIRunner {
             }
 
             // 2. Switch to Semi-Auto & approve/reject uncertain (or toggle candidate if 0 uncertain)
+            print("[GUIRunner] Step 2: Semi-Auto triage...")
             vm.selectMode(.semiAutomatic)
             _ = await waitUntil(timeout: 15.0) { !vm.isBusy && vm.mode == .semiAutomatic }
             let uncertainCount = vm.uncertainCandidates.count
@@ -308,6 +359,7 @@ enum GUIRunner {
             }
 
             // 8b. v0.3.0 / v0.4.0 Auto-Zones, Auto/Protect Brush, Zone Undo/Redo, DetectorBackends, ANEDiagnostics
+            print("[GUIRunner] Step 8b: ANE telemetry & Auto-Zones...")
             await vm.refreshANETelemetry()
             let dustSegAvailable = DustSegANEDetector.isModelAvailable()
             var dustSegActive = vm.aneTelemetry.dustSegReport?.isANEActive ?? false
@@ -554,6 +606,7 @@ enum GUIRunner {
             }
 
             // 9. Batch Queue + Cancellation
+            print("[GUIRunner] Step 9: Batch queue...")
             let batchInputDir = tempDir.appendingPathComponent("batch_in", isDirectory: true)
             let batchOutputDir = tempDir.appendingPathComponent("batch_out", isDirectory: true)
             try fm.createDirectory(at: batchInputDir, withIntermediateDirectories: true)
@@ -647,6 +700,12 @@ enum GUIRunner {
                 newProfilesVerified: newProfilesOK,
                 canvasClipsToBoundsVerified: canvasClipsOK,
                 inspectorStateVerified: inspectorOK,
+                idleUpdateNSViewCount: idleUpdateCount,
+                inspectorHitTestControlsCount: inspectorDiag.hitTestedCount,
+                inspectorPopUpCount: inspectorDiag.popUpCount,
+                inspectorButtonClickCount: inspectorDiag.clickedCount,
+                inspectorLiveInteractionVerified: inspectorDiag.errors.isEmpty && inspectorDiag.clickedCount >= 3,
+                debounceCancelNotStuckVerified: debounceCancelOK,
                 autoMaterialProfileVerified: autoMaterialOK,
                 defocusDustSensitivityVerified: defocusOK,
                 sampleDustVerified: sampleDustOK,
@@ -699,6 +758,12 @@ enum GUIRunner {
                 newProfilesVerified: false,
                 canvasClipsToBoundsVerified: false,
                 inspectorStateVerified: false,
+                idleUpdateNSViewCount: -1,
+                inspectorHitTestControlsCount: 0,
+                inspectorPopUpCount: 0,
+                inspectorButtonClickCount: 0,
+                inspectorLiveInteractionVerified: false,
+                debounceCancelNotStuckVerified: false,
                 autoMaterialProfileVerified: false,
                 defocusDustSensitivityVerified: false,
                 sampleDustVerified: false,
@@ -861,6 +926,286 @@ enum GUIRunner {
         } catch {
             return false
         }
+    }
+
+    // MARK: - Live NSWindow Inspector Hit-Test & Click Verification
+
+    private struct InspectorLiveDiag {
+        var hitTestedCount: Int = 0
+        var popUpCount: Int = 0
+        var clickedCount: Int = 0
+        var errors: [String] = []
+    }
+
+    private static func verifyLiveInspectorHitTestAndClicks(
+        window: NSWindow,
+        rootView: NSView,
+        vm: AppViewModel
+    ) async -> InspectorLiveDiag {
+        var diag = InspectorLiveDiag()
+        let thresholdX = window.frame.width - 370.0
+        let contentMaxY = window.contentLayoutRect.maxY
+
+        func collectTrailingControls(in view: NSView, into out: inout [NSControl]) {
+            if !view.isHidden, view.alphaValue > 0.01 {
+                if let ctrl = view as? NSControl,
+                   (ctrl is NSButton || ctrl is NSPopUpButton || ctrl is NSSegmentedControl) {
+                    let frameInRoot = ctrl.convert(ctrl.bounds, to: rootView)
+                    if frameInRoot.width > 1,
+                       frameInRoot.height > 1,
+                       frameInRoot.midX > thresholdX,
+                       frameInRoot.midY <= contentMaxY {
+                        out.append(ctrl)
+                    }
+                }
+                for sub in view.subviews {
+                    collectTrailingControls(in: sub, into: &out)
+                }
+            }
+        }
+
+        var controls: [NSControl] = []
+        collectTrailingControls(in: rootView, into: &controls)
+
+        let buttons = controls.compactMap { $0 as? NSButton }.filter { !($0 is NSPopUpButton) }
+        let popUps = controls.compactMap { $0 as? NSPopUpButton }
+        diag.popUpCount = popUps.count
+
+        if buttons.isEmpty || popUps.isEmpty {
+            diag.errors.append("Inspector controls missing in trailing pane (buttons=\(buttons.count), popUps=\(popUps.count))")
+            return diag
+        }
+
+        // Verify AppKit hitTest reaches each visible trailing inspector control (not blocked by an overlay).
+        // NOTE: NSView.hitTest(_:) takes a point in the receiver's SUPERVIEW coordinate space!
+        // On macOS SwiftUI, Toggle checkboxes/switches create a FocusRingNSButton inside SwiftUI's
+        // PlatformGroupContainer (`ctrl.isDescendant(of: hit)`), because SwiftUI handles Toggle clicks
+        // on the container rather than on the focus-ring NSButton itself.
+        let hitSpaceView = rootView.superview ?? rootView
+        for ctrl in controls where ctrl.isEnabled {
+            let ptInHitSpace = hitSpaceView.convert(NSPoint(x: ctrl.bounds.midX, y: ctrl.bounds.midY), from: ctrl)
+            let hit = rootView.hitTest(ptInHitSpace)
+            let isFocusRingToggle = String(describing: type(of: ctrl)).contains("FocusRing")
+            let isDirectHit = hit.map { $0 === ctrl || $0.isDescendant(of: ctrl) } ?? false
+            let isToggleContainerHit = isFocusRingToggle && (hit.map { ctrl.isDescendant(of: $0) } ?? false)
+            if isDirectHit || isToggleContainerHit {
+                diag.hitTestedCount += 1
+            } else {
+                let bTitle = (ctrl as? NSButton)?.title ?? ""
+                let desc = bTitle.isEmpty ? ctrl.accessibilityIdentifier() : bTitle
+                let hitDesc = hit.map { "\(type(of: $0))(\($0.bounds))" } ?? "nil"
+                diag.errors.append("hitTest blocked for inspector control \(type(of: ctrl))[\(desc)] at \(ptInHitSpace): hit=\(hitDesc)")
+            }
+        }
+
+        // Sort buttons top-to-bottom, left-to-right in root coordinates (isFlipped == true -> smaller minY is higher)
+        let sortedAppKitButtons = buttons
+            .filter { $0.isEnabled && !String(describing: type(of: $0)).contains("FocusRing") }
+            .sorted {
+                let f0 = $0.convert($0.bounds, to: rootView)
+                let f1 = $1.convert($1.bounds, to: rootView)
+                if abs(f0.minY - f1.minY) > 6 { return f0.minY < f1.minY }
+                return f0.minX < f1.minX
+            }
+        let sortedToggleButtons = buttons
+            .filter { $0.isEnabled && String(describing: type(of: $0)).contains("FocusRing") }
+            .sorted {
+                let f0 = $0.convert($0.bounds, to: rootView)
+                let f1 = $1.convert($1.bounds, to: rootView)
+                if abs(f0.minY - f1.minY) > 6 { return f0.minY < f1.minY }
+                return f0.minX < f1.minX
+            }
+
+        // 1. Activate Detector Backend NSPopUpButton & verify AppViewModel.settings.detectorBackend mutates
+        let hybridTitle = L("backend.\(DetectorBackend.hybrid.rawValue)")
+        let classicalTitle = L("backend.\(DetectorBackend.classicalPhysics.rawValue)")
+        let denseTitle = L("backend.\(DetectorBackend.denseANE.rawValue)")
+        if let backendPopUp = popUps.first(where: {
+            $0.isEnabled && ($0.itemTitles.contains(hybridTitle) || $0.itemTitles.contains(classicalTitle) || $0.itemTitles.contains(denseTitle))
+        }), backendPopUp.numberOfItems >= 2 {
+            let curIdx = backendPopUp.indexOfSelectedItem
+            let nextIdx = (curIdx + 1) % backendPopUp.numberOfItems
+            let prevBackend = vm.settings.detectorBackend
+
+            if let menu = backendPopUp.menu, nextIdx < menu.items.count {
+                backendPopUp.selectItem(at: nextIdx)
+                menu.performActionForItem(at: nextIdx)
+            } else {
+                backendPopUp.selectItem(at: nextIdx)
+                backendPopUp.sendAction(backendPopUp.action, to: backendPopUp.target)
+            }
+            await pumpRunLoopWithEvents(seconds: 0.12)
+            _ = await waitUntil(timeout: 10.0) { !vm.isBusy }
+
+            if vm.settings.detectorBackend != prevBackend {
+                diag.clickedCount += 1
+            } else {
+                diag.errors.append("NSPopUpButton(Backend) selection did not mutate AppViewModel")
+            }
+
+            if curIdx >= 0, curIdx < backendPopUp.numberOfItems {
+                if let menu = backendPopUp.menu, curIdx < menu.items.count {
+                    backendPopUp.selectItem(at: curIdx)
+                    menu.performActionForItem(at: curIdx)
+                } else {
+                    backendPopUp.selectItem(at: curIdx)
+                    backendPopUp.sendAction(backendPopUp.action, to: backendPopUp.target)
+                }
+                _ = await waitUntil(timeout: 10.0) { !vm.isBusy }
+            }
+        } else {
+            diag.errors.append("Detector Backend NSPopUpButton not found")
+        }
+
+        // 2. Activate Zone Material Override NSPopUpButton (if a zone row exists) to verify row tap didn't swallow it
+        if let zoneMatPopUp = popUps.first(where: {
+            $0.isEnabled && $0.itemTitles.contains(where: { $0 == L("zones.material_inherit") })
+        }), zoneMatPopUp.numberOfItems >= 2, let firstZoneID = vm.zones.first?.id {
+            let curIdx = zoneMatPopUp.indexOfSelectedItem
+            let nextIdx = (curIdx + 1) % zoneMatPopUp.numberOfItems
+            let prevOverride = vm.zones.first(where: { $0.id == firstZoneID })?.materialOverride
+            if let menu = zoneMatPopUp.menu, nextIdx < menu.items.count {
+                zoneMatPopUp.selectItem(at: nextIdx)
+                menu.performActionForItem(at: nextIdx)
+            }
+            await pumpRunLoopWithEvents(seconds: 0.12)
+            let nextOverride = vm.zones.first(where: { $0.id == firstZoneID })?.materialOverride
+            if nextOverride != prevOverride {
+                diag.clickedCount += 1
+            } else {
+                diag.errors.append("Zone Material Override NSPopUpButton did not mutate zone.materialOverride")
+            }
+            if curIdx >= 0, curIdx < zoneMatPopUp.numberOfItems, let menu = zoneMatPopUp.menu {
+                zoneMatPopUp.selectItem(at: curIdx)
+                menu.performActionForItem(at: curIdx)
+                await pumpRunLoopWithEvents(seconds: 0.08)
+            }
+        }
+
+        // 3. Click first bordered action NSButton ("Copy Settings") via performClick
+        if let copyBtn = sortedAppKitButtons.first {
+            vm.copiedEditClipboard = nil
+            copyBtn.performClick(nil)
+            await pumpRunLoopWithEvents(seconds: 0.10)
+            if vm.copiedEditClipboard != nil {
+                diag.clickedCount += 1
+            } else {
+                diag.errors.append("First inspector NSButton performClick did not mutate copiedEditClipboard")
+            }
+        }
+
+        // 4. Click "Auto Material Zones" action NSButton (4th bordered button: Copy, Apply, Select Subject, Auto Material Zones)
+        if sortedAppKitButtons.count >= 4 {
+            let autoZonesBtn = sortedAppKitButtons[3]
+            let prevZoneIDs = Set(vm.zones.map(\.id))
+            autoZonesBtn.performClick(nil)
+            await pumpRunLoopWithEvents(seconds: 0.15)
+            _ = await waitUntil(timeout: 15.0) { !vm.isBusy }
+            if !vm.zones.isEmpty && (Set(vm.zones.map(\.id)) != prevZoneIDs || !vm.zones.isEmpty) {
+                diag.clickedCount += 1
+            } else {
+                diag.errors.append("Auto Material Zones NSButton performClick did not produce zones")
+            }
+            let addedIDs = vm.zones.map(\.id).filter { !prevZoneIDs.contains($0) }
+            for addedID in addedIDs {
+                vm.deleteZone(id: addedID)
+            }
+            _ = await waitUntil(timeout: 5.0) {
+                vm.zones.allSatisfy { prevZoneIDs.contains($0.id) }
+            }
+            await pumpRunLoopWithEvents(seconds: 0.08)
+        }
+
+        // 5. Click Toggle controls via real NSEvent mouseDown + mouseUp at their NSWindow coordinates
+        var togglesClicked = 0
+        for toggleBtn in sortedToggleButtons {
+            let ptInWindow = toggleBtn.convert(NSPoint(x: toggleBtn.bounds.midX, y: toggleBtn.bounds.midY), to: nil)
+            let before: [Bool] = [
+                vm.settings.useZoneMasking,
+                vm.showZoneOverlay,
+                vm.settings.autoIsolateOnOpen,
+                vm.settings.useANECascade,
+                vm.detectBrightDust,
+                vm.detectDarkDust,
+                vm.detectHairs,
+                vm.detectSmudges
+            ]
+            sendWindowClick(at: ptInWindow, in: window)
+            await pumpRunLoopWithEvents(seconds: 0.10)
+            _ = await waitUntil(timeout: 10.0) { !vm.isBusy }
+            let after: [Bool] = [
+                vm.settings.useZoneMasking,
+                vm.showZoneOverlay,
+                vm.settings.autoIsolateOnOpen,
+                vm.settings.useANECascade,
+                vm.detectBrightDust,
+                vm.detectDarkDust,
+                vm.detectHairs,
+                vm.detectSmudges
+            ]
+            if before != after {
+                diag.clickedCount += 1
+                togglesClicked += 1
+            } else {
+                diag.errors.append("Inspector Toggle click at \(ptInWindow) did not mutate AppViewModel")
+            }
+            sendWindowClick(at: ptInWindow, in: window)
+            await pumpRunLoopWithEvents(seconds: 0.08)
+            _ = await waitUntil(timeout: 10.0) { !vm.isBusy }
+            if togglesClicked >= 2 { break }
+        }
+
+        if diag.clickedCount < 3 {
+            diag.errors.append("Expected >= 3 inspector controls clicked & mutating state, got \(diag.clickedCount)")
+        }
+        print("[GUIRunner] Inspector live check: hitTested=\(diag.hitTestedCount)/\(controls.count) popUps=\(diag.popUpCount) clicked=\(diag.clickedCount) errors=\(diag.errors)")
+        return diag
+    }
+
+    private static func sendWindowClick(at pointInWindow: NSPoint, in window: NSWindow) {
+        let ts = ProcessInfo.processInfo.systemUptime
+        let wn = window.windowNumber
+        if let down = NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: pointInWindow,
+            modifierFlags: [],
+            timestamp: ts,
+            windowNumber: wn,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1.0
+        ) {
+            window.sendEvent(down)
+        }
+        if let up = NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: pointInWindow,
+            modifierFlags: [],
+            timestamp: ts + 0.01,
+            windowNumber: wn,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 0.0
+        ) {
+            window.sendEvent(up)
+        }
+    }
+
+    private static func drainMainEvents() {
+        while let event = NSApp.nextEvent(matching: .any, until: nil, inMode: .default, dequeue: true) {
+            NSApp.sendEvent(event)
+        }
+    }
+
+    private static func pumpRunLoopWithEvents(seconds: TimeInterval) async {
+        let deadline = Date().addingTimeInterval(max(0.01, seconds))
+        while Date() < deadline {
+            drainMainEvents()
+            try? await Task.sleep(nanoseconds: 15_000_000)
+        }
+        drainMainEvents()
     }
 
     private static func pumpRunLoop(seconds: TimeInterval) async {

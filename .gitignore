@@ -4,6 +4,7 @@ build/
 .bench-venv/
 .v3-venv/
 .v4-venv/
+.v5-venv/
 *.mlpackage/
 *.mlmodelc/
 *.pt
@@ -11,6 +12,9 @@ build/
 testdata/generated/
 testdata/web_corpus/
 testdata/v4_corpus/
+testdata/v5_corpus/
 *.zip
 .DS_Store
 scratch/
+__pycache__/
+*.pyc

@@ -340,7 +340,7 @@ public struct RetouchSettings: Codable, Equatable, Sendable {
         detectorBackend: DetectorBackend = .hybrid,
         useZoneMasking: Bool = true,
         autoIsolateSubject: Bool = true,
-        autoDetectMaterialZones: Bool = true,
+        autoDetectMaterialZones: Bool = false,
         dustLightDetection: Bool = true,
         dustDarkDetection: Bool = true,
         textProtectionStrength: Float = 0.75,
@@ -403,7 +403,7 @@ public struct RetouchSettings: Codable, Equatable, Sendable {
         self.detectorBackend = try c.decodeIfPresent(DetectorBackend.self, forKey: .detectorBackend) ?? .hybrid
         self.useZoneMasking = try c.decodeIfPresent(Bool.self, forKey: .useZoneMasking) ?? true
         self.autoIsolateSubject = try c.decodeIfPresent(Bool.self, forKey: .autoIsolateSubject) ?? true
-        self.autoDetectMaterialZones = try c.decodeIfPresent(Bool.self, forKey: .autoDetectMaterialZones) ?? true
+        self.autoDetectMaterialZones = try c.decodeIfPresent(Bool.self, forKey: .autoDetectMaterialZones) ?? false
         self.dustLightDetection = try c.decodeIfPresent(Bool.self, forKey: .dustLightDetection) ?? true
         self.dustDarkDetection = try c.decodeIfPresent(Bool.self, forKey: .dustDarkDetection) ?? true
         self.textProtectionStrength = try c.decodeIfPresent(Float.self, forKey: .textProtectionStrength) ?? 0.75

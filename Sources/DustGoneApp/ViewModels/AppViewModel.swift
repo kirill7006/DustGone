@@ -754,6 +754,12 @@ public final class AppViewModel {
 
         activeTask = Task { [weak self] in
             guard let self else { return }
+            defer {
+                if self.sessionGeneration == gen {
+                    self.isLoading = false
+                    self.isProcessing = false
+                }
+            }
             if let departingSession, let departingURL {
                 let state = await departingSession.exportEditState(
                     maskExpansion: departingMaskExpansion,
@@ -945,6 +951,11 @@ public final class AppViewModel {
         isProcessing = true
         processingProgress = 0.05
         statusMessage = redetect ? L("status.detecting") : L("status.restoring")
+        defer {
+            if self.sessionGeneration == generation {
+                self.isProcessing = false
+            }
+        }
 
         await session.resetToOriginal()
         await session.updateProfile(profile, resetSettingsToDefault: false)
@@ -1274,6 +1285,11 @@ public final class AppViewModel {
 
             activeTask = Task { [weak self] in
                 guard let self else { return }
+                defer {
+                    if self.sessionGeneration == gen {
+                        self.isProcessing = false
+                    }
+                }
                 do {
                     try await self.runDetectionAndRestorationPipeline(
                         on: session,
@@ -1283,11 +1299,10 @@ public final class AppViewModel {
                     )
                 } catch is CancellationError {
                     if self.sessionGeneration == gen {
-                        self.isProcessing = false
+                        self.statusMessage = L("status.cancelled")
                     }
                 } catch {
                     if self.sessionGeneration == gen {
-                        self.isProcessing = false
                         self.lastErrorMessage = error.localizedDescription
                     }
                 }
@@ -1295,18 +1310,24 @@ public final class AppViewModel {
             return
         }
 
-        isProcessing = true
         settingsDebounceTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 140_000_000)
-            guard let self, !Task.isCancelled else { return }
+            guard let self, !Task.isCancelled, self.session === session, self.activeItemID == itemID else { return }
             let needsDetect = self.cachedNeedsRedetect
             self.cachedNeedsRedetect = false
             self.activeTask?.cancel()
             self.sessionGeneration &+= 1
             let gen = self.sessionGeneration
+            self.isProcessing = true
+            self.statusMessage = needsDetect ? L("status.detecting") : L("status.restoring")
 
             self.activeTask = Task { [weak self] in
                 guard let self else { return }
+                defer {
+                    if self.sessionGeneration == gen {
+                        self.isProcessing = false
+                    }
+                }
                 do {
                     try await self.runDetectionAndRestorationPipeline(
                         on: session,
@@ -1316,11 +1337,10 @@ public final class AppViewModel {
                     )
                 } catch is CancellationError {
                     if self.sessionGeneration == gen {
-                        self.isProcessing = false
+                        self.statusMessage = L("status.cancelled")
                     }
                 } catch {
                     if self.sessionGeneration == gen {
-                        self.isProcessing = false
                         self.lastErrorMessage = error.localizedDescription
                     }
                 }
@@ -1343,24 +1363,87 @@ public final class AppViewModel {
         setCandidateApproved(id: id, approved: false)
     }
 
-    public func setCandidateApproved(id: UUID, approved: Bool) {
+    public func setCandidateApproved(id: UUID, approved: Bool, preserveSelection: Bool = false) {
         manualCandidateOverrides[id] = approved
-        selectedCandidateID = id
-        scheduleSettingsReapply(redetect: false, immediate: true)
+        if !preserveSelection {
+            selectedCandidateID = id
+        }
+        if let idx = candidates.firstIndex(where: { $0.id == id }) {
+            candidates[idx].isEnabled = approved
+        }
+        guard let session else { return }
+        let gen = sessionGeneration
+        let opts = currentRestorationOptions()
+        let itemID = activeItemID
+        isProcessing = true
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.sessionGeneration == gen {
+                    self.isProcessing = false
+                }
+            }
+            do {
+                _ = try await session.setCandidateEnabledAndRestore(id: id, enabled: approved, options: opts)
+                guard self.sessionGeneration == gen else { return }
+                await self.refreshSessionOutputs(session: session, generation: gen)
+                if let itemID, let snap = self.snapshot {
+                    self.updateGalleryCounts(id: itemID, snapshot: snap)
+                }
+                await self.saveCurrentEditState()
+                self.statusMessage = LF("status.done", self.snapshot?.enabledCount ?? 0)
+            } catch {
+                if self.sessionGeneration == gen {
+                    self.lastErrorMessage = error.localizedDescription
+                }
+            }
+        }
     }
 
     public func approveAllUncertain() {
-        for cand in uncertainCandidates {
-            manualCandidateOverrides[cand.id] = true
-        }
-        scheduleSettingsReapply(redetect: false, immediate: true)
+        applyBatchUncertainApproval(approved: true)
     }
 
     public func rejectAllUncertain() {
-        for cand in uncertainCandidates {
-            manualCandidateOverrides[cand.id] = false
+        applyBatchUncertainApproval(approved: false)
+    }
+
+    private func applyBatchUncertainApproval(approved: Bool) {
+        let targetIDs = uncertainCandidates.map(\.id)
+        guard !targetIDs.isEmpty else { return }
+        for id in targetIDs {
+            manualCandidateOverrides[id] = approved
         }
-        scheduleSettingsReapply(redetect: false, immediate: true)
+        for idx in candidates.indices where candidates[idx].tier == .uncertain {
+            candidates[idx].isEnabled = approved
+        }
+        guard let session else { return }
+        let gen = sessionGeneration
+        let opts = currentRestorationOptions()
+        let itemID = activeItemID
+        isProcessing = true
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.sessionGeneration == gen {
+                    self.isProcessing = false
+                }
+            }
+            do {
+                _ = try await session.setUncertainCandidatesEnabledAndRestore(ids: targetIDs, enabled: approved, options: opts)
+                guard self.sessionGeneration == gen else { return }
+                await self.refreshSessionOutputs(session: session, generation: gen)
+                if let itemID, let snap = self.snapshot {
+                    self.updateGalleryCounts(id: itemID, snapshot: snap)
+                }
+                await self.saveCurrentEditState()
+                self.statusMessage = LF("status.done", self.snapshot?.enabledCount ?? 0)
+            } catch {
+                if self.sessionGeneration == gen {
+                    self.lastErrorMessage = error.localizedDescription
+                }
+            }
+        }
     }
 
     public func selectAdjacentUncertain(step: Int) {
@@ -1389,7 +1472,6 @@ public final class AppViewModel {
             target = list[0]
             currentIdx = 0
         }
-        manualCandidateOverrides[target.id] = approved
         if list.count > 1 {
             let nextIdx = (currentIdx + 1) % list.count
             selectedCandidateID = list[nextIdx].id
@@ -1397,7 +1479,7 @@ public final class AppViewModel {
         } else {
             selectedCandidateID = target.id
         }
-        scheduleSettingsReapply(redetect: false, immediate: true)
+        setCandidateApproved(id: target.id, approved: approved, preserveSelection: true)
     }
 
     public func toggleSpotCheck() {
@@ -1434,11 +1516,15 @@ public final class AppViewModel {
         let gen = sessionGeneration
         isProcessing = true
         statusMessage = L("status.sampling_dust")
+        defer {
+            if self.sessionGeneration == gen {
+                self.isProcessing = false
+            }
+        }
         do {
             let cal = await session.sampleDustAtPoint(point)
             let updated = await session.settings
             guard sessionGeneration == gen else {
-                isProcessing = false
                 return nil
             }
             self.settings = updated
@@ -1453,7 +1539,6 @@ public final class AppViewModel {
             return cal
         } catch {
             if sessionGeneration == gen {
-                isProcessing = false
                 lastErrorMessage = error.localizedDescription
             }
             return nil
@@ -1463,8 +1548,11 @@ public final class AppViewModel {
     // MARK: - Auto-Zone & Segmentation Actions
 
     public func selectSubjectAuto() {
-        guard session != nil, !isBusy else { return }
-        Task { [weak self] in
+        guard session != nil, !isLoading else { return }
+        activeTask?.cancel()
+        settingsDebounceTask?.cancel()
+        sessionGeneration &+= 1
+        activeTask = Task { [weak self] in
             _ = await self?.performSelectSubjectAuto()
         }
     }
@@ -1475,7 +1563,11 @@ public final class AppViewModel {
         let gen = sessionGeneration
         isProcessing = true
         statusMessage = L("status.isolating_subject")
-        defer { isProcessing = false }
+        defer {
+            if self.sessionGeneration == gen {
+                self.isProcessing = false
+            }
+        }
         do {
             let zone = try await session.selectSubjectAuto()
             guard sessionGeneration == gen else { return nil }
@@ -1489,6 +1581,8 @@ public final class AppViewModel {
             await refreshSessionOutputs(session: session, generation: gen)
             await saveCurrentEditState()
             return zone
+        } catch is CancellationError {
+            return nil
         } catch {
             if sessionGeneration == gen {
                 lastErrorMessage = error.localizedDescription
@@ -1499,8 +1593,11 @@ public final class AppViewModel {
     }
 
     public func autoDetectMaterialZones() {
-        guard session != nil, !isBusy else { return }
-        Task { [weak self] in
+        guard session != nil, !isLoading else { return }
+        activeTask?.cancel()
+        settingsDebounceTask?.cancel()
+        sessionGeneration &+= 1
+        activeTask = Task { [weak self] in
             _ = await self?.performAutoDetectMaterialZones()
         }
     }
@@ -1511,7 +1608,11 @@ public final class AppViewModel {
         let gen = sessionGeneration
         isProcessing = true
         statusMessage = L("status.detecting_zones")
-        defer { isProcessing = false }
+        defer {
+            if self.sessionGeneration == gen {
+                self.isProcessing = false
+            }
+        }
         do {
             let detected = try await session.autoDetectMaterialZones()
             guard sessionGeneration == gen else { return [] }
@@ -1523,6 +1624,8 @@ public final class AppViewModel {
             await saveCurrentEditState()
             statusMessage = LF("status.zones_detected", detected.count)
             return detected
+        } catch is CancellationError {
+            return []
         } catch {
             if sessionGeneration == gen {
                 lastErrorMessage = error.localizedDescription
@@ -1892,13 +1995,32 @@ public final class AppViewModel {
     // MARK: - View & Zoom Actions
 
     public func setZoomToFit() {
-        zoomMode = .fit
-        panOffset = .zero
+        if zoomMode != .fit {
+            zoomMode = .fit
+        }
+        if panOffset != .zero {
+            panOffset = .zero
+        }
     }
 
     public func setZoom(_ scale: CGFloat) {
         let clamped = max(0.05, min(8.0, scale))
-        zoomMode = .custom(clamped)
+        let next = ZoomMode.custom(clamped)
+        if zoomMode != next {
+            zoomMode = next
+        }
+    }
+
+    public func updateZoomMetricsIfChanged(mode: ZoomMode, effective: CGFloat, fit: CGFloat) {
+        if zoomMode != mode {
+            zoomMode = mode
+        }
+        if abs(effectiveZoom - effective) > 0.001 {
+            effectiveZoom = effective
+        }
+        if abs(fitZoom - fit) > 0.001 {
+            fitZoom = fit
+        }
     }
 
     public func adjustBrushRadius(delta: Float) {
@@ -2107,15 +2229,14 @@ public final class AppViewModel {
             let postAction = activeExportRecipe.postExportAction
             Task { [weak self] in
                 guard let self else { return }
+                defer { self.isProcessing = false }
                 do {
                     try await session.export(to: destURL, format: fmt, bitDepth: depth)
-                    self.isProcessing = false
                     self.statusMessage = L("status.ready")
                     if postAction == .revealInFinder {
                         NSWorkspace.shared.activateFileViewerSelecting([destURL])
                     }
                 } catch {
-                    self.isProcessing = false
                     self.lastErrorMessage = error.localizedDescription
                 }
             }
