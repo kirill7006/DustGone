@@ -23,6 +23,10 @@ public struct PhotoCanvasNSView: NSViewRepresentable {
 
         nsView.resultImage = viewModel.previewResultCGImage
         nsView.originalImage = viewModel.previewOriginalCGImage
+        nsView.spotCheckResultImage = viewModel.previewSpotCheckResultCGImage
+        nsView.spotCheckOriginalImage = viewModel.previewSpotCheckOriginalCGImage
+        nsView.isSpotCheckEnabled = viewModel.isSpotCheckEnabled
+        nsView.isHoldingBeforePreview = viewModel.isHoldingBeforePreview
         nsView.imagePixelWidth = viewModel.snapshot?.width ?? viewModel.previewResultCGImage?.width ?? 0
         nsView.imagePixelHeight = viewModel.snapshot?.height ?? viewModel.previewResultCGImage?.height ?? 0
         nsView.viewMode = viewModel.viewMode
@@ -31,7 +35,7 @@ public struct PhotoCanvasNSView: NSViewRepresentable {
         nsView.splitPosition = viewModel.splitPosition
         nsView.brushRadius = viewModel.brushRadius
         nsView.zoomMode = viewModel.zoomMode
-        nsView.panOffset = viewModel.panOffset
+        nsView.panOffset = nsView.clampedPanOffset(viewModel.panOffset)
         nsView.showPixelGrid = viewModel.showPixelGridAtHighZoom
         nsView.candidates = viewModel.candidates
         nsView.selectedCandidateID = viewModel.selectedCandidateID
@@ -102,6 +106,9 @@ public struct PhotoCanvasNSView: NSViewRepresentable {
             view.onSAM2Click = { [weak self] point, isForeground in
                 self?.viewModel.segmentAtPointSAM2(at: point, isForeground: isForeground)
             }
+            view.onSampleDust = { [weak self] point in
+                self?.viewModel.sampleDust(at: point)
+            }
             view.onToggleCandidate = { [weak self] id in
                 self?.viewModel.toggleCandidate(id: id)
             }
@@ -130,6 +137,34 @@ public final class PhotoCanvasAppKitView: NSView {
         didSet {
             if originalImage !== oldValue {
                 invalidateHighResTiles()
+                needsDisplay = true
+            }
+        }
+    }
+    var spotCheckResultImage: CGImage? {
+        didSet {
+            if spotCheckResultImage !== oldValue {
+                needsDisplay = true
+            }
+        }
+    }
+    var spotCheckOriginalImage: CGImage? {
+        didSet {
+            if spotCheckOriginalImage !== oldValue {
+                needsDisplay = true
+            }
+        }
+    }
+    var isSpotCheckEnabled: Bool = false {
+        didSet {
+            if isSpotCheckEnabled != oldValue {
+                needsDisplay = true
+            }
+        }
+    }
+    var isHoldingBeforePreview: Bool = false {
+        didSet {
+            if isHoldingBeforePreview != oldValue {
                 needsDisplay = true
             }
         }
@@ -203,6 +238,7 @@ public final class PhotoCanvasAppKitView: NSView {
     var onHairTrace: (([MaskPoint]) -> Void)?
     var onAutoBrushStroke: (([MaskPoint], ZoneKind, Bool) -> Void)?
     var onSAM2Click: ((MaskPoint, Bool) -> Void)?
+    var onSampleDust: ((MaskPoint) -> Void)?
     var onToggleCandidate: ((UUID) -> Void)?
     var onFilesDropped: (([URL]) -> Void)?
 
@@ -257,13 +293,15 @@ public final class PhotoCanvasAppKitView: NSView {
 
     private func commonInit() {
         wantsLayer = true
+        clipsToBounds = true
+        layer?.masksToBounds = true
         registerForDraggedTypes([.fileURL])
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
             guard let self, event.window === self.window else { return event }
+            if Self.isTextInputFirstResponder(in: event.window) {
+                return event
+            }
             if event.keyCode == 49 { // Spacebar
-                if let responder = self.window?.firstResponder, responder is NSTextView {
-                    return event
-                }
                 let down = (event.type == .keyDown)
                 if self.isSpacebarDown != down {
                     self.isSpacebarDown = down
@@ -274,6 +312,11 @@ public final class PhotoCanvasAppKitView: NSView {
             }
             return event
         }
+    }
+
+    private static func isTextInputFirstResponder(in window: NSWindow?) -> Bool {
+        guard let responder = window?.firstResponder else { return false }
+        return responder is NSTextView || responder is NSTextField
     }
 
     private func invalidateHighResTiles() {
@@ -327,6 +370,9 @@ public final class PhotoCanvasAppKitView: NSView {
 
     public override func layout() {
         super.layout()
+        clipsToBounds = true
+        layer?.masksToBounds = true
+        panOffset = clampedPanOffset(panOffset)
         recomputeMetricsAndOverlay()
     }
 
@@ -427,7 +473,7 @@ public final class PhotoCanvasAppKitView: NSView {
                     let isEdge = (left != s || right != s || up != s || down != s)
 
                     switch s {
-                    case 1: // Capture One-style subtle teal/green inclusion zone
+                    case 1: // Subtle teal/green inclusion zone
                         if isEdge {
                             rgba[idx] = 44; rgba[idx + 1] = 228; rgba[idx + 2] = 190; rgba[idx + 3] = 212
                         } else {
@@ -484,20 +530,45 @@ public final class PhotoCanvasAppKitView: NSView {
         guard imagePixelWidth > 0, imagePixelHeight > 0 else { return }
         let fit = computeFitScale()
         let currentEff = computeEffectiveScale(fitScale: fit)
-        let targetScale = max(currentEff, min(4.0, max(1.0, fit * 2.5)))
+        let targetScale = max(currentEff, min(4.0, max(2.0, fit * 2.5)))
         let cx = CGFloat(rect.x) + CGFloat(rect.width) * 0.5
         let cy = CGFloat(rect.y) + CGFloat(rect.height) * 0.5
         let imgCenterX = CGFloat(imagePixelWidth) * 0.5
         let imgCenterY = CGFloat(imagePixelHeight) * 0.5
-        let newPan = CGSize(
+        let rawPan = CGSize(
             width: (imgCenterX - cx) * targetScale,
             height: (imgCenterY - cy) * targetScale
         )
         zoomMode = .custom(targetScale)
+        let newPan = clampedPanOffset(rawPan, scale: targetScale)
         panOffset = newPan
         onZoomChanged?(.custom(targetScale), targetScale, fit)
         onPanChanged?(newPan)
         needsDisplay = true
+    }
+
+    func clampedPanOffset(_ proposed: CGSize, scale overrideScale: CGFloat? = nil) -> CGSize {
+        guard imagePixelWidth > 0, imagePixelHeight > 0, bounds.width > 0, bounds.height > 0 else {
+            return .zero
+        }
+        if case .fit = zoomMode, overrideScale == nil {
+            return .zero
+        }
+        let s = overrideScale ?? computeEffectiveScale()
+        let drawW = CGFloat(imagePixelWidth) * s
+        let drawH = CGFloat(imagePixelHeight) * s
+
+        let maxPanX: CGFloat = drawW > bounds.width
+            ? (drawW - bounds.width) * 0.5 + min(32.0, bounds.width * 0.08)
+            : max(0.0, (bounds.width - drawW) * 0.5)
+        let maxPanY: CGFloat = drawH > bounds.height
+            ? (drawH - bounds.height) * 0.5 + min(32.0, bounds.height * 0.08)
+            : max(0.0, (bounds.height - drawH) * 0.5)
+
+        return CGSize(
+            width: min(max(proposed.width, -maxPanX), maxPanX),
+            height: min(max(proposed.height, -maxPanY), maxPanY)
+        )
     }
 
     // MARK: - Coordinate Geometry
@@ -661,6 +732,10 @@ public final class PhotoCanvasAppKitView: NSView {
         super.draw(dirtyRect)
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
 
+        ctx.saveGState()
+        ctx.clip(to: bounds)
+        defer { ctx.restoreGState() }
+
         // Studio neutral backdrop
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let backdropColor = isDark
@@ -669,8 +744,11 @@ public final class PhotoCanvasAppKitView: NSView {
         ctx.setFillColor(backdropColor.cgColor)
         ctx.fill(bounds)
 
-        guard let resImg = resultImage else { return }
-        let origImg = originalImage ?? resImg
+        guard let rawResImg = resultImage else { return }
+        let rawOrigImg = originalImage ?? rawResImg
+        let resImg = isSpotCheckEnabled ? (spotCheckResultImage ?? rawResImg) : rawResImg
+        let origImg = isSpotCheckEnabled ? (spotCheckOriginalImage ?? rawOrigImg) : rawOrigImg
+
         let imgRect = imageDisplayRect()
         let scale = computeEffectiveScale()
 
@@ -688,48 +766,67 @@ public final class PhotoCanvasAppKitView: NSView {
         // High-quality vs crisp nearest-neighbor pixel inspection
         ctx.interpolationQuality = scale >= 1.0 ? .none : .high
 
-        switch viewMode {
-        case .result:
-            drawImageFlippedAware(resImg, in: imgRect, context: ctx)
-            drawHighResTileIfApplicable(showOriginal: false, imgRect: imgRect, scale: scale, context: ctx)
-            drawZoneOverlayIfEnabled(in: imgRect, context: ctx)
-
-        case .original:
+        if isHoldingBeforePreview {
             drawImageFlippedAware(origImg, in: imgRect, context: ctx)
-            drawHighResTileIfApplicable(showOriginal: true, imgRect: imgRect, scale: scale, context: ctx)
-
-        case .splitBeforeAfter:
-            let clampedSplit = max(0.0, min(1.0, splitPosition))
-            let splitX = imgRect.minX + imgRect.width * CGFloat(clampedSplit)
-
-            // Left: Original
-            ctx.saveGState()
-            ctx.clip(to: CGRect(x: imgRect.minX, y: imgRect.minY, width: max(0, splitX - imgRect.minX), height: imgRect.height))
-            drawImageFlippedAware(origImg, in: imgRect, context: ctx)
-            drawHighResTileIfApplicable(showOriginal: true, imgRect: imgRect, scale: scale, context: ctx)
-            ctx.restoreGState()
-
-            // Right: Result
-            ctx.saveGState()
-            ctx.clip(to: CGRect(x: splitX, y: imgRect.minY, width: max(0, imgRect.maxX - splitX), height: imgRect.height))
-            drawImageFlippedAware(resImg, in: imgRect, context: ctx)
-            drawHighResTileIfApplicable(showOriginal: false, imgRect: imgRect, scale: scale, context: ctx)
-            drawZoneOverlayIfEnabled(in: imgRect, context: ctx)
-            ctx.restoreGState()
-
-            drawSplitDivider(at: splitX, imgRect: imgRect, context: ctx)
-
-        case .maskOverlay:
-            drawImageFlippedAware(resImg, in: imgRect, context: ctx)
-            drawHighResTileIfApplicable(showOriginal: false, imgRect: imgRect, scale: scale, context: ctx)
-            drawZoneOverlayIfEnabled(in: imgRect, context: ctx)
-            if let overlay = cachedMaskOverlayImage {
-                ctx.saveGState()
-                ctx.interpolationQuality = .none
-                drawImageFlippedAware(overlay, in: imgRect, context: ctx)
-                ctx.restoreGState()
+            if !isSpotCheckEnabled {
+                drawHighResTileIfApplicable(showOriginal: true, imgRect: imgRect, scale: scale, context: ctx)
             }
-            drawUncertainCandidateRings(imgRect: imgRect, scale: scale, context: ctx)
+            let badgeY = max(bounds.minY + 12, imgRect.minY + 12)
+            drawBadge(text: beforeBadgeTitle, leftAlignedTo: max(bounds.minX + 12, imgRect.minX + 12), topY: badgeY)
+        } else {
+            switch viewMode {
+            case .result:
+                drawImageFlippedAware(resImg, in: imgRect, context: ctx)
+                if !isSpotCheckEnabled {
+                    drawHighResTileIfApplicable(showOriginal: false, imgRect: imgRect, scale: scale, context: ctx)
+                }
+                drawZoneOverlayIfEnabled(in: imgRect, context: ctx)
+
+            case .original:
+                drawImageFlippedAware(origImg, in: imgRect, context: ctx)
+                if !isSpotCheckEnabled {
+                    drawHighResTileIfApplicable(showOriginal: true, imgRect: imgRect, scale: scale, context: ctx)
+                }
+
+            case .splitBeforeAfter:
+                let clampedSplit = max(0.0, min(1.0, splitPosition))
+                let splitX = imgRect.minX + imgRect.width * CGFloat(clampedSplit)
+
+                // Left: Original
+                ctx.saveGState()
+                ctx.clip(to: CGRect(x: imgRect.minX, y: imgRect.minY, width: max(0, splitX - imgRect.minX), height: imgRect.height))
+                drawImageFlippedAware(origImg, in: imgRect, context: ctx)
+                if !isSpotCheckEnabled {
+                    drawHighResTileIfApplicable(showOriginal: true, imgRect: imgRect, scale: scale, context: ctx)
+                }
+                ctx.restoreGState()
+
+                // Right: Result
+                ctx.saveGState()
+                ctx.clip(to: CGRect(x: splitX, y: imgRect.minY, width: max(0, imgRect.maxX - splitX), height: imgRect.height))
+                drawImageFlippedAware(resImg, in: imgRect, context: ctx)
+                if !isSpotCheckEnabled {
+                    drawHighResTileIfApplicable(showOriginal: false, imgRect: imgRect, scale: scale, context: ctx)
+                }
+                drawZoneOverlayIfEnabled(in: imgRect, context: ctx)
+                ctx.restoreGState()
+
+                drawSplitDivider(at: splitX, imgRect: imgRect, context: ctx)
+
+            case .maskOverlay:
+                drawImageFlippedAware(resImg, in: imgRect, context: ctx)
+                if !isSpotCheckEnabled {
+                    drawHighResTileIfApplicable(showOriginal: false, imgRect: imgRect, scale: scale, context: ctx)
+                }
+                drawZoneOverlayIfEnabled(in: imgRect, context: ctx)
+                if let overlay = cachedMaskOverlayImage {
+                    ctx.saveGState()
+                    ctx.interpolationQuality = .none
+                    drawImageFlippedAware(overlay, in: imgRect, context: ctx)
+                    ctx.restoreGState()
+                }
+                drawUncertainCandidateRings(imgRect: imgRect, scale: scale, context: ctx)
+            }
         }
 
         // Pixel grid at >= 400% zoom
@@ -943,7 +1040,7 @@ public final class PhotoCanvasAppKitView: NSView {
         case .hairTrace:
             strokeColor = NSColor(srgbRed: 1.0, green: 0.72, blue: 0.0, alpha: 0.85)
             lineW = max(2.0, CGFloat(max(1.5, brushRadius * 0.35)) * scale)
-        case .panInspect, .spotHeal, .sam2Click:
+        case .panInspect, .spotHeal, .sam2Click, .sampleDust:
             ctx.restoreGState()
             return
         }
@@ -983,6 +1080,9 @@ public final class PhotoCanvasAppKitView: NSView {
         case .sam2Click:
             radiusPts = 12.0
             ringColor = NSColor(srgbRed: 0.38, green: 0.82, blue: 1.0, alpha: 0.95)
+        case .sampleDust:
+            radiusPts = 9.0
+            ringColor = NSColor(srgbRed: 1.0, green: 0.84, blue: 0.20, alpha: 0.95)
         case .maskBrush, .maskEraser:
             radiusPts = max(3.0, CGFloat(brushRadius) * scale)
             ringColor = NSColor.white.withAlphaComponent(0.95)
@@ -1066,6 +1166,8 @@ public final class PhotoCanvasAppKitView: NSView {
         switch activeTool {
         case .spotHeal:
             onSpotHeal?(imgPt)
+        case .sampleDust:
+            onSampleDust?(imgPt)
         case .sam2Click:
             let isFg = !event.modifierFlags.contains(.option)
             onSAM2Click?(imgPt, isFg)
@@ -1097,7 +1199,7 @@ public final class PhotoCanvasAppKitView: NSView {
             let dx = pt.x - lastDragPoint.x
             let dy = pt.y - lastDragPoint.y
             lastDragPoint = pt
-            panOffset = CGSize(width: panOffset.width + dx, height: panOffset.height + dy)
+            panOffset = clampedPanOffset(CGSize(width: panOffset.width + dx, height: panOffset.height + dy))
             onPanChanged?(panOffset)
             needsDisplay = true
             return
@@ -1151,7 +1253,7 @@ public final class PhotoCanvasAppKitView: NSView {
             onEraserStroke?(points)
         case .hairTrace:
             onHairTrace?(points)
-        case .spotHeal, .sam2Click, .panInspect:
+        case .spotHeal, .sam2Click, .sampleDust, .panInspect:
             break
         }
     }
@@ -1173,7 +1275,7 @@ public final class PhotoCanvasAppKitView: NSView {
         } else {
             let dx = event.hasPreciseScrollingDeltas ? event.scrollingDeltaX : event.scrollingDeltaX * 12.0
             let dy = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 12.0
-            panOffset = CGSize(width: panOffset.width + dx, height: panOffset.height + dy)
+            panOffset = clampedPanOffset(CGSize(width: panOffset.width + dx, height: panOffset.height + dy))
             onPanChanged?(panOffset)
             needsDisplay = true
         }
@@ -1190,11 +1292,12 @@ public final class PhotoCanvasAppKitView: NSView {
         let newCenterX = viewAnchor.x - relX * newScale
         let newCenterY = viewAnchor.y - relY * newScale
 
-        let newPan = CGSize(
+        let rawPan = CGSize(
             width: newCenterX - bounds.width * 0.5,
             height: newCenterY - bounds.height * 0.5
         )
         zoomMode = .custom(newScale)
+        let newPan = clampedPanOffset(rawPan, scale: newScale)
         panOffset = newPan
         onZoomChanged?(.custom(newScale), newScale, computeFitScale())
         onPanChanged?(newPan)

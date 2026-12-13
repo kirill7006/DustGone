@@ -37,6 +37,14 @@ struct GUIFunctionalReport: Codable {
     let zoneUndoRedoVerified: Bool
     let detectorBackendsVerified: [String]
     let newProfilesVerified: Bool
+    let canvasClipsToBoundsVerified: Bool
+    let inspectorStateVerified: Bool
+    let autoMaterialProfileVerified: Bool
+    let defocusDustSensitivityVerified: Bool
+    let sampleDustVerified: Bool
+    let spotCheckPreviewVerified: Bool
+    let editStateSaveRestoreVerified: Bool
+    let exportRecipeBatchReplayVerified: Bool
     let exportOutsideMaskDiffCount: Int
     let exportBitDepthMatch: Bool
     let exportICCProfileByteMatch: Bool
@@ -78,8 +86,10 @@ enum GUIRunner {
         defer { try? fm.removeItem(at: tempDir) }
 
         do {
-            // 1. Locate 16-bit TIFF sample
+            // 1. Locate 16-bit TIFF sample (use .mattePlastic baseline for v0.2/v0.3 checks, then test .autoMaterial in 8b/8c)
             let sampleURL = try resolve16BitSampleURL(tempDir: tempDir)
+            vm.profile = .mattePlastic
+            vm.settings = MaterialProfile.mattePlastic.defaultSettings
             vm.openURLs([sampleURL])
 
             let loaded = await waitUntil(timeout: 25.0) {
@@ -123,6 +133,14 @@ enum GUIRunner {
                         zoneUndoRedoVerified: false,
                         detectorBackendsVerified: [],
                         newProfilesVerified: false,
+                        canvasClipsToBoundsVerified: false,
+                        inspectorStateVerified: false,
+                        autoMaterialProfileVerified: false,
+                        defocusDustSensitivityVerified: false,
+                        sampleDustVerified: false,
+                        spotCheckPreviewVerified: false,
+                        editStateSaveRestoreVerified: false,
+                        exportRecipeBatchReplayVerified: false,
                         exportOutsideMaskDiffCount: -1,
                         exportBitDepthMatch: false,
                         exportICCProfileByteMatch: false,
@@ -289,7 +307,7 @@ enum GUIRunner {
                 failures.append("Undo/Redo verification failed (canUndo=\(canUndoBefore), didUndo=\(didUndo), didRedo=\(didRedo))")
             }
 
-            // 8b. v0.3.0 Capture One-Style Auto-Zones, Auto/Protect Brush, Zone Undo/Redo, DetectorBackends, ANEDiagnostics
+            // 8b. v0.3.0 / v0.4.0 Auto-Zones, Auto/Protect Brush, Zone Undo/Redo, DetectorBackends, ANEDiagnostics
             await vm.refreshANETelemetry()
             let dustSegAvailable = DustSegANEDetector.isModelAvailable()
             var dustSegActive = vm.aneTelemetry.dustSegReport?.isANEActive ?? false
@@ -383,7 +401,7 @@ enum GUIRunner {
             }
 
             var newProfilesOK = true
-            for prof in [MaterialProfile.fdmDark, MaterialProfile.fdmLight, MaterialProfile.glassDisplay] {
+            for prof in [MaterialProfile.fdmDark, MaterialProfile.fdmLight, MaterialProfile.glassDisplay, MaterialProfile.autoMaterial] {
                 vm.selectProfile(prof)
                 let done = await waitUntil(timeout: 15.0) { !vm.isBusy && vm.profile == prof }
                 if !done {
@@ -391,11 +409,149 @@ enum GUIRunner {
                     failures.append("Profile switch failed for \(prof.rawValue)")
                 }
             }
-            vm.selectProfile(.mattePlastic)
-            _ = await waitUntil(timeout: 15.0) { !vm.isBusy && vm.profile == .mattePlastic }
+            let autoMaterialOK = (vm.profile == .autoMaterial)
+            if !autoMaterialOK {
+                failures.append("autoMaterial profile switch failed")
+            }
 
             await pumpRunLoop(seconds: 0.15)
             host.layoutSubtreeIfNeeded()
+
+            // 8c. Wave 3 HIG, Zoom Clipping, Defocus, Sample Dust, Spot Check, Edit State & ExportRecipe Replay
+            vm.setZoom(8.0)
+            await pumpRunLoop(seconds: 0.12)
+            host.layoutSubtreeIfNeeded()
+            var canvasClipsOK = false
+            if let canvasView = findSubview(ofType: PhotoCanvasAppKitView.self, in: host) {
+                let rawClipped = canvasView.clampedPanOffset(CGSize(width: 90_000, height: 90_000), scale: 8.0)
+                canvasClipsOK = canvasView.clipsToBounds
+                    && (canvasView.layer?.masksToBounds ?? false)
+                    && abs(rawClipped.width) < 90_000
+                    && abs(rawClipped.height) < 90_000
+            }
+            if !canvasClipsOK {
+                failures.append("Canvas zoom clipping / pan clamping verification failed")
+            }
+            vm.setZoomToFit()
+
+            // Inspector toggle state
+            let inspInitiallyOpen = vm.isInspectorPresented
+            vm.isInspectorPresented = false
+            await pumpRunLoop(seconds: 0.08)
+            let inspClosed = !vm.isInspectorPresented
+            vm.isInspectorPresented = true
+            await pumpRunLoop(seconds: 0.08)
+            let inspectorOK = inspInitiallyOpen && inspClosed && vm.isInspectorPresented
+            if !inspectorOK {
+                failures.append("Inspector state toggle verification failed")
+            }
+
+            // Defocus dust sensitivity
+            vm.setDefocusDustSensitivity(0.82, immediate: true)
+            let defocusOK = await waitUntil(timeout: 15.0) {
+                !vm.isBusy && abs(vm.settings.defocusDustSensitivity - 0.82) < 0.01
+            }
+            if !defocusOK {
+                failures.append("defocusDustSensitivity update failed")
+            }
+
+            // sampleDustAtPoint
+            let calResult = await vm.performSampleDust(at: MaskPoint(x: Float(snap0.width) * 0.5, y: Float(snap0.height) * 0.5))
+            let sampleDustOK = (calResult != nil)
+            if !sampleDustOK {
+                failures.append("performSampleDust returned nil")
+            }
+
+            // Spot Check preview (non-destructive)
+            let bufBeforeSpotCheck = await session.workingBuffer
+            vm.toggleSpotCheck()
+            let spotPreviewReady = await waitUntil(timeout: 10.0) {
+                vm.isSpotCheckEnabled && vm.previewSpotCheckResultCGImage != nil
+            }
+            let directSpotCG = try await session.makeSpotCheckPreview(maxDimension: 512, strength: 1.0, showOriginal: false)
+            let bufAfterSpotCheck = await session.workingBuffer
+            let spotCheckOK = spotPreviewReady && directSpotCG.width > 0 && bufBeforeSpotCheck.pixels == bufAfterSpotCheck.pixels
+            vm.toggleSpotCheck()
+            if !spotCheckOK {
+                failures.append("Spot Check preview verification failed")
+            }
+
+            // Per-Image Edit State Save/Restore across gallery switch
+            let stateImg1 = tempDir.appendingPathComponent("edit_state_1.tiff")
+            let stateImg2 = tempDir.appendingPathComponent("edit_state_2.tiff")
+            try fm.copyItem(at: sampleURL, to: stateImg1)
+            try fm.copyItem(at: sampleURL, to: stateImg2)
+
+            let editVM = AppViewModel()
+            editVM.openURLs([stateImg1, stateImg2], autoSelectFirst: true)
+            let img1Loaded = await waitUntil(timeout: 25.0) {
+                !editVM.isBusy && editVM.session != nil && editVM.activeItem?.url.standardizedFileURL == stateImg1.standardizedFileURL
+            }
+            let customZone = await editVM.performApplyAutoBrushStroke(
+                points: [MaskPoint(x: 120, y: 120), MaskPoint(x: 150, y: 125)],
+                brushRadius: 18.0,
+                kind: .autoBrush
+            )
+            let id2 = editVM.galleryItems.first(where: { $0.url.standardizedFileURL == stateImg2.standardizedFileURL })?.id
+            let id1 = editVM.galleryItems.first(where: { $0.url.standardizedFileURL == stateImg1.standardizedFileURL })?.id
+            if let id2 {
+                editVM.selectGalleryItem(id: id2)
+            }
+            let img2Loaded = await waitUntil(timeout: 25.0) {
+                !editVM.isBusy && editVM.session != nil && editVM.activeItem?.url.standardizedFileURL == stateImg2.standardizedFileURL
+            }
+            if let id1 {
+                editVM.selectGalleryItem(id: id1)
+            }
+            let img1Restored = await waitUntil(timeout: 25.0) {
+                !editVM.isBusy && editVM.session != nil && editVM.activeItem?.url.standardizedFileURL == stateImg1.standardizedFileURL
+            }
+            let editStateRestoreOK = img1Loaded && img2Loaded && img1Restored
+                && (customZone != nil)
+                && editVM.zones.contains(where: { $0.kind == .autoBrush })
+            if !editStateRestoreOK {
+                failures.append("Per-image EditState save/restore across gallery switch failed")
+            }
+
+            // ExportRecipe Batch Replay with outsideMaskDiffs == 0 & ICC byte match
+            let recipeOutDir = tempDir.appendingPathComponent("recipe_out", isDirectory: true)
+            try fm.createDirectory(at: recipeOutDir, withIntermediateDirectories: true)
+            editVM.activeExportRecipe = ExportRecipe(
+                name: "GUI Test Recipe",
+                format: .tiffLZW,
+                bitDepth: 16,
+                convertToSRGB: false,
+                destinationMode: .customFolder(recipeOutDir),
+                namingTemplate: "{name}_{profile}_{counter}",
+                collisionPolicy: .overwritePreviousExport,
+                postExportAction: .none
+            )
+            editVM.startRecipeBatch(scope: .all)
+            let recipeFinished = await waitUntil(timeout: 60.0) {
+                !editVM.isBatchRunning && editVM.batchSummary != nil
+            }
+            var recipeBatchOK = false
+            if recipeFinished,
+               let summary = editVM.batchSummary,
+               summary.completedCount == 2,
+               summary.failedCount == 0,
+               let firstOut = summary.items.first?.outputPath {
+                let inBuf = try PrecisionImageIO.load(url: stateImg1)
+                let outURL = URL(fileURLWithPath: firstOut)
+                let outBuf = try PrecisionImageIO.load(url: outURL)
+                let integrityCheck = try QualityEvaluator.verifyExportIntegrity(
+                    original: inBuf,
+                    restoredInMemory: outBuf,
+                    exportedURL: outURL,
+                    changedMask: nil
+                )
+                recipeBatchOK = integrityCheck.bitDepthMatch && integrityCheck.iccProfileByteMatch && firstOut.contains("_001.tiff")
+            }
+            editVM.clearSavedEditState(for: stateImg1, itemID: id1)
+            editVM.clearSavedEditState(for: stateImg2, itemID: id2)
+            if !recipeBatchOK {
+                failures.append("ExportRecipe batch replay verification failed")
+            }
 
             // 9. Batch Queue + Cancellation
             let batchInputDir = tempDir.appendingPathComponent("batch_in", isDirectory: true)
@@ -489,6 +645,14 @@ enum GUIRunner {
                 zoneUndoRedoVerified: zoneUndoRedoOK,
                 detectorBackendsVerified: verifiedBackends,
                 newProfilesVerified: newProfilesOK,
+                canvasClipsToBoundsVerified: canvasClipsOK,
+                inspectorStateVerified: inspectorOK,
+                autoMaterialProfileVerified: autoMaterialOK,
+                defocusDustSensitivityVerified: defocusOK,
+                sampleDustVerified: sampleDustOK,
+                spotCheckPreviewVerified: spotCheckOK,
+                editStateSaveRestoreVerified: editStateRestoreOK,
+                exportRecipeBatchReplayVerified: recipeBatchOK,
                 exportOutsideMaskDiffCount: integrity.outsideMaskDiffCount,
                 exportBitDepthMatch: integrity.bitDepthMatch,
                 exportICCProfileByteMatch: integrity.iccProfileByteMatch,
@@ -533,6 +697,14 @@ enum GUIRunner {
                 zoneUndoRedoVerified: false,
                 detectorBackendsVerified: [],
                 newProfilesVerified: false,
+                canvasClipsToBoundsVerified: false,
+                inspectorStateVerified: false,
+                autoMaterialProfileVerified: false,
+                defocusDustSensitivityVerified: false,
+                sampleDustVerified: false,
+                spotCheckPreviewVerified: false,
+                editStateSaveRestoreVerified: false,
+                exportRecipeBatchReplayVerified: false,
                 exportOutsideMaskDiffCount: -1,
                 exportBitDepthMatch: false,
                 exportICCProfileByteMatch: false,
@@ -639,6 +811,18 @@ enum GUIRunner {
     }
 
     // MARK: - Helpers
+
+    private static func findSubview<T: NSView>(ofType type: T.Type, in view: NSView) -> T? {
+        if let match = view as? T {
+            return match
+        }
+        for sub in view.subviews {
+            if let found = findSubview(ofType: type, in: sub) {
+                return found
+            }
+        }
+        return nil
+    }
 
     private static func saveWindowSnapshot(_ window: NSWindow, to url: URL) -> Bool {
         guard let view = window.contentView else { return false }

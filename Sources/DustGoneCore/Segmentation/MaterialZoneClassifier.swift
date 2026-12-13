@@ -1,8 +1,9 @@
 import Foundation
 
 /// Automatically partitions an image (or isolated subject zone) into material-specific
-/// `RetouchZone`s (`.materialGlass`, `.materialFDM`, `.materialPlastic`) plus automatic
-/// `.protect` digit/label zones inside glass/display panels.
+/// `RetouchZone`s (`.materialGlass`, `.materialFDM`, `.materialPlastic`, plus `.metal` and
+/// `.brushedMetal` overrides for `.autoMaterial` dispatch) and automatic `.protect`
+/// digit/label zones inside glass/display panels.
 public enum MaterialZoneClassifier: Sendable {
 
     public static let defaultMaxAnalysisDimension = 1024
@@ -118,22 +119,23 @@ public enum MaterialZoneClassifier: Sendable {
             }
         }
 
-        // Compute inward chamfer safety margin (~10 full-res px from outer subject boundary)
+        // Compute inward chamfer safety margin (~14 full-res px from outer subject boundary)
         // for .materialFDM and .materialPlastic when subjectZone is provided.
         var interiorFromSubject = insideSubject
         if subjectZone != nil && min(analysisRect.width, analysisRect.height) >= 128 {
-            let marginGrid = max(1, Int((10.0 * scale).rounded()))
+            let baseMargin: Float = min(analysisRect.width, analysisRect.height) >= 256 ? 14.0 : 10.0
+            let marginGrid = max(1, Int((baseMargin * scale).rounded()))
             erodeFromZeros(&interiorFromSubject, width: gridW, height: gridH, radius: marginGrid)
         }
 
-        // 1. Detect dark glossy OLED/glass AND passive reflective monochrome LCD panels.
+        // 1. Detect dark glossy OLED/glass AND passive reflective monochrome LCD panels FIRST.
         var glassGrid = [UInt8](repeating: 0, count: count)
         var strokeInd = [Float](repeating: 0, count: count)
         for i in 0..<count where insideSubject[i] != 0 {
             if meanL[i] <= 0.30 && meanChroma[i] <= 0.11 && localStd[i] <= 0.045 && coherence[i] < 0.48 {
                 glassGrid[i] = 1
             }
-            if gradMag[i] >= 0.028 && abs(luma[i] - bgMeanL[i]) >= 0.080 && meanChroma[i] <= 0.24 && coherence[i] < 0.44 {
+            if gradMag[i] >= 0.028 && abs(luma[i] - bgMeanL[i]) >= 0.075 && meanChroma[i] <= 0.24 && coherence[i] < 0.44 {
                 strokeInd[i] = 1.0
             }
         }
@@ -144,9 +146,10 @@ public enum MaterialZoneClassifier: Sendable {
         var lcdCluster = [UInt8](repeating: 0, count: count)
         var lcdUniform = [UInt8](repeating: 0, count: count)
         for i in 0..<count where insideSubject[i] != 0 {
-            if coherence[i] < 0.42 && meanChroma[i] <= 0.22 && localStd[i] <= 0.085 {
+            let maxAllowedStd: Float = strokeDensity[i] >= 0.030 ? 0.145 : 0.085
+            if coherence[i] < 0.44 && meanChroma[i] <= 0.22 && localStd[i] <= maxAllowedStd {
                 lcdUniform[i] = 1
-                if strokeDensity[i] >= 0.038 {
+                if strokeDensity[i] >= 0.034 {
                     lcdCluster[i] = 1
                 }
             }
@@ -158,17 +161,17 @@ public enum MaterialZoneClassifier: Sendable {
             bgLuma: bgMeanL,
             width: gridW,
             height: gridH,
-            maxLumaDrift: 0.16
+            maxLumaDrift: 0.18
         )
         for i in 0..<count where lcdGrown[i] != 0 {
             glassGrid[i] = 1
         }
 
         // Close small gaps & fill enclosed LCD digits inside the glass display panel.
-        morphClose(&glassGrid, width: gridW, height: gridH, iterations: 2)
+        morphClose(&glassGrid, width: gridW, height: gridH, iterations: 3)
         let minGlassPixels = max(64, Int(Float(subjectPixels) * 0.015))
         keepLargeComponents(&glassGrid, width: gridW, height: gridH, minArea: minGlassPixels)
-        fillEnclosedHolesInMask(&glassGrid, width: gridW, height: gridH, maxHolePixels: max(32, subjectPixels / 5))
+        fillEnclosedHolesInMask(&glassGrid, width: gridW, height: gridH, maxHolePixels: max(32, subjectPixels / 4))
         for i in 0..<count where insideSubject[i] == 0 {
             glassGrid[i] = 0
         }
@@ -188,43 +191,95 @@ public enum MaterialZoneClassifier: Sendable {
                     let darkDelta = bgL - luma[i]
                     let brightDelta = luma[i] - bgL
                     // Dark passive LCD digits/icons OR bright active OLED/LED segments
-                    if darkDelta >= 0.085
-                        || (darkDelta >= 0.055 && gradMag[i] >= 0.025)
-                        || (brightDelta >= 0.13 && (gradMag[i] >= 0.025 || localStd[i] >= 0.04)) {
+                    if darkDelta >= 0.065
+                        || (darkDelta >= 0.042 && gradMag[i] >= 0.020)
+                        || (brightDelta >= 0.11 && (gradMag[i] >= 0.020 || localStd[i] >= 0.035)) {
                         rawDigits[i] = 1
                     }
                 }
             }
-            // Only protect connected digit/icon clusters (area >= 4 grid px), keeping isolated 1-2px dust specks detectable.
-            keepLargeComponents(&rawDigits, width: gridW, height: gridH, minArea: 4)
-            let digitDilateRadius = max(2, Int((6.5 * scale).rounded()))
+            // Only protect connected digit/icon clusters (area >= 3 grid px), keeping isolated 1-2px dust specks detectable.
+            keepLargeComponents(&rawDigits, width: gridW, height: gridH, minArea: 3)
+            let digitDilateRadius = max(2, Int((7.5 * scale).rounded()))
             dilateBinary(&rawDigits, into: &glassDigitProtectGrid, width: gridW, height: gridH, radius: digitDilateRadius)
             for i in 0..<count where glassGrid[i] == 0 {
                 glassDigitProtectGrid[i] = 0
             }
         }
 
-        // 2. Detect periodic FDM 3D-print surfaces (strictly inside chamfer-trimmed interior).
+        // Safety buffer around glass/LCD so metal/brushedMetal never steal LCD borders or digits.
+        var glassSafetyGrid = [UInt8](repeating: 0, count: count)
+        if glassGrid.contains(where: { $0 != 0 }) {
+            let safetyRad = max(2, Int((8.0 * scale).rounded()))
+            dilateBinary(&glassGrid, into: &glassSafetyGrid, width: gridW, height: gridH, radius: safetyRad)
+        }
+
+        // 2. Detect periodic FDM 3D-print surfaces vs fine brushed metal (inside chamfer-trimmed interior).
+        let smoothLuma2 = boxBlur(luma, width: gridW, height: gridH, radius: 2)
+        let (gxMed, gyMed, _) = sobelGradients(smoothLuma2, width: gridW, height: gridH)
+        var fineE = [Float](repeating: 0, count: count)
+        var medE = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            fineE[i] = gx[i] * gx[i] + gy[i] * gy[i]
+            medE[i] = gxMed[i] * gxMed[i] + gyMed[i] * gyMed[i]
+        }
+        let fineEMean = boxBlur(fineE, width: gridW, height: gridH, radius: 7)
+        let medEMean = boxBlur(medE, width: gridW, height: gridH, radius: 7)
+
+        // Local luminance range over radius 24 captures broad metallic sheen gradients
+        let minL24 = MorphologyEngine.erode(luma, width: gridW, height: gridH, radius: 18, usePyramidForLargeRadii: false)
+        let maxL24 = MorphologyEngine.dilate(luma, width: gridW, height: gridH, radius: 18, usePyramidForLargeRadii: false)
+
         var fdmGrid = [UInt8](repeating: 0, count: count)
-        let minFDMEnergy: Float = 0.000018
+        var brushedMetalGrid = [UInt8](repeating: 0, count: count)
+        let minAnisoEnergy: Float = 0.000018
         for i in 0..<count where interiorFromSubject[i] != 0 && glassGrid[i] == 0 {
-            if coherence[i] >= 0.42 && energy[i] >= minFDMEnergy {
-                fdmGrid[i] = 1
+            if coherence[i] >= 0.42 && energy[i] >= minAnisoEnergy {
+                let periodRatio = medEMean[i] / max(fineEMean[i], 1e-7)
+                let lRange = maxL24[i] - minL24[i]
+                let isMetallicBrushed = glassSafetyGrid[i] == 0
+                    && strokeDensity[i] < 0.020
+                    && meanChroma[i] <= 0.10
+                    && coherence[i] >= 0.46
+                    && (periodRatio < 0.24 || (lRange >= 0.30 && maxL24[i] >= 0.70 && periodRatio < 0.36))
+                if isMetallicBrushed {
+                    brushedMetalGrid[i] = 1
+                } else {
+                    fdmGrid[i] = 1
+                }
             }
         }
         morphClose(&fdmGrid, width: gridW, height: gridH, iterations: 1)
+        morphClose(&brushedMetalGrid, width: gridW, height: gridH, iterations: 1)
         let minFDMPixels = max(64, Int(Float(subjectPixels) * 0.02))
         keepLargeComponents(&fdmGrid, width: gridW, height: gridH, minArea: minFDMPixels)
+        keepLargeComponents(&brushedMetalGrid, width: gridW, height: gridH, minArea: minFDMPixels)
         for i in 0..<count where glassGrid[i] != 0 || interiorFromSubject[i] == 0 {
             fdmGrid[i] = 0
+            brushedMetalGrid[i] = 0
+        }
+        for i in 0..<count where glassSafetyGrid[i] != 0 || fdmGrid[i] != 0 {
+            brushedMetalGrid[i] = 0
         }
 
-        // 3. Remaining inside-subject interior pixels belong to smooth/molded plastic.
+        // 3. Detect smooth / anodized metal vs molded plastic in remaining interior pixels.
+        var metalGrid = [UInt8](repeating: 0, count: count)
         var plasticGrid = [UInt8](repeating: 0, count: count)
-        for i in 0..<count where interiorFromSubject[i] != 0 && glassGrid[i] == 0 && fdmGrid[i] == 0 {
-            plasticGrid[i] = 1
+        for i in 0..<count where interiorFromSubject[i] != 0 && glassGrid[i] == 0 && fdmGrid[i] == 0 && brushedMetalGrid[i] == 0 {
+            let lRange = maxL24[i] - minL24[i]
+            let isAnodizedMetal = glassSafetyGrid[i] == 0
+                && strokeDensity[i] < 0.015
+                && meanChroma[i] <= 0.08
+                && localStd[i] >= 0.006 && localStd[i] <= 0.058
+                && ((lRange >= 0.30 && maxL24[i] >= 0.70) || (meanL[i] >= 0.35 && meanL[i] <= 0.78 && lRange >= 0.24))
+            if isAnodizedMetal {
+                metalGrid[i] = 1
+            } else {
+                plasticGrid[i] = 1
+            }
         }
         let minPlasticPixels = max(64, Int(Float(subjectPixels) * 0.015))
+        keepLargeComponents(&metalGrid, width: gridW, height: gridH, minArea: minPlasticPixels)
         keepLargeComponents(&plasticGrid, width: gridW, height: gridH, minArea: minPlasticPixels)
 
         // Build RetouchZone outputs, strictly clipped to subjectZone when provided.
@@ -247,6 +302,46 @@ public enum MaterialZoneClassifier: Sendable {
             ridgeAngleDeg: ridgeAngleDeg
         ) {
             zones.append(fdmZone)
+            nextOrder += 1
+        }
+
+        if let brushedZone = buildZone(
+            gridMask: brushedMetalGrid,
+            gridW: gridW,
+            gridH: gridH,
+            analysisRect: analysisRect,
+            bufferWidth: buffer.width,
+            bufferHeight: buffer.height,
+            subjectZone: subjectZone,
+            kind: .materialFDM,
+            name: "Brushed Metal",
+            explicitMaterialOverride: .brushedMetal,
+            order: nextOrder,
+            luma: luma,
+            coherence: coherence,
+            ridgeAngleDeg: ridgeAngleDeg
+        ) {
+            zones.append(brushedZone)
+            nextOrder += 1
+        }
+
+        if let metalZone = buildZone(
+            gridMask: metalGrid,
+            gridW: gridW,
+            gridH: gridH,
+            analysisRect: analysisRect,
+            bufferWidth: buffer.width,
+            bufferHeight: buffer.height,
+            subjectZone: subjectZone,
+            kind: .materialPlastic,
+            name: "Anodized Metal",
+            explicitMaterialOverride: .metal,
+            order: nextOrder,
+            luma: luma,
+            coherence: coherence,
+            ridgeAngleDeg: ridgeAngleDeg
+        ) {
+            zones.append(metalZone)
             nextOrder += 1
         }
 
@@ -321,6 +416,7 @@ public enum MaterialZoneClassifier: Sendable {
         subjectZone: RetouchZone?,
         kind: ZoneKind,
         name: String,
+        explicitMaterialOverride: MaterialProfile? = nil,
         order: Int,
         luma: [Float],
         coherence: [Float],
@@ -396,7 +492,7 @@ public enum MaterialZoneClassifier: Sendable {
         let dominantAngle: Float?
         switch kind {
         case .materialFDM:
-            materialOverride = medianL < 0.42 ? .fdmDark : .fdmLight
+            materialOverride = explicitMaterialOverride ?? (medianL < 0.42 ? .fdmDark : .fdmLight)
             var bestBin = 90
             var bestWeight: Float = -1
             for b in 0..<180 where angleHist[b] > bestWeight {
@@ -405,13 +501,13 @@ public enum MaterialZoneClassifier: Sendable {
             }
             dominantAngle = Float(bestBin - 90)
         case .materialPlastic:
-            materialOverride = p98L > 0.88 ? .glossyPlastic : .mattePlastic
+            materialOverride = explicitMaterialOverride ?? (p98L > 0.88 ? .glossyPlastic : .mattePlastic)
             dominantAngle = nil
         case .materialGlass:
-            materialOverride = .glassDisplay
+            materialOverride = explicitMaterialOverride ?? .glassDisplay
             dominantAngle = nil
         default:
-            materialOverride = nil
+            materialOverride = explicitMaterialOverride
             dominantAngle = nil
         }
 

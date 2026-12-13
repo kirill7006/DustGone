@@ -49,7 +49,7 @@ public enum MCPServer {
                     ],
                     "serverInfo": [
                         "name": "dustgone",
-                        "version": "1.0.0"
+                        "version": "0.4.0"
                     ]
                 ]
             ]
@@ -101,9 +101,11 @@ public enum MCPServer {
                     "type": "object",
                     "properties": [
                         "path": ["type": "string", "description": "Absolute path to input image"],
-                        "profile": ["type": "string", "description": "Material profile (mattePlastic, glossyPlastic, metal, brushedMetal, fdmPrint, fdmDark, fdmLight, glassDisplay, complexTexture, custom)"],
+                        "profile": ["type": "string", "description": "Material profile (autoMaterial, mattePlastic, glossyPlastic, metal, brushedMetal, fdmPrint, fdmDark, fdmLight, glassDisplay, complexTexture, custom)"],
                         "mode": ["type": "string", "description": "Processing mode (automatic, semiAutomatic, manual)"],
                         "detectorBackend": ["type": "string", "description": "Detector backend (hybrid, classicalPhysics, denseANE)"],
+                        "defocusDustSensitivity": ["type": "number", "description": "Out-of-focus bokeh dust sensitivity 0.0-1.0"],
+                        "enableHairTipTracking": ["type": "boolean", "description": "Enable geodesic hair-tip tracking (default: true)"],
                         "autoIsolateSubject": ["type": "boolean", "description": "Auto-isolate foreground subject via Vision ANE (default: true)"],
                         "autoDetectMaterialZones": ["type": "boolean", "description": "Auto-classify FDM/Plastic/Glass & LCD digit zones (default: true)"],
                         "useZoneMasking": ["type": "boolean", "description": "Restrict detection/restoration to active inclusion zones (default: true)"],
@@ -125,9 +127,11 @@ public enum MCPServer {
                     "properties": [
                         "inputPath": ["type": "string", "description": "Absolute path to source image"],
                         "outputPath": ["type": "string", "description": "Non-destructive output file path (required unless dryRun is true)"],
-                        "profile": ["type": "string", "description": "Material profile (mattePlastic, glossyPlastic, metal, brushedMetal, fdmPrint, fdmDark, fdmLight, glassDisplay, complexTexture, custom)"],
+                        "profile": ["type": "string", "description": "Material profile (autoMaterial, mattePlastic, glossyPlastic, metal, brushedMetal, fdmPrint, fdmDark, fdmLight, glassDisplay, complexTexture, custom)"],
                         "mode": ["type": "string", "description": "Processing mode"],
                         "detectorBackend": ["type": "string", "description": "Detector backend (hybrid, classicalPhysics, denseANE)"],
+                        "defocusDustSensitivity": ["type": "number", "description": "Out-of-focus bokeh dust sensitivity 0.0-1.0"],
+                        "enableHairTipTracking": ["type": "boolean", "description": "Enable geodesic hair-tip tracking (default: true)"],
                         "autoIsolateSubject": ["type": "boolean", "description": "Auto-isolate foreground subject via Vision ANE (default: true)"],
                         "autoDetectMaterialZones": ["type": "boolean", "description": "Auto-classify FDM/Plastic/Glass & LCD digit zones (default: true)"],
                         "useZoneMasking": ["type": "boolean", "description": "Restrict detection/restoration to active inclusion zones (default: true)"],
@@ -154,9 +158,17 @@ public enum MCPServer {
                         "inputDir": ["type": "string", "description": "Directory of images to clean"],
                         "inputPaths": ["type": "array", "items": ["type": "string"], "description": "Explicit list of input image paths"],
                         "outputDir": ["type": "string", "description": "Output directory for cleaned images"],
-                        "profile": ["type": "string", "description": "Material profile (mattePlastic, glossyPlastic, metal, brushedMetal, fdmPrint, fdmDark, fdmLight, glassDisplay, complexTexture, custom)"],
+                        "profile": ["type": "string", "description": "Material profile (autoMaterial, mattePlastic, glossyPlastic, metal, brushedMetal, fdmPrint, fdmDark, fdmLight, glassDisplay, complexTexture, custom)"],
                         "mode": ["type": "string", "description": "Processing mode"],
                         "detectorBackend": ["type": "string", "description": "Detector backend (hybrid, classicalPhysics, denseANE)"],
+                        "defocusDustSensitivity": ["type": "number", "description": "Out-of-focus bokeh dust sensitivity 0.0-1.0"],
+                        "enableHairTipTracking": ["type": "boolean", "description": "Enable geodesic hair-tip tracking (default: true)"],
+                        "namingTemplate": ["type": "string", "description": "Filename template using {name}, {profile}, {counter}"],
+                        "subfolder": ["type": "string", "description": "Export into subfolder next to each source image"],
+                        "mirrorTreeBase": ["type": "string", "description": "Base root directory when mirroring input folder structure into outputDir"],
+                        "collisionPolicy": ["type": "string", "description": "Collision handling: suffix, skip, overwrite"],
+                        "convertToSRGB": ["type": "boolean", "description": "Convert output image to sRGB color profile"],
+                        "bitDepth": ["type": "integer", "description": "Target bit depth (8 or 16 when supported)"],
                         "autoIsolateSubject": ["type": "boolean", "description": "Auto-isolate foreground subject via Vision ANE (default: true)"],
                         "autoDetectMaterialZones": ["type": "boolean", "description": "Auto-classify FDM/Plastic/Glass & LCD digit zones (default: true)"],
                         "useZoneMasking": ["type": "boolean", "description": "Restrict detection/restoration to active inclusion zones (default: true)"],
@@ -332,22 +344,56 @@ public enum MCPServer {
                 let format = parseImageFormat(arguments["format"] as? String) ?? .tiffLZW
                 let concurrency = arguments["concurrency"] as? Int
                 let dryRun = (arguments["dryRun"] as? Bool) ?? false
+                let namingTemplate = (arguments["namingTemplate"] as? String) ?? "{name}_cleaned"
+                let subfolder = arguments["subfolder"] as? String
+                let mirrorTreeBase = arguments["mirrorTreeBase"] as? String
+                let convertToSRGB = (arguments["convertToSRGB"] as? Bool) ?? false
+                let bitDepth = arguments["bitDepth"] as? Int
+                let collisionPolicy: ExportCollisionPolicy = {
+                    switch (arguments["collisionPolicy"] as? String)?.lowercased() {
+                    case "skip", "skipexisting": return .skipExisting
+                    case "overwrite", "overwritepreviousexport": return .overwritePreviousExport
+                    default: return .appendNumericSuffix
+                    }
+                }()
                 var settings = profile.defaultSettings
                 applyV020Arguments(arguments, to: &settings)
 
+                let destMode: ExportDestinationMode
+                if let mirrorTreeBase, !mirrorTreeBase.isEmpty {
+                    destMode = .mirrorSubfolderTree(baseRoot: URL(fileURLWithPath: mirrorTreeBase, isDirectory: true), outputRoot: outputDir)
+                } else if let subfolder, !subfolder.isEmpty {
+                    destMode = .subfolderNextToOriginal(subfolder)
+                } else {
+                    destMode = .customFolder(outputDir)
+                }
+
+                let recipe = ExportRecipe(
+                    name: "MCP Batch",
+                    format: format,
+                    bitDepth: bitDepth,
+                    convertToSRGB: convertToSRGB,
+                    destinationMode: destMode,
+                    namingTemplate: namingTemplate,
+                    collisionPolicy: collisionPolicy
+                )
+
                 if dryRun {
                     var dryItems: [MCPBatchItemPayload] = []
-                    for url in inputURLs {
+                    var reserved = Set<String>()
+                    for (index, url) in inputURLs.enumerated() {
                         let session = try await RetouchSession.load(url: url, profile: profile, mode: mode, settings: settings)
                         if settings.autoIsolateSubject { _ = try await session.selectSubjectAuto() }
                         if settings.autoDetectMaterialZones { _ = try await session.autoDetectMaterialZones() }
                         let det = try await session.detect()
                         let zones = await session.zones
                         let snap = await session.snapshot()
+                        let resolved = try recipe.resolveOutputURL(for: url, profile: profile, counter: index + 1, reservedPaths: reserved)
+                        reserved.insert(resolved.outputURL.resolvingSymlinksInPath().standardizedFileURL.path)
                         dryItems.append(MCPBatchItemPayload(
                             id: UUID(),
                             inputPath: url.path,
-                            outputPath: outputDir.appendingPathComponent(url.lastPathComponent).path,
+                            outputPath: resolved.outputURL.path,
                             status: .completed,
                             detectedCount: det.candidates.count,
                             appliedCount: 0,
@@ -378,91 +424,16 @@ public enum MCPServer {
                     return try toolSuccessJSON(summary)
                 }
 
-                let specs = inputURLs.map { url in
-                    let stem = url.deletingPathExtension().lastPathComponent
-                    let outFile = outputDir.appendingPathComponent("\(stem)_cleaned.\(format.fileExtension)")
-                    return BatchItemSpec(inputURL: url, outputURL: outFile, format: format)
-                }
-                if !settings.autoIsolateSubject && !settings.autoDetectMaterialZones {
-                    let manager = BatchQueueManager()
-                    let summary = await manager.processBatch(
-                        items: specs,
-                        profile: profile,
-                        mode: mode,
-                        settings: settings,
-                        restorationOptions: RestorationOptions(allowML: allowML, algorithmOverride: algorithm),
-                        requestedMaxConcurrency: concurrency
-                    )
-                    return try toolSuccessJSON(summary)
-                }
-                let batchStart = CFAbsoluteTimeGetCurrent()
-                var batchItems: [MCPBatchItemPayload] = []
-                var peakFootprint = ResourceGovernor.currentFootprintBytes()
-                var completedCount = 0
-                var failedCount = 0
-                for spec in specs {
-                    let t0 = CFAbsoluteTimeGetCurrent()
-                    do {
-                        let session = try await RetouchSession.load(url: spec.inputURL, profile: profile, mode: mode, settings: settings)
-                        if settings.autoIsolateSubject { _ = try await session.selectSubjectAuto() }
-                        if settings.autoDetectMaterialZones { _ = try await session.autoDetectMaterialZones() }
-                        let det = try await session.detect(includeProtectionMaps: false)
-                        let rest = try await session.restore(options: RestorationOptions(allowML: allowML, algorithmOverride: algorithm))
-                        try await session.export(to: spec.outputURL, format: spec.format)
-                        let zones = await session.zones
-                        let snap = await session.snapshot()
-                        completedCount += 1
-                        batchItems.append(MCPBatchItemPayload(
-                            id: spec.id,
-                            inputPath: spec.inputURL.path,
-                            outputPath: spec.outputURL.path,
-                            status: .completed,
-                            detectedCount: det.candidates.count,
-                            appliedCount: rest.appliedDefectCount,
-                            usedLaMa: rest.usedLaMa,
-                            elapsedSeconds: CFAbsoluteTimeGetCurrent() - t0,
-                            errorMessage: nil,
-                            zoneCount: zones.count,
-                            zoneCoverageFraction: snap.zoneCoverageFraction,
-                            diagnostics: det.diagnostics,
-                            candidates: det.candidates.map { CLICandidateSummary(from: $0) }
-                        ))
-                    } catch {
-                        failedCount += 1
-                        batchItems.append(MCPBatchItemPayload(
-                            id: spec.id,
-                            inputPath: spec.inputURL.path,
-                            outputPath: spec.outputURL.path,
-                            status: .failed,
-                            detectedCount: 0,
-                            appliedCount: 0,
-                            usedLaMa: false,
-                            elapsedSeconds: CFAbsoluteTimeGetCurrent() - t0,
-                            errorMessage: error.localizedDescription,
-                            zoneCount: 0,
-                            zoneCoverageFraction: 1.0,
-                            diagnostics: nil,
-                            candidates: []
-                        ))
-                    }
-                    let fp = ResourceGovernor.currentFootprintBytes()
-                    if fp > peakFootprint { peakFootprint = fp }
-                }
-                await LaMaInpainter.shared.unload()
-                let summary = MCPBatchSummaryPayload(
-                    totalCount: specs.count,
-                    completedCount: completedCount,
-                    failedCount: failedCount,
-                    cancelledCount: 0,
-                    elapsedSeconds: CFAbsoluteTimeGetCurrent() - batchStart,
-                    peakFootprintBytes: peakFootprint,
-                    detectorBackend: settings.detectorBackend.rawValue,
-                    autoIsolateSubject: settings.autoIsolateSubject,
-                    autoDetectMaterialZones: settings.autoDetectMaterialZones,
-                    useANECascade: settings.useANECascade,
-                    haloRefinementStrength: settings.haloRefinementStrength,
-                    linearLightRestoration: settings.linearLightRestoration,
-                    items: batchItems
+                let manager = BatchQueueManager()
+                let pairs: [(inputURL: URL, editState: ImageEditState?)] = inputURLs.map { ($0, nil) }
+                let summary = await manager.processBatch(
+                    items: pairs,
+                    recipe: recipe,
+                    profile: profile,
+                    mode: mode,
+                    settings: settings,
+                    restorationOptions: RestorationOptions(allowML: allowML, algorithmOverride: algorithm),
+                    requestedMaxConcurrency: concurrency
                 )
                 return try toolSuccessJSON(summary)
 
@@ -543,6 +514,12 @@ public enum MCPServer {
         }
         if let radius = arguments["inpaintRadius"] as? NSNumber {
             settings.inpaintRadius = min(max(radius.floatValue, 1.0), 16.0)
+        }
+        if let defocus = arguments["defocusDustSensitivity"] as? NSNumber {
+            settings.defocusDustSensitivity = min(max(defocus.floatValue, 0.0), 1.0)
+        }
+        if let hairTip = arguments["enableHairTipTracking"] as? Bool {
+            settings.enableHairTipTracking = hairTip
         }
     }
 

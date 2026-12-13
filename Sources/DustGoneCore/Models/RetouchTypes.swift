@@ -24,6 +24,7 @@ public enum DetectorBackend: String, Codable, CaseIterable, Sendable {
 }
 
 public enum MaterialProfile: String, Codable, CaseIterable, Sendable {
+    case autoMaterial
     case mattePlastic
     case glossyPlastic
     case metal
@@ -37,6 +38,7 @@ public enum MaterialProfile: String, Codable, CaseIterable, Sendable {
 
     public var displayName: String {
         switch self {
+        case .autoMaterial: return "Auto Material by Zone"
         case .mattePlastic: return "Matte Plastic"
         case .glossyPlastic: return "Glossy Plastic"
         case .metal: return "Anodized / Smooth Metal"
@@ -56,102 +58,145 @@ public enum MaterialProfile: String, Codable, CaseIterable, Sendable {
 
     public static func defaultSettings(for profile: MaterialProfile) -> RetouchSettings {
         switch profile {
+        case .autoMaterial:
+            return RetouchSettings(
+                sensitivity: 0.56,
+                minDefectArea: 2,
+                maxDefectArea: 45_000,
+                minContrastSigma: 3.6,
+                preservePeriodicRidges: true,
+                ridgeSuppressionStrength: 0.72,
+                specularHighlightProtection: 0.76,
+                edgeProtectionStrength: 0.80,
+                hairSensitivity: 0.72,
+                smudgeSensitivity: 0.52,
+                preferredAlgorithm: .adaptive,
+                featherRadius: 1.75,
+                roiPadding: 18,
+                confidenceAutoThreshold: 0.75,
+                autoIsolateSubject: true,
+                autoDetectMaterialZones: true,
+                defocusDustSensitivity: 0.58,
+                enableHairTipTracking: true,
+                autoIsolateOnOpen: true,
+                tangentFilterEnabled: true
+            )
         case .mattePlastic:
             return RetouchSettings(
-                sensitivity: 0.60,
-                minDefectArea: 3,
+                sensitivity: 0.62,
+                minDefectArea: 2,
                 maxDefectArea: 40_000,
-                minContrastSigma: 3.4,
+                minContrastSigma: 3.3,
                 preservePeriodicRidges: false,
                 ridgeSuppressionStrength: 0.0,
                 specularHighlightProtection: 0.45,
                 edgeProtectionStrength: 0.75,
-                hairSensitivity: 0.65,
-                smudgeSensitivity: 0.55,
+                hairSensitivity: 0.70,
+                smudgeSensitivity: 0.58,
                 preferredAlgorithm: .adaptive,
                 featherRadius: 1.75,
                 roiPadding: 14,
-                confidenceAutoThreshold: 0.72
+                confidenceAutoThreshold: 0.72,
+                defocusDustSensitivity: 0.60,
+                enableHairTipTracking: true,
+                autoIsolateOnOpen: true,
+                tangentFilterEnabled: true
             )
         case .glossyPlastic:
             return RetouchSettings(
-                sensitivity: 0.55,
-                minDefectArea: 3,
+                sensitivity: 0.58,
+                minDefectArea: 2,
                 maxDefectArea: 40_000,
-                minContrastSigma: 3.8,
+                minContrastSigma: 3.6,
                 preservePeriodicRidges: false,
                 ridgeSuppressionStrength: 0.0,
-                specularHighlightProtection: 0.85,
+                specularHighlightProtection: 0.86,
                 edgeProtectionStrength: 0.80,
-                hairSensitivity: 0.65,
-                smudgeSensitivity: 0.70,
+                hairSensitivity: 0.70,
+                smudgeSensitivity: 0.72,
                 preferredAlgorithm: .adaptive,
                 featherRadius: 2.0,
                 roiPadding: 16,
-                confidenceAutoThreshold: 0.75
+                confidenceAutoThreshold: 0.75,
+                defocusDustSensitivity: 0.60,
+                enableHairTipTracking: true,
+                autoIsolateOnOpen: true,
+                tangentFilterEnabled: true
             )
         case .metal:
             return RetouchSettings(
-                sensitivity: 0.58,
-                minDefectArea: 3,
+                sensitivity: 0.60,
+                minDefectArea: 2,
                 maxDefectArea: 45_000,
-                minContrastSigma: 3.6,
+                minContrastSigma: 3.5,
                 preservePeriodicRidges: false,
-                ridgeSuppressionStrength: 0.15,
-                specularHighlightProtection: 0.80,
+                ridgeSuppressionStrength: 0.20,
+                specularHighlightProtection: 0.82,
                 edgeProtectionStrength: 0.82,
-                hairSensitivity: 0.62,
+                hairSensitivity: 0.68,
                 smudgeSensitivity: 0.65,
                 preferredAlgorithm: .adaptive,
                 featherRadius: 1.75,
                 roiPadding: 16,
-                confidenceAutoThreshold: 0.74
+                confidenceAutoThreshold: 0.74,
+                defocusDustSensitivity: 0.55,
+                enableHairTipTracking: true,
+                autoIsolateOnOpen: true,
+                tangentFilterEnabled: true
             )
         case .brushedMetal:
             return RetouchSettings(
-                sensitivity: 0.50,
-                minDefectArea: 4,
+                sensitivity: 0.54,
+                minDefectArea: 2,
                 maxDefectArea: 35_000,
-                minContrastSigma: 4.2,
+                minContrastSigma: 3.9,
                 preservePeriodicRidges: true,
-                ridgeSuppressionStrength: 0.75,
-                specularHighlightProtection: 0.75,
+                ridgeSuppressionStrength: 0.82,
+                specularHighlightProtection: 0.78,
                 edgeProtectionStrength: 0.78,
-                hairSensitivity: 0.60,
+                hairSensitivity: 0.66,
                 smudgeSensitivity: 0.50,
                 preferredAlgorithm: .directional,
                 featherRadius: 1.5,
                 roiPadding: 18,
-                confidenceAutoThreshold: 0.78
+                confidenceAutoThreshold: 0.77,
+                defocusDustSensitivity: 0.48,
+                enableHairTipTracking: true,
+                autoIsolateOnOpen: true,
+                tangentFilterEnabled: true
             )
         case .fdmPrint:
             return RetouchSettings(
-                sensitivity: 0.48,
-                minDefectArea: 4,
+                sensitivity: 0.52,
+                minDefectArea: 2,
                 maxDefectArea: 35_000,
-                minContrastSigma: 4.5,
+                minContrastSigma: 4.1,
                 preservePeriodicRidges: true,
                 ridgeSuppressionStrength: 0.90,
                 specularHighlightProtection: 0.72,
                 edgeProtectionStrength: 0.80,
-                hairSensitivity: 0.70,
+                hairSensitivity: 0.74,
                 smudgeSensitivity: 0.42,
                 preferredAlgorithm: .directional,
                 featherRadius: 1.5,
                 roiPadding: 20,
-                confidenceAutoThreshold: 0.80
+                confidenceAutoThreshold: 0.78,
+                defocusDustSensitivity: 0.50,
+                enableHairTipTracking: true,
+                autoIsolateOnOpen: true,
+                tangentFilterEnabled: true
             )
         case .fdmDark:
             return RetouchSettings(
-                sensitivity: 0.56,
-                minDefectArea: 3,
+                sensitivity: 0.58,
+                minDefectArea: 2,
                 maxDefectArea: 40_000,
-                minContrastSigma: 4.0,
+                minContrastSigma: 3.8,
                 preservePeriodicRidges: true,
                 ridgeSuppressionStrength: 0.92,
                 specularHighlightProtection: 0.70,
                 edgeProtectionStrength: 0.82,
-                hairSensitivity: 0.78,
+                hairSensitivity: 0.80,
                 smudgeSensitivity: 0.42,
                 preferredAlgorithm: .directional,
                 featherRadius: 1.5,
@@ -160,19 +205,23 @@ public enum MaterialProfile: String, Codable, CaseIterable, Sendable {
                 dustLightDetection: true,
                 dustDarkDetection: false,
                 textProtectionStrength: 0.85,
-                inpaintRadius: 4.0
+                inpaintRadius: 4.0,
+                defocusDustSensitivity: 0.52,
+                enableHairTipTracking: true,
+                autoIsolateOnOpen: true,
+                tangentFilterEnabled: true
             )
         case .fdmLight:
             return RetouchSettings(
-                sensitivity: 0.54,
-                minDefectArea: 3,
+                sensitivity: 0.56,
+                minDefectArea: 2,
                 maxDefectArea: 40_000,
-                minContrastSigma: 4.1,
+                minContrastSigma: 3.9,
                 preservePeriodicRidges: true,
                 ridgeSuppressionStrength: 0.88,
                 specularHighlightProtection: 0.76,
                 edgeProtectionStrength: 0.82,
-                hairSensitivity: 0.74,
+                hairSensitivity: 0.76,
                 smudgeSensitivity: 0.45,
                 preferredAlgorithm: .directional,
                 featherRadius: 1.5,
@@ -181,20 +230,24 @@ public enum MaterialProfile: String, Codable, CaseIterable, Sendable {
                 dustLightDetection: true,
                 dustDarkDetection: true,
                 textProtectionStrength: 0.85,
-                inpaintRadius: 4.0
+                inpaintRadius: 4.0,
+                defocusDustSensitivity: 0.52,
+                enableHairTipTracking: true,
+                autoIsolateOnOpen: true,
+                tangentFilterEnabled: true
             )
         case .glassDisplay:
             return RetouchSettings(
-                sensitivity: 0.55,
+                sensitivity: 0.58,
                 minDefectArea: 2,
                 maxDefectArea: 30_000,
-                minContrastSigma: 3.9,
+                minContrastSigma: 3.7,
                 preservePeriodicRidges: false,
                 ridgeSuppressionStrength: 0.0,
                 specularHighlightProtection: 0.90,
                 edgeProtectionStrength: 0.85,
-                hairSensitivity: 0.68,
-                smudgeSensitivity: 0.65,
+                hairSensitivity: 0.72,
+                smudgeSensitivity: 0.68,
                 preferredAlgorithm: .harmonic,
                 featherRadius: 1.5,
                 roiPadding: 14,
@@ -202,24 +255,32 @@ public enum MaterialProfile: String, Codable, CaseIterable, Sendable {
                 dustLightDetection: true,
                 dustDarkDetection: false,
                 textProtectionStrength: 0.95,
-                inpaintRadius: 3.5
+                inpaintRadius: 3.5,
+                defocusDustSensitivity: 0.58,
+                enableHairTipTracking: true,
+                autoIsolateOnOpen: true,
+                tangentFilterEnabled: true
             )
         case .complexTexture:
             return RetouchSettings(
-                sensitivity: 0.45,
-                minDefectArea: 5,
+                sensitivity: 0.48,
+                minDefectArea: 3,
                 maxDefectArea: 30_000,
-                minContrastSigma: 4.6,
+                minContrastSigma: 4.3,
                 preservePeriodicRidges: true,
-                ridgeSuppressionStrength: 0.70,
+                ridgeSuppressionStrength: 0.72,
                 specularHighlightProtection: 0.65,
                 edgeProtectionStrength: 0.85,
-                hairSensitivity: 0.58,
+                hairSensitivity: 0.64,
                 smudgeSensitivity: 0.40,
                 preferredAlgorithm: .patchTexture,
                 featherRadius: 1.75,
                 roiPadding: 22,
-                confidenceAutoThreshold: 0.82
+                confidenceAutoThreshold: 0.81,
+                defocusDustSensitivity: 0.48,
+                enableHairTipTracking: true,
+                autoIsolateOnOpen: true,
+                tangentFilterEnabled: true
             )
         case .custom:
             return MaterialProfile.mattePlastic.defaultSettings
@@ -253,6 +314,10 @@ public struct RetouchSettings: Codable, Equatable, Sendable {
     public var dustDarkDetection: Bool
     public var textProtectionStrength: Float
     public var inpaintRadius: Float
+    public var defocusDustSensitivity: Float
+    public var enableHairTipTracking: Bool
+    public var autoIsolateOnOpen: Bool
+    public var tangentFilterEnabled: Bool
 
     public init(
         sensitivity: Float = 0.60,
@@ -279,7 +344,11 @@ public struct RetouchSettings: Codable, Equatable, Sendable {
         dustLightDetection: Bool = true,
         dustDarkDetection: Bool = true,
         textProtectionStrength: Float = 0.75,
-        inpaintRadius: Float = 4.0
+        inpaintRadius: Float = 4.0,
+        defocusDustSensitivity: Float = 0.55,
+        enableHairTipTracking: Bool = true,
+        autoIsolateOnOpen: Bool = true,
+        tangentFilterEnabled: Bool = true
     ) {
         self.sensitivity = sensitivity
         self.minDefectArea = minDefectArea
@@ -306,6 +375,10 @@ public struct RetouchSettings: Codable, Equatable, Sendable {
         self.dustDarkDetection = dustDarkDetection
         self.textProtectionStrength = textProtectionStrength
         self.inpaintRadius = inpaintRadius
+        self.defocusDustSensitivity = defocusDustSensitivity
+        self.enableHairTipTracking = enableHairTipTracking
+        self.autoIsolateOnOpen = autoIsolateOnOpen
+        self.tangentFilterEnabled = tangentFilterEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -335,6 +408,10 @@ public struct RetouchSettings: Codable, Equatable, Sendable {
         self.dustDarkDetection = try c.decodeIfPresent(Bool.self, forKey: .dustDarkDetection) ?? true
         self.textProtectionStrength = try c.decodeIfPresent(Float.self, forKey: .textProtectionStrength) ?? 0.75
         self.inpaintRadius = try c.decodeIfPresent(Float.self, forKey: .inpaintRadius) ?? 4.0
+        self.defocusDustSensitivity = try c.decodeIfPresent(Float.self, forKey: .defocusDustSensitivity) ?? 0.55
+        self.enableHairTipTracking = try c.decodeIfPresent(Bool.self, forKey: .enableHairTipTracking) ?? true
+        self.autoIsolateOnOpen = try c.decodeIfPresent(Bool.self, forKey: .autoIsolateOnOpen) ?? true
+        self.tangentFilterEnabled = try c.decodeIfPresent(Bool.self, forKey: .tangentFilterEnabled) ?? true
     }
 }
 
@@ -673,6 +750,208 @@ public struct DefectCandidate: Codable, Identifiable, Equatable, Sendable {
         self.semanticClass = try c.decodeIfPresent(SemanticCandidateClass.self, forKey: .semanticClass) ?? .unknown
         self.classifierScore = try c.decodeIfPresent(Float.self, forKey: .classifierScore)
         self.chromaContrast = try c.decodeIfPresent(Float.self, forKey: .chromaContrast) ?? 0
+    }
+}
+
+// MARK: - Defocus Map Summary & Non-Destructive Edit Recipe State
+
+/// Summary of local sharpness / out-of-focus blur estimation across a bounded ROI.
+public struct DefocusMapResult: Sendable, Equatable {
+    public let rect: PixelRect
+    /// Per-pixel estimated optical blur sigma in `[0.5, 10.0]` (`0.5` sharp .. `10.0` soft bokeh).
+    public let sigmaBlur: [Float]
+    /// Binary mask (`1` where `sigmaBlur >= 1.8` & inside non-silhouette interior, `0` otherwise).
+    public let isDefocusedMask: [UInt8]
+    public let medianSigma: Float
+    public let p90Sigma: Float
+    public let defocusedFraction: Float
+
+    public init(
+        rect: PixelRect,
+        sigmaBlur: [Float],
+        isDefocusedMask: [UInt8],
+        medianSigma: Float,
+        p90Sigma: Float,
+        defocusedFraction: Float
+    ) {
+        self.rect = rect
+        self.sigmaBlur = sigmaBlur
+        self.isDefocusedMask = isDefocusedMask
+        self.medianSigma = medianSigma
+        self.p90Sigma = p90Sigma
+        self.defocusedFraction = defocusedFraction
+    }
+
+    @inline(__always)
+    public func sigmaAt(globalX: Int, globalY: Int) -> Float {
+        guard rect.contains(x: globalX, y: globalY), !sigmaBlur.isEmpty else {
+            return medianSigma
+        }
+        let lx = globalX - rect.x
+        let ly = globalY - rect.y
+        let idx = ly * rect.width + lx
+        return idx >= 0 && idx < sigmaBlur.count ? sigmaBlur[idx] : medianSigma
+    }
+
+    /// Returns the local median/peak defocus blur sigma inside `queryRect` for `HaloRefiner` scaling.
+    public func localSigma(in queryRect: PixelRect) -> Float {
+        let overlap = rect.intersection(queryRect)
+        guard !overlap.isEmpty, !sigmaBlur.isEmpty else { return medianSigma }
+        var sum: Float = 0
+        var maxVal: Float = 0.5
+        var n = 0
+        for gy in overlap.y..<overlap.maxY {
+            let row = (gy - rect.y) * rect.width
+            for gx in overlap.x..<overlap.maxX {
+                let s = sigmaBlur[row + (gx - rect.x)]
+                sum += s
+                if s > maxVal { maxVal = s }
+                n += 1
+            }
+        }
+        guard n > 0 else { return medianSigma }
+        return 0.5 * (sum / Float(n)) + 0.5 * maxVal
+    }
+}
+
+/// Spatial triage override for a detected candidate so per-image accept/reject edits
+/// replay deterministically without storing full-resolution 16-bit buffers.
+public struct CandidateSpatialOverride: Codable, Equatable, Sendable {
+    public var candidateID: UUID?
+    public var bounds: PixelRect
+    public var type: DefectType
+    public var isEnabled: Bool
+    public var tier: ConfidenceTier?
+
+    public init(
+        candidateID: UUID? = nil,
+        bounds: PixelRect,
+        type: DefectType,
+        isEnabled: Bool,
+        tier: ConfidenceTier? = nil
+    ) {
+        self.candidateID = candidateID
+        self.bounds = bounds
+        self.type = type
+        self.isEnabled = isEnabled
+        self.tier = tier
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.candidateID = try c.decodeIfPresent(UUID.self, forKey: .candidateID)
+        self.bounds = try c.decode(PixelRect.self, forKey: .bounds)
+        self.type = try c.decode(DefectType.self, forKey: .type)
+        self.isEnabled = try c.decode(Bool.self, forKey: .isEnabled)
+        self.tier = try c.decodeIfPresent(ConfidenceTier.self, forKey: .tier)
+    }
+}
+
+/// Compact replayable manual stroke/spot/hair-trace record stored inside `ImageEditState`.
+public struct EditHistoryRecord: Codable, Equatable, Sendable {
+    public enum ActionKind: String, Codable, CaseIterable, Sendable {
+        case brush
+        case eraser
+        case spotHeal
+        case hairTrace
+    }
+
+    public var kind: ActionKind
+    public var xPoints: [Float]
+    public var yPoints: [Float]
+    public var radius: Float
+    public var snapRadius: Float
+    public var algorithm: RestorationAlgorithm?
+    public var maskExpansion: Int?
+    public var restorationIntensity: Float?
+    public var allowML: Bool?
+
+    public init(
+        kind: ActionKind,
+        xPoints: [Float],
+        yPoints: [Float],
+        radius: Float,
+        snapRadius: Float = 6.0,
+        algorithm: RestorationAlgorithm? = nil,
+        maskExpansion: Int? = nil,
+        restorationIntensity: Float? = nil,
+        allowML: Bool? = nil
+    ) {
+        self.kind = kind
+        self.xPoints = xPoints
+        self.yPoints = yPoints
+        self.radius = radius
+        self.snapRadius = snapRadius
+        self.algorithm = algorithm
+        self.maskExpansion = maskExpansion
+        self.restorationIntensity = restorationIntensity
+        self.allowML = allowML
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.kind = try c.decode(ActionKind.self, forKey: .kind)
+        self.xPoints = try c.decode([Float].self, forKey: .xPoints)
+        self.yPoints = try c.decode([Float].self, forKey: .yPoints)
+        self.radius = try c.decode(Float.self, forKey: .radius)
+        self.snapRadius = try c.decodeIfPresent(Float.self, forKey: .snapRadius) ?? 6.0
+        self.algorithm = try c.decodeIfPresent(RestorationAlgorithm.self, forKey: .algorithm)
+        self.maskExpansion = try c.decodeIfPresent(Int.self, forKey: .maskExpansion)
+        self.restorationIntensity = try c.decodeIfPresent(Float.self, forKey: .restorationIntensity)
+        self.allowML = try c.decodeIfPresent(Bool.self, forKey: .allowML)
+    }
+}
+
+/// Compact non-destructive per-image edit recipe so `RetouchSession` and `BatchQueueManager`
+/// can save, restore, and replay exact edits without holding extra 16-bit buffers in RAM.
+public struct ImageEditState: Codable, Equatable, Sendable {
+    public var profile: MaterialProfile
+    public var mode: ProcessingMode
+    public var settings: RetouchSettings
+    public var zones: [RetouchZone]
+    public var candidateOverrides: [CandidateSpatialOverride]
+    public var manualActions: [EditHistoryRecord]
+    public var maskExpansion: Int
+    public var restorationIntensity: Float
+    public var allowML: Bool
+    public var sampleDustSensitivityBoost: Float
+
+    public init(
+        profile: MaterialProfile = .autoMaterial,
+        mode: ProcessingMode = .automatic,
+        settings: RetouchSettings = MaterialProfile.autoMaterial.defaultSettings,
+        zones: [RetouchZone] = [],
+        candidateOverrides: [CandidateSpatialOverride] = [],
+        manualActions: [EditHistoryRecord] = [],
+        maskExpansion: Int = 0,
+        restorationIntensity: Float = 1.0,
+        allowML: Bool = false,
+        sampleDustSensitivityBoost: Float = 0.0
+    ) {
+        self.profile = profile
+        self.mode = mode
+        self.settings = settings
+        self.zones = zones
+        self.candidateOverrides = candidateOverrides
+        self.manualActions = manualActions
+        self.maskExpansion = max(0, maskExpansion)
+        self.restorationIntensity = min(max(restorationIntensity, 0.0), 1.0)
+        self.allowML = allowML
+        self.sampleDustSensitivityBoost = sampleDustSensitivityBoost
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.profile = try c.decodeIfPresent(MaterialProfile.self, forKey: .profile) ?? .autoMaterial
+        self.mode = try c.decodeIfPresent(ProcessingMode.self, forKey: .mode) ?? .automatic
+        self.settings = try c.decodeIfPresent(RetouchSettings.self, forKey: .settings) ?? self.profile.defaultSettings
+        self.zones = try c.decodeIfPresent([RetouchZone].self, forKey: .zones) ?? []
+        self.candidateOverrides = try c.decodeIfPresent([CandidateSpatialOverride].self, forKey: .candidateOverrides) ?? []
+        self.manualActions = try c.decodeIfPresent([EditHistoryRecord].self, forKey: .manualActions) ?? []
+        self.maskExpansion = max(0, try c.decodeIfPresent(Int.self, forKey: .maskExpansion) ?? 0)
+        self.restorationIntensity = min(max(try c.decodeIfPresent(Float.self, forKey: .restorationIntensity) ?? 1.0, 0.0), 1.0)
+        self.allowML = try c.decodeIfPresent(Bool.self, forKey: .allowML) ?? false
+        self.sampleDustSensitivityBoost = try c.decodeIfPresent(Float.self, forKey: .sampleDustSensitivityBoost) ?? 0.0
     }
 }
 

@@ -38,14 +38,14 @@ public struct DenseANEProbabilityMaps: Sendable {
     }
 }
 
-/// Core ML dense semantic dust/hair/protect segmentation wrapper targeting Apple Neural Engine.
+/// Core ML dense semantic dust/hair/protect segmentation wrapper targeting Apple Neural Engine (v2).
 ///
-/// Tensor contract:
+/// Tensor contract (`[v4-dustseg-spec]`):
 /// - Input `[1, 6, 512, 512]` (`Float16` or `Float32`):
-///   - `ch0..2`: R, G, B in `[0, 1]`
-///   - `ch3`: signed 2D local residual `clamp((luma - median15(luma)) * 4.0 + 0.5, 0, 1)`
-///   - `ch4`: signed 1D row residual `clamp((luma - rowMedian19(luma)) * 4.0 + 0.5, 0, 1)`
-///   - `ch5`: Sobel edge/gradient magnitude `clamp(sobel(luma), 0, 1)`
+///   - `ch0..2`: sRGB R, G, B clamped to `[0, 1]`
+///   - `ch3`: perceptual CIE L* 2D local residual `clamp((lStar - median15(lStar)) * 4.0 + 0.5, 0, 1)`
+///   - `ch4`: perceptual CIE L* 0°…180° structure-tensor tangent 1D median residual `clamp((lStar - tangentMedian19(lStar, tx, ty)) * 4.0 + 0.5, 0, 1)`
+///   - `ch5`: Sobel edge/gradient magnitude of CIE L* `clamp(sobel(lStar), 0, 1)`
 /// - Output `[1, 4, 512, 512]` (`Float16` or `Float32`):
 ///   - `ch0`: `brightDust` probability
 ///   - `ch1`: `darkDust` probability
@@ -297,18 +297,14 @@ public final class DustSegANEDetector: @unchecked Sendable {
         in buffer: ImageBuffer16,
         roiRect: PixelRect,
         zones: [RetouchZone] = [],
-        useZoneMasking: Bool = true
+        useZoneMasking: Bool = true,
+        precomputedLStar: [Float]? = nil
     ) throws -> DenseANEProbabilityMaps? {
         try Task.checkCancellation()
         guard let modelInfo = ensureModelLoaded() else { return nil }
 
         let clampedROI = roiRect.clamped(toWidth: buffer.width, height: buffer.height)
         guard !clampedROI.isEmpty else { return nil }
-
-        let startTime = CFAbsoluteTimeGetCurrent()
-        let w = clampedROI.width
-        let h = clampedROI.height
-        let area = w * h
 
         let imageSize = PixelSize(width: buffer.width, height: buffer.height)
         let effectiveZone = ZoneMaskCombiner.effectiveMask(
@@ -317,8 +313,117 @@ public final class DustSegANEDetector: @unchecked Sendable {
             zones: zones,
             useZoneMasking: useZoneMasking
         )
+        let roiRGB = buffer.extractFloat32ROI(rect: clampedROI)
+        return try predictMapsForROI(
+            roiRGB: roiRGB,
+            outputRect: clampedROI,
+            effectiveZone: effectiveZone,
+            modelInfo: modelInfo,
+            precomputedLStar: precomputedLStar
+        )
+    }
 
-        // Check if any pixel in ROI is active before extracting channels
+    /// Optional 2x zoomed sub-pass inside a bounded confirmed focus rect (`<= 512x512` -> `<= 1024x1024`)
+    /// so tiny `1..2 px` specks become `2..4 px` in `DustSegANE` without blowing latency or RAM.
+    public func predictZoomedSubPassMaps(
+        in buffer: ImageBuffer16,
+        focusRect: PixelRect,
+        zones: [RetouchZone] = [],
+        useZoneMasking: Bool = true
+    ) throws -> DenseANEProbabilityMaps? {
+        try Task.checkCancellation()
+        guard let modelInfo = ensureModelLoaded() else { return nil }
+
+        let clamped = focusRect.clamped(toWidth: buffer.width, height: buffer.height)
+        guard !clamped.isEmpty, clamped.width <= 512, clamped.height <= 512 else { return nil }
+
+        let imageSize = PixelSize(width: buffer.width, height: buffer.height)
+        let effectiveZone = ZoneMaskCombiner.effectiveMask(
+            for: clamped,
+            imageSize: imageSize,
+            zones: zones,
+            useZoneMasking: useZoneMasking
+        )
+        guard effectiveZone.contains(where: { $0 != 0 }) else { return nil }
+
+        let srcROI = buffer.extractFloat32ROI(rect: clamped)
+        let zw = clamped.width * 2
+        let zh = clamped.height * 2
+        let zRect = PixelRect(x: 0, y: 0, width: zw, height: zh)
+        let zRed = MorphologyEngine.upsampleBilinear(srcROI.red, srcWidth: clamped.width, srcHeight: clamped.height, dstWidth: zw, dstHeight: zh)
+        let zGreen = MorphologyEngine.upsampleBilinear(srcROI.green, srcWidth: clamped.width, srcHeight: clamped.height, dstWidth: zw, dstHeight: zh)
+        let zBlue = MorphologyEngine.upsampleBilinear(srcROI.blue, srcWidth: clamped.width, srcHeight: clamped.height, dstWidth: zw, dstHeight: zh)
+        let zROI = PlanarFloatROI(rect: zRect, red: zRed, green: zGreen, blue: zBlue)
+
+        var zZone = [UInt8](repeating: 0, count: zw * zh)
+        for y in 0..<clamped.height {
+            let sRow = y * clamped.width
+            let dRow0 = (2 * y) * zw
+            let dRow1 = (2 * y + 1) * zw
+            for x in 0..<clamped.width where effectiveZone[sRow + x] != 0 {
+                let x2 = 2 * x
+                zZone[dRow0 + x2] = 255
+                zZone[dRow0 + x2 + 1] = 255
+                zZone[dRow1 + x2] = 255
+                zZone[dRow1 + x2 + 1] = 255
+            }
+        }
+
+        guard let zoomed = try predictMapsForROI(
+            roiRGB: zROI,
+            outputRect: zRect,
+            effectiveZone: zZone,
+            modelInfo: modelInfo
+        ) else { return nil }
+
+        let area = clamped.area
+        var outB = [Float](repeating: 0, count: area)
+        var outD = [Float](repeating: 0, count: area)
+        var outH = [Float](repeating: 0, count: area)
+        var outP = [Float](repeating: 0, count: area)
+        for y in 0..<clamped.height {
+            let dRow = y * clamped.width
+            let z0 = (2 * y) * zw
+            let z1 = (2 * y + 1) * zw
+            for x in 0..<clamped.width {
+                let x2 = 2 * x
+                let i00 = z0 + x2
+                let i01 = i00 + 1
+                let i10 = z1 + x2
+                let i11 = i10 + 1
+                let dIdx = dRow + x
+                outB[dIdx] = max(max(zoomed.brightDust[i00], zoomed.brightDust[i01]), max(zoomed.brightDust[i10], zoomed.brightDust[i11]))
+                outD[dIdx] = max(max(zoomed.darkDust[i00], zoomed.darkDust[i01]), max(zoomed.darkDust[i10], zoomed.darkDust[i11]))
+                outH[dIdx] = max(max(zoomed.hair[i00], zoomed.hair[i01]), max(zoomed.hair[i10], zoomed.hair[i11]))
+                outP[dIdx] = 0.25 * (zoomed.protect[i00] + zoomed.protect[i01] + zoomed.protect[i10] + zoomed.protect[i11])
+            }
+        }
+
+        return DenseANEProbabilityMaps(
+            rect: clamped,
+            brightDust: outB,
+            darkDust: outD,
+            hair: outH,
+            protect: outP,
+            tileCount: zoomed.tileCount,
+            skippedTileCount: zoomed.skippedTileCount,
+            elapsedMs: zoomed.elapsedMs,
+            modelStatus: zoomed.modelStatus
+        )
+    }
+
+    private func predictMapsForROI(
+        roiRGB: PlanarFloatROI,
+        outputRect: PixelRect,
+        effectiveZone: [UInt8],
+        modelInfo: LoadedModelInfo,
+        precomputedLStar: [Float]? = nil
+    ) throws -> DenseANEProbabilityMaps? {
+        let startTime = CFAbsoluteTimeGetCurrent()
+        let w = outputRect.width
+        let h = outputRect.height
+        let area = w * h
+
         var anyActive = false
         for v in effectiveZone where v != 0 {
             anyActive = true
@@ -326,7 +431,7 @@ public final class DustSegANEDetector: @unchecked Sendable {
         }
         guard anyActive else {
             return DenseANEProbabilityMaps(
-                rect: clampedROI,
+                rect: outputRect,
                 brightDust: [Float](repeating: 0, count: area),
                 darkDust: [Float](repeating: 0, count: area),
                 hair: [Float](repeating: 0, count: area),
@@ -338,8 +443,7 @@ public final class DustSegANEDetector: @unchecked Sendable {
             )
         }
 
-        let roiRGB = buffer.extractFloat32ROI(rect: clampedROI)
-        let features = buildSixChannelFeatures(roi: roiRGB)
+        let features = buildSixChannelFeatures(roi: roiRGB, precomputedLStar: precomputedLStar)
 
         let tileOriginsX = computeTileOrigins(length: w, tileSize: Self.tileSize, stride: Self.tileStride)
         let tileOriginsY = computeTileOrigins(length: h, tileSize: Self.tileSize, stride: Self.tileStride)
@@ -443,7 +547,7 @@ public final class DustSegANEDetector: @unchecked Sendable {
 
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
         return DenseANEProbabilityMaps(
-            rect: clampedROI,
+            rect: outputRect,
             brightDust: accumBright,
             darkDust: accumDark,
             hair: accumHair,
@@ -824,94 +928,54 @@ public final class DustSegANEDetector: @unchecked Sendable {
         let ch5Sobel: [Float]
     }
 
-    private func buildSixChannelFeatures(roi: PlanarFloatROI) -> SixChannelFeatures {
+    private func buildSixChannelFeatures(roi: PlanarFloatROI, precomputedLStar: [Float]? = nil) -> SixChannelFeatures {
         let w = roi.rect.width
         let h = roi.rect.height
         let count = w * h
 
-        let luma = MorphologyEngine.extractLuminance(from: roi)
-        let med15 = SpecializedDetectors.median2D12Bit(luma, width: w, height: h, radius: 7)
-        let rowMed19 = rowMedian1D(luma, width: w, height: h, halfWindow: 9)
-        let sobel = sobelMagnitude(luma, width: w, height: h)
+        // [v4-dustseg-spec] Exact CIE L* + 15x15 2D median + 0..180 deg tangent 1D median + Sobel magnitude
+        let lStar: [Float]
+        if let pre = precomputedLStar, pre.count == count {
+            lStar = pre
+        } else {
+            lStar = LocalTangentField.computeCIELStar(roi: roi)
+        }
+        let med15 = SpecializedDetectors.median2D12Bit(lStar, width: w, height: h, radius: 7)
+        let tangentField = LocalTangentField.computeForDustSegANE(lStar: lStar, width: w, height: h)
+        let tangentMed19 = LocalTangentField.tangent1DMedian(
+            values: lStar,
+            tx: tangentField.tx,
+            ty: tangentField.ty,
+            width: w,
+            height: h,
+            halfWindow: 9
+        )
 
+        var ch0 = [Float](repeating: 0, count: count)
+        var ch1 = [Float](repeating: 0, count: count)
+        var ch2 = [Float](repeating: 0, count: count)
         var res2D = [Float](repeating: 0.5, count: count)
         var res1D = [Float](repeating: 0.5, count: count)
         var edgeMag = [Float](repeating: 0, count: count)
 
         for i in 0..<count {
-            let l = luma[i]
+            ch0[i] = min(max(roi.red[i], 0.0), 1.0)
+            ch1[i] = min(max(roi.green[i], 0.0), 1.0)
+            ch2[i] = min(max(roi.blue[i], 0.0), 1.0)
+            let l = lStar[i]
             res2D[i] = min(max((l - med15[i]) * 4.0 + 0.5, 0.0), 1.0)
-            res1D[i] = min(max((l - rowMed19[i]) * 4.0 + 0.5, 0.0), 1.0)
-            edgeMag[i] = min(max(sobel[i], 0.0), 1.0)
+            res1D[i] = min(max((l - tangentMed19[i]) * 4.0 + 0.5, 0.0), 1.0)
+            edgeMag[i] = min(max(tangentField.sobelGradMag[i], 0.0), 1.0)
         }
 
         return SixChannelFeatures(
-            ch0R: roi.red,
-            ch1G: roi.green,
-            ch2B: roi.blue,
+            ch0R: ch0,
+            ch1G: ch1,
+            ch2B: ch2,
             ch3Residual2D: res2D,
             ch4Residual1D: res1D,
             ch5Sobel: edgeMag
         )
-    }
-
-    private func rowMedian1D(_ luma: [Float], width: Int, height: Int, halfWindow: Int) -> [Float] {
-        let count = width * height
-        var out = [Float](repeating: 0, count: count)
-        let winLen = 2 * halfWindow + 1
-        var win = [Float](repeating: 0, count: winLen)
-
-        for y in 0..<height {
-            let row = y * width
-            for x in 0..<width {
-                for k in -halfWindow...halfWindow {
-                    let sx = min(max(x + k, 0), width - 1)
-                    win[k + halfWindow] = luma[row + sx]
-                }
-                var i = 1
-                while i < winLen {
-                    let key = win[i]
-                    var j = i - 1
-                    while j >= 0 && win[j] > key {
-                        win[j + 1] = win[j]
-                        j -= 1
-                    }
-                    win[j + 1] = key
-                    i += 1
-                }
-                out[row + x] = win[halfWindow]
-            }
-        }
-        return out
-    }
-
-    private func sobelMagnitude(_ luma: [Float], width: Int, height: Int) -> [Float] {
-        let count = width * height
-        var mag = [Float](repeating: 0, count: count)
-        guard width >= 3, height >= 3 else { return mag }
-
-        luma.withUnsafeBufferPointer { lPtr in
-            mag.withUnsafeMutableBufferPointer { mPtr in
-                guard let l = lPtr.baseAddress, let m = mPtr.baseAddress else { return }
-                for y in 0..<height {
-                    let ym = max(0, y - 1) * width
-                    let yc = y * width
-                    let yp = min(height - 1, y + 1) * width
-                    for x in 0..<width {
-                        let xm = max(0, x - 1)
-                        let xp = min(width - 1, x + 1)
-                        let gx = ((l[ym + xp] - l[ym + xm])
-                            + 2.0 * (l[yc + xp] - l[yc + xm])
-                            + (l[yp + xp] - l[yp + xm])) * 0.25
-                        let gy = ((l[yp + xm] - l[ym + xm])
-                            + 2.0 * (l[yp + x] - l[ym + x])
-                            + (l[yp + xp] - l[ym + xp])) * 0.25
-                        m[yc + x] = hypotf(gx, gy)
-                    }
-                }
-            }
-        }
-        return mag
     }
 
     private func computeTileOrigins(length: Int, tileSize: Int, stride: Int) -> [Int] {

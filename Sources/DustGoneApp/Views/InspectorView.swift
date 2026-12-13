@@ -38,7 +38,6 @@ public struct InspectorView: View {
             }
             .padding(14)
         }
-        .background(.regularMaterial)
         .accessibilityIdentifier("inspector.root")
     }
 
@@ -103,6 +102,32 @@ public struct InspectorView: View {
                 .accessibilityLabel(L("backend.label"))
                 .accessibilityValue(localizedBackendName(viewModel.settings.detectorBackend))
                 .accessibilityIdentifier("inspector.backend_picker")
+            }
+
+            HStack(spacing: 6) {
+                Button {
+                    viewModel.copyCurrentEditSettings()
+                } label: {
+                    Label(L("action.copy_settings"), systemImage: "doc.on.doc")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(viewModel.session == nil)
+                .help("\(L("action.copy_settings")) (⇧⌘C)")
+                .accessibilityIdentifier("inspector.copy_settings_button")
+
+                Button {
+                    viewModel.presentCopyApplySheet()
+                } label: {
+                    Label(L("action.apply_settings"), systemImage: "doc.on.clipboard")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(viewModel.galleryItems.isEmpty)
+                .help("\(L("action.apply_settings")) (⇧⌘V)")
+                .accessibilityIdentifier("inspector.apply_settings_button")
             }
         }
     }
@@ -173,6 +198,16 @@ public struct InspectorView: View {
                     .accessibilityLabel(L("zones.show_overlay"))
                     .accessibilityIdentifier("inspector.show_zone_overlay_toggle")
             }
+
+            Toggle(L("zones.auto_isolate_on_open"), isOn: Binding(
+                get: { viewModel.settings.autoIsolateOnOpen },
+                set: { viewModel.setAutoIsolateOnOpen($0) }
+            ))
+            .toggleStyle(.checkbox)
+            .font(.caption)
+            .accessibilityLabel(L("zones.auto_isolate_on_open"))
+            .accessibilityHint(L("a11y.auto_isolate_on_open.hint"))
+            .accessibilityIdentifier("inspector.auto_isolate_on_open_toggle")
 
             if viewModel.activeTool == .autoMaskBrush || viewModel.activeTool == .protectBrush {
                 VStack(alignment: .leading, spacing: 6) {
@@ -356,6 +391,19 @@ public struct InspectorView: View {
                 range: 0.10...1.00,
                 step: 0.01,
                 identifier: "inspector.sensitivity_slider"
+            )
+
+            sliderRow(
+                title: L("control.defocus_dust"),
+                valueText: "\(Int((viewModel.settings.defocusDustSensitivity * 100).rounded()))%",
+                value: Binding(
+                    get: { Double(viewModel.settings.defocusDustSensitivity) },
+                    set: { viewModel.setDefocusDustSensitivity(Float($0)) }
+                ),
+                range: 0.0...1.0,
+                step: 0.02,
+                identifier: "inspector.defocus_dust_slider",
+                hint: L("a11y.defocus_dust.hint")
             )
 
             sliderRow(
@@ -600,6 +648,15 @@ public struct InspectorView: View {
                     step: 0.05,
                     identifier: "inspector.hair_sensitivity_slider"
                 )
+
+                Toggle(L("control.hair_tip_tracking"), isOn: Binding(
+                    get: { viewModel.settings.enableHairTipTracking },
+                    set: { viewModel.setEnableHairTipTracking($0) }
+                ))
+                .font(.caption)
+                .accessibilityLabel(L("control.hair_tip_tracking"))
+                .accessibilityHint(L("a11y.hair_tip_tracking.hint"))
+                .accessibilityIdentifier("inspector.hair_tip_tracking_toggle")
 
                 Stepper(
                     "\(L("control.mask_expansion")): \(viewModel.maskExpansion) px",

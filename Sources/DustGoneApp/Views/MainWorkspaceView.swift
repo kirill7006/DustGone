@@ -1,3 +1,4 @@
+import AppKit
 import DustGoneCore
 import SwiftUI
 import UniformTypeIdentifiers
@@ -15,20 +16,22 @@ public struct MainWorkspaceView: View {
         let _ = viewModel.localeRefreshToken
         NavigationSplitView(columnVisibility: $columnVisibility) {
             sidebarGallery
-                .navigationSplitViewColumnWidth(min: 210, ideal: 245, max: 300)
-        } content: {
-            centerCanvasStage
-                .navigationSplitViewColumnWidth(min: 480, ideal: 760, max: .infinity)
+                .navigationSplitViewColumnWidth(min: 215, ideal: 250, max: 305)
         } detail: {
-            InspectorView(viewModel: viewModel)
-                .navigationSplitViewColumnWidth(min: 270, ideal: 310, max: 370)
+            centerCanvasStage
         }
         .navigationSplitViewStyle(.balanced)
+        .navigationTitle(viewModel.navigationTitleText)
+        .navigationSubtitle(viewModel.navigationSubtitleText)
+        .inspector(isPresented: $viewModel.isInspectorPresented) {
+            InspectorView(viewModel: viewModel)
+                .inspectorColumnWidth(min: 280, ideal: 315, max: 370)
+        }
         .toolbar {
             workspaceToolbar
         }
-        .sheet(isPresented: $viewModel.isBatchSheetPresented) {
-            BatchSheetView(viewModel: viewModel)
+        .sheet(isPresented: $viewModel.isCopyApplySheetPresented) {
+            CopyApplySheetView(viewModel: viewModel)
         }
         .alert(
             L("error.title"),
@@ -46,21 +49,40 @@ public struct MainWorkspaceView: View {
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDrop(providers: providers)
         }
-        .background(hiddenShortcutButtons)
+        .background(
+            WindowKeyMonitorView(viewModel: viewModel)
+                .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        )
     }
 
     // MARK: - Left Sidebar Gallery
 
     private var sidebarGallery: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text(L("sidebar.title"))
-                    .font(.headline)
-                Spacer()
+            VStack(spacing: 8) {
+                HStack {
+                    Text(L("sidebar.title"))
+                        .font(.headline)
+                    Spacer()
+                    if !viewModel.galleryItems.isEmpty {
+                        Text(LF("sidebar.items_count", viewModel.galleryItems.count))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
                 if !viewModel.galleryItems.isEmpty {
-                    Text(LF("sidebar.items_count", viewModel.galleryItems.count))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Picker("", selection: $viewModel.galleryFilter) {
+                        ForEach(GalleryFilter.allCases) { f in
+                            Text(f.localizedTitle).tag(f)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .accessibilityIdentifier("sidebar.filter_picker")
                 }
             }
             .padding(.horizontal, 12)
@@ -84,24 +106,47 @@ public struct MainWorkspaceView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List(selection: Binding(
-                    get: { viewModel.activeItemID },
-                    set: { newID in
-                        if let newID { viewModel.selectGalleryItem(id: newID) }
+                    get: { viewModel.selectedGalleryIDs },
+                    set: { newSet in
+                        let previous = viewModel.selectedGalleryIDs
+                        viewModel.selectedGalleryIDs = newSet
+                        viewModel.syncBatchSelectionFlags()
+                        if newSet.count == 1, let single = newSet.first {
+                            viewModel.selectGalleryItem(id: single)
+                        } else if let added = newSet.subtracting(previous).first, newSet.count <= 2 {
+                            // Keep active image or open newly clicked item when extending single selection
+                            if previous.isEmpty {
+                                viewModel.selectGalleryItem(id: added)
+                            }
+                        }
                     }
                 )) {
-                    ForEach(viewModel.galleryItems) { item in
+                    ForEach(viewModel.filteredGalleryItems) { item in
                         galleryRow(item)
                             .tag(item.id)
                             .contextMenu {
+                                Button {
+                                    viewModel.selectGalleryItem(id: item.id)
+                                } label: {
+                                    Label(L("sidebar.open_item"), systemImage: "photo")
+                                }
+                                Button {
+                                    viewModel.copyCurrentEditSettings()
+                                } label: {
+                                    Label(L("action.copy_settings"), systemImage: "doc.on.doc")
+                                }
+                                .disabled(viewModel.session == nil)
+                                Divider()
                                 Button(role: .destructive) {
                                     viewModel.removeGalleryItem(id: item.id)
                                 } label: {
-                                    Label("Remove", systemImage: "trash")
+                                    Label(L("sidebar.remove_item"), systemImage: "trash")
                                 }
                             }
                     }
                 }
                 .listStyle(.sidebar)
+                .accessibilityIdentifier("sidebar.gallery_list")
             }
 
             Divider()
@@ -131,7 +176,8 @@ public struct MainWorkspaceView: View {
     }
 
     private func galleryRow(_ item: GalleryItem) -> some View {
-        HStack(spacing: 10) {
+        let isActive = (item.id == viewModel.activeItemID)
+        return HStack(spacing: 10) {
             ZStack {
                 RoundedRectangle(cornerRadius: 5)
                     .fill(Color.secondary.opacity(0.12))
@@ -148,10 +194,14 @@ public struct MainWorkspaceView: View {
             }
             .frame(width: 44, height: 44)
             .clipShape(RoundedRectangle(cornerRadius: 5))
+            .overlay(
+                RoundedRectangle(cornerRadius: 5)
+                    .strokeBorder(isActive ? Color.accentColor : Color.clear, lineWidth: 2)
+            )
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(item.fileName)
-                    .font(.callout.weight(.medium))
+                    .font(.callout.weight(isActive ? .semibold : .medium))
                     .lineLimit(1)
                     .truncationMode(.middle)
 
@@ -159,13 +209,24 @@ public struct MainWorkspaceView: View {
                     if let depth = item.bitDepth {
                         Text(LF("sidebar.bit_depth_badge", depth))
                             .font(.caption2.monospacedDigit().weight(.medium))
-                            .padding(.horizontal, 6)
+                            .padding(.horizontal, 5)
                             .padding(.vertical, 1)
                             .background(Color.primary.opacity(0.10))
                             .foregroundStyle(.primary)
                             .clipShape(Capsule())
                     }
-                    if let applied = item.appliedCount {
+                    if item.hasEdits {
+                        Text(L("sidebar.badge.edited"))
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.accentColor.opacity(0.16))
+                            .foregroundStyle(Color.accentColor)
+                            .clipShape(Capsule())
+                    }
+                    if let exportStatus = item.exportStatus {
+                        galleryExportBadge(exportStatus)
+                    } else if let applied = item.appliedCount {
                         Text(LF("sidebar.defects_badge", applied))
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
@@ -176,12 +237,32 @@ public struct MainWorkspaceView: View {
         .padding(.vertical, 2)
     }
 
+    @ViewBuilder
+    private func galleryExportBadge(_ status: BatchItemStatus) -> some View {
+        let (title, color): (String, Color) = {
+            switch status {
+            case .pending: return (L("sidebar.badge.queued"), .secondary)
+            case .processing: return (L("sidebar.badge.exporting"), .blue)
+            case .completed: return (L("sidebar.badge.done"), .green)
+            case .failed: return (L("batch.status.failed"), .red)
+            case .cancelled: return (L("batch.status.cancelled"), .orange)
+            }
+        }()
+        Text(title)
+            .font(.caption2.weight(.medium))
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(color.opacity(0.16))
+            .foregroundStyle(color)
+            .clipShape(Capsule())
+    }
+
     // MARK: - Center Canvas Stage
 
     private var centerCanvasStage: some View {
         VStack(spacing: 0) {
             if viewModel.activeItem != nil {
-                canvasToolStrip
+                studioToolStrip
                 Divider()
             }
 
@@ -189,9 +270,29 @@ public struct MainWorkspaceView: View {
                 if viewModel.activeItem != nil {
                     PhotoCanvasNSView(viewModel: viewModel)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipped()
                         .accessibilityIdentifier("canvas.viewport")
                 } else {
                     emptyCanvasState
+                }
+
+                if viewModel.isSpotCheckEnabled && viewModel.activeItem != nil {
+                    VStack {
+                        HStack {
+                            Label(L("spot_check.banner"), systemImage: "eye.trianglebadge.exclamationmark")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(.regularMaterial, in: Capsule())
+                                .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.55), lineWidth: 1))
+                                .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+                                .padding(12)
+                                .accessibilityIdentifier("canvas.spot_check_banner")
+                            Spacer()
+                        }
+                        Spacer()
+                    }
+                    .allowsHitTesting(false)
                 }
 
                 if viewModel.mode == .semiAutomatic && !viewModel.uncertainCandidates.isEmpty {
@@ -208,129 +309,178 @@ public struct MainWorkspaceView: View {
                         .allowsHitTesting(false)
                 }
             }
+            .clipped()
+
+            if viewModel.isExportQueuePresented {
+                Divider()
+                ExportQueuePanelView(viewModel: viewModel)
+                    .frame(height: 290)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
 
             Divider()
             bottomStatusBar
         }
     }
 
-    private var canvasToolStrip: some View {
-        HStack(spacing: 12) {
-            // Manual, Zone & Inspect Tools
-            HStack(spacing: 2) {
-                ForEach(WorkspaceTool.allCases) { tool in
-                    let isSAM2Unavailable = (tool == .sam2Click && !viewModel.isSAM2Available)
-                    let helpText: String = isSAM2Unavailable
-                        ? L("tool.sam2_not_installed_tip")
-                        : "\(tool.localizedTitle) (\(tool.shortcutHint))"
-                    Button {
-                        viewModel.activeTool = tool
-                        if isSAM2Unavailable {
-                            viewModel.statusMessage = L("status.sam2_not_installed")
+    private var studioToolStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                // Canvas & Zone Tools
+                HStack(spacing: 2) {
+                    ForEach(WorkspaceTool.allCases) { tool in
+                        let isSAM2Unavailable = (tool == .sam2Click && !viewModel.isSAM2Available)
+                        let helpText: String = isSAM2Unavailable
+                            ? L("tool.sam2_not_installed_tip")
+                            : "\(tool.localizedTitle) (\(tool.shortcutHint))"
+                        Button {
+                            viewModel.activeTool = tool
+                            if isSAM2Unavailable {
+                                viewModel.statusMessage = L("status.sam2_not_installed")
+                            }
+                        } label: {
+                            Image(systemName: tool.systemImage)
+                                .frame(width: 24, height: 22)
+                                .opacity(isSAM2Unavailable ? 0.52 : 1.0)
                         }
+                        .buttonStyle(.borderless)
+                        .padding(.horizontal, 3)
+                        .padding(.vertical, 3)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(viewModel.activeTool == tool ? Color.accentColor.opacity(0.22) : Color.clear)
+                        )
+                        .foregroundStyle(viewModel.activeTool == tool ? Color.accentColor : Color.primary)
+                        .help(helpText)
+                        .accessibilityLabel(tool.localizedTitle)
+                        .accessibilityHint(isSAM2Unavailable ? L("status.sam2_not_installed") : "")
+                        .accessibilityIdentifier("tool.\(tool.rawValue)")
+                    }
+
+                    Divider()
+                        .frame(height: 16)
+                        .padding(.horizontal, 2)
+
+                    // Spot Check (H) inside studio tool strip as well
+                    Button {
+                        viewModel.toggleSpotCheck()
                     } label: {
-                        Image(systemName: tool.systemImage)
+                        Image(systemName: "eye.trianglebadge.exclamationmark")
                             .frame(width: 24, height: 22)
-                            .opacity(isSAM2Unavailable ? 0.52 : 1.0)
                     }
                     .buttonStyle(.borderless)
                     .padding(.horizontal, 3)
                     .padding(.vertical, 3)
                     .background(
                         RoundedRectangle(cornerRadius: 6)
-                            .fill(viewModel.activeTool == tool ? Color.accentColor.opacity(0.22) : Color.clear)
+                            .fill(viewModel.isSpotCheckEnabled ? Color.orange.opacity(0.22) : Color.clear)
                     )
-                    .foregroundStyle(viewModel.activeTool == tool ? Color.accentColor : Color.primary)
-                    .help(helpText)
-                    .accessibilityLabel(tool.localizedTitle)
-                    .accessibilityHint(isSAM2Unavailable ? L("status.sam2_not_installed") : "")
-                    .accessibilityIdentifier("tool.\(tool.rawValue)")
+                    .foregroundStyle(viewModel.isSpotCheckEnabled ? Color.orange : Color.primary)
+                    .help("\(L("tool.spot_check")) (H)")
+                    .accessibilityLabel(L("tool.spot_check"))
+                    .accessibilityIdentifier("tool.spot_check")
+
+                    Button {
+                        viewModel.showZoneOverlay.toggle()
+                    } label: {
+                        Image(systemName: viewModel.showZoneOverlay ? "eye" : "eye.slash")
+                            .frame(width: 24, height: 22)
+                    }
+                    .buttonStyle(.borderless)
+                    .padding(.horizontal, 3)
+                    .padding(.vertical, 3)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(viewModel.showZoneOverlay && !viewModel.zones.isEmpty ? Color.teal.opacity(0.20) : Color.clear)
+                    )
+                    .foregroundStyle(viewModel.showZoneOverlay && !viewModel.zones.isEmpty ? Color.teal : Color.primary)
+                    .help(L("zones.show_overlay"))
+                    .accessibilityLabel(L("zones.show_overlay"))
+                    .accessibilityIdentifier("canvas.toggle_zone_overlay")
+                }
+                .padding(3)
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+
+                Divider()
+                    .frame(height: 18)
+
+                // Studio Zone & Edit Actions (moved out of titlebar toolbar per macOS HIG)
+                HStack(spacing: 6) {
+                    Button {
+                        viewModel.selectSubjectAuto()
+                    } label: {
+                        Label(L("zones.select_subject"), systemImage: "person.crop.rectangle")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(viewModel.session == nil || viewModel.isBusy)
+                    .accessibilityIdentifier("studio.select_subject_button")
+
+                    Button {
+                        viewModel.autoDetectMaterialZones()
+                    } label: {
+                        Label(L("zones.auto_material"), systemImage: "rectangle.3.group")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(viewModel.session == nil || viewModel.isBusy)
+                    .accessibilityIdentifier("studio.auto_zones_button")
                 }
 
                 Divider()
-                    .frame(height: 16)
-                    .padding(.horizontal, 2)
+                    .frame(height: 18)
 
-                Button {
-                    viewModel.showZoneOverlay.toggle()
-                } label: {
-                    Image(systemName: viewModel.showZoneOverlay ? "eye" : "eye.slash")
-                        .frame(width: 24, height: 22)
+                HStack(spacing: 4) {
+                    Button {
+                        viewModel.undo()
+                    } label: {
+                        Image(systemName: "arrow.uturn.backward")
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(!viewModel.canUndo || viewModel.isBusy)
+                    .help("\(L("menu.undo")) (⌘Z)")
+                    .accessibilityLabel(L("menu.undo"))
+                    .accessibilityIdentifier("studio.undo_button")
+
+                    Button {
+                        viewModel.redo()
+                    } label: {
+                        Image(systemName: "arrow.uturn.forward")
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(!viewModel.canRedo || viewModel.isBusy)
+                    .help("\(L("menu.redo")) (⇧⌘Z)")
+                    .accessibilityLabel(L("menu.redo"))
+                    .accessibilityIdentifier("studio.redo_button")
+
+                    Button {
+                        viewModel.resetToOriginal()
+                    } label: {
+                        Image(systemName: "arrow.counterclockwise")
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(viewModel.session == nil || viewModel.isBusy)
+                    .help("\(L("menu.reset")) (⌘R)")
+                    .accessibilityLabel(L("action.reset"))
+                    .accessibilityIdentifier("studio.reset_button")
+
+                    Button {
+                        viewModel.rerunAutoClean()
+                    } label: {
+                        Label(L("action.clean"), systemImage: "wand.and.rays")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(viewModel.session == nil || viewModel.isBusy)
+                    .help(L("menu.rerun_clean"))
+                    .accessibilityIdentifier("studio.clean_button")
                 }
-                .buttonStyle(.borderless)
-                .padding(.horizontal, 3)
-                .padding(.vertical, 3)
-                .background(
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(viewModel.showZoneOverlay && !viewModel.zones.isEmpty ? Color.teal.opacity(0.20) : Color.clear)
-                )
-                .foregroundStyle(viewModel.showZoneOverlay && !viewModel.zones.isEmpty ? Color.teal : Color.primary)
-                .help(L("zones.show_overlay"))
-                .accessibilityLabel(L("zones.show_overlay"))
-                .accessibilityIdentifier("canvas.toggle_zone_overlay")
             }
-            .padding(3)
-            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-
-            Spacer()
-
-            // 4 View Modes
-            Picker("", selection: $viewModel.viewMode) {
-                ForEach(CanvasViewMode.allCases) { mode in
-                    Text(mode.localizedTitle).tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .id("view_mode_\(viewModel.localeRefreshToken)")
-            .frame(maxWidth: 320)
-            .accessibilityLabel("View Mode")
-            .accessibilityIdentifier("canvas.view_mode_picker")
-
-            Spacer()
-
-            // Zoom Controls
-            HStack(spacing: 6) {
-                Button {
-                    let next = max(0.1, viewModel.effectiveZoom / 1.5)
-                    viewModel.setZoom(next)
-                } label: {
-                    Image(systemName: "minus.magnifyingglass")
-                }
-                .buttonStyle(.borderless)
-                .accessibilityLabel("Zoom Out")
-
-                Menu {
-                    Button(L("menu.zoom_fit")) { viewModel.setZoomToFit() }
-                    Divider()
-                    Button("50%") { viewModel.setZoom(0.5) }
-                    Button("100%") { viewModel.setZoom(1.0) }
-                    Button("200%") { viewModel.setZoom(2.0) }
-                    Button("400%") { viewModel.setZoom(4.0) }
-                    Button("800%") { viewModel.setZoom(8.0) }
-                    Divider()
-                    Toggle(L("zoom.pixel_grid"), isOn: $viewModel.showPixelGridAtHighZoom)
-                } label: {
-                    Text(viewModel.zoomPercentageText)
-                        .font(.caption.monospacedDigit())
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .accessibilityIdentifier("canvas.zoom_menu")
-
-                Button {
-                    let next = min(8.0, viewModel.effectiveZoom * 1.5)
-                    viewModel.setZoom(next)
-                } label: {
-                    Image(systemName: "plus.magnifyingglass")
-                }
-                .buttonStyle(.borderless)
-                .accessibilityLabel("Zoom In")
-            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
         .background(.bar)
+        .accessibilityIdentifier("studio.tool_strip")
     }
 
     private var emptyCanvasState: some View {
@@ -405,7 +555,7 @@ public struct MainWorkspaceView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .help(L("review.previous"))
+            .help("\(L("review.previous")) (⇧N)")
             .accessibilityLabel(L("review.previous"))
 
             Button {
@@ -415,23 +565,27 @@ public struct MainWorkspaceView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .help(L("review.next"))
+            .help("\(L("review.next")) (N)")
             .accessibilityLabel(L("review.next"))
 
             if let current {
                 Button(L("review.approve")) {
-                    viewModel.approveCandidate(id: current.id)
+                    viewModel.selectedCandidateID = current.id
+                    viewModel.triageSelectedUncertainAndAdvance(approved: true)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.green)
                 .controlSize(.small)
+                .help("\(L("review.approve")) (Return)")
                 .accessibilityIdentifier("review.approve_current")
 
                 Button(L("review.reject")) {
-                    viewModel.rejectCandidate(id: current.id)
+                    viewModel.selectedCandidateID = current.id
+                    viewModel.triageSelectedUncertainAndAdvance(approved: false)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .help("\(L("review.reject")) (Delete)")
                 .accessibilityIdentifier("review.reject_current")
             }
 
@@ -615,73 +769,75 @@ public struct MainWorkspaceView: View {
         .frame(width: 340)
     }
 
-    // MARK: - Window Toolbar
+    // MARK: - Apple macOS HIG Window Toolbar
 
     @ToolbarContentBuilder
     private var workspaceToolbar: some ToolbarContent {
+        ToolbarItemGroup(placement: .principal) {
+            Picker("", selection: $viewModel.viewMode) {
+                ForEach(CanvasViewMode.allCases) { mode in
+                    Text(mode.localizedTitle).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .id("view_mode_\(viewModel.localeRefreshToken)")
+            .frame(minWidth: 260, maxWidth: 320)
+            .disabled(viewModel.activeItem == nil)
+            .accessibilityLabel("View Mode")
+            .accessibilityIdentifier("canvas.view_mode_picker")
+
+            Toggle(isOn: Binding(
+                get: { viewModel.isSpotCheckEnabled },
+                set: { _ in viewModel.toggleSpotCheck() }
+            )) {
+                Label(L("tool.spot_check"), systemImage: "eye.trianglebadge.exclamationmark")
+            }
+            .toggleStyle(.button)
+            .disabled(viewModel.session == nil)
+            .help("\(L("tool.spot_check")) (H)")
+            .accessibilityLabel(L("tool.spot_check"))
+            .accessibilityIdentifier("toolbar.spot_check_button")
+        }
+
         ToolbarItemGroup(placement: .primaryAction) {
-            Button {
-                viewModel.selectSubjectAuto()
-            } label: {
-                Label(L("zones.select_subject"), systemImage: "person.crop.rectangle")
-            }
-            .disabled(viewModel.session == nil || viewModel.isBusy)
-            .help(L("zones.select_subject"))
-            .accessibilityIdentifier("toolbar.select_subject_button")
+            HStack(spacing: 2) {
+                Button {
+                    let next = max(0.1, viewModel.effectiveZoom / 1.5)
+                    viewModel.setZoom(next)
+                } label: {
+                    Label("Zoom Out", systemImage: "minus.magnifyingglass")
+                }
+                .disabled(viewModel.session == nil)
+                .accessibilityIdentifier("toolbar.zoom_out_button")
 
-            Button {
-                viewModel.autoDetectMaterialZones()
-            } label: {
-                Label(L("zones.auto_material"), systemImage: "rectangle.3.group")
-            }
-            .disabled(viewModel.session == nil || viewModel.isBusy)
-            .help(L("zones.auto_material"))
-            .accessibilityIdentifier("toolbar.auto_zones_button")
+                Menu {
+                    Button(L("menu.zoom_fit")) { viewModel.setZoomToFit() }
+                    Divider()
+                    Button("50%") { viewModel.setZoom(0.5) }
+                    Button("100%") { viewModel.setZoom(1.0) }
+                    Button("200%") { viewModel.setZoom(2.0) }
+                    Button("400%") { viewModel.setZoom(4.0) }
+                    Button("800%") { viewModel.setZoom(8.0) }
+                    Divider()
+                    Toggle(L("zoom.pixel_grid"), isOn: $viewModel.showPixelGridAtHighZoom)
+                } label: {
+                    Text(viewModel.zoomPercentageText)
+                        .font(.caption.monospacedDigit())
+                        .frame(minWidth: 54)
+                }
+                .disabled(viewModel.session == nil)
+                .accessibilityIdentifier("canvas.zoom_menu")
 
-            Button {
-                viewModel.undo()
-            } label: {
-                Label(L("menu.undo"), systemImage: "arrow.uturn.backward")
+                Button {
+                    let next = min(8.0, viewModel.effectiveZoom * 1.5)
+                    viewModel.setZoom(next)
+                } label: {
+                    Label("Zoom In", systemImage: "plus.magnifyingglass")
+                }
+                .disabled(viewModel.session == nil)
+                .accessibilityIdentifier("toolbar.zoom_in_button")
             }
-            .disabled(!viewModel.canUndo || viewModel.isBusy)
-            .help("\(L("menu.undo")) (⌘Z)")
-            .accessibilityIdentifier("toolbar.undo_button")
-
-            Button {
-                viewModel.redo()
-            } label: {
-                Label(L("menu.redo"), systemImage: "arrow.uturn.forward")
-            }
-            .disabled(!viewModel.canRedo || viewModel.isBusy)
-            .help("\(L("menu.redo")) (⇧⌘Z)")
-            .accessibilityIdentifier("toolbar.redo_button")
-
-            Button {
-                viewModel.resetToOriginal()
-            } label: {
-                Label(L("action.reset"), systemImage: "arrow.counterclockwise")
-            }
-            .disabled(viewModel.session == nil || viewModel.isBusy)
-            .help("\(L("menu.reset")) (⌘R)")
-            .accessibilityIdentifier("toolbar.reset_button")
-
-            Button {
-                viewModel.rerunAutoClean()
-            } label: {
-                Label(L("action.clean"), systemImage: "wand.and.rays")
-            }
-            .disabled(viewModel.session == nil || viewModel.isBusy)
-            .help(L("menu.rerun_clean"))
-            .accessibilityIdentifier("toolbar.clean_button")
-
-            Button {
-                viewModel.presentBatchSheet()
-            } label: {
-                Label(L("action.batch"), systemImage: "square.stack.3d.up")
-            }
-            .disabled(viewModel.galleryItems.isEmpty)
-            .help("\(L("menu.batch_export")) (⇧⌘E)")
-            .accessibilityIdentifier("toolbar.batch_button")
 
             Button {
                 viewModel.exportPanel()
@@ -691,29 +847,28 @@ public struct MainWorkspaceView: View {
             .disabled(viewModel.session == nil || viewModel.isBusy)
             .help("\(L("menu.export")) (⌘E)")
             .accessibilityIdentifier("toolbar.export_button")
-        }
-    }
 
-    // MARK: - Single-Key Shortcuts
+            Toggle(isOn: Binding(
+                get: { viewModel.isExportQueuePresented },
+                set: { _ in viewModel.toggleExportQueue() }
+            )) {
+                Label(L("action.export_queue"), systemImage: viewModel.isBatchRunning ? "arrow.triangle.2.circlepath" : "square.stack.3d.up")
+            }
+            .toggleStyle(.button)
+            .disabled(viewModel.galleryItems.isEmpty)
+            .help("\(L("menu.batch_export")) (⇧⌘E)")
+            .accessibilityLabel(L("action.export_queue"))
+            .accessibilityIdentifier("toolbar.batch_button")
 
-    private var hiddenShortcutButtons: some View {
-        Group {
-            Button("") { viewModel.activeTool = .panInspect }.keyboardShortcut("v", modifiers: [])
-            Button("") { viewModel.activeTool = .autoMaskBrush }.keyboardShortcut("a", modifiers: [])
-            Button("") { viewModel.activeTool = .protectBrush }.keyboardShortcut("p", modifiers: [])
-            Button("") { viewModel.activeTool = .sam2Click }.keyboardShortcut("s", modifiers: [])
-            Button("") { viewModel.activeTool = .maskBrush }.keyboardShortcut("b", modifiers: [])
-            Button("") { viewModel.activeTool = .maskEraser }.keyboardShortcut("e", modifiers: [])
-            Button("") { viewModel.activeTool = .spotHeal }.keyboardShortcut("j", modifiers: [])
-            Button("") { viewModel.activeTool = .hairTrace }.keyboardShortcut("l", modifiers: [])
-            Button("") { viewModel.toggleBeforeAfter() }.keyboardShortcut("\\", modifiers: [])
-            Button("") { viewModel.adjustBrushRadius(delta: -2.0) }.keyboardShortcut("[", modifiers: [])
-            Button("") { viewModel.adjustBrushRadius(delta: 2.0) }.keyboardShortcut("]", modifiers: [])
+            Button {
+                viewModel.isInspectorPresented.toggle()
+            } label: {
+                Label(L("inspector.toggle"), systemImage: "sidebar.trailing")
+            }
+            .help("\(L("inspector.toggle")) (⌥⌘I)")
+            .accessibilityLabel(L("inspector.toggle"))
+            .accessibilityIdentifier("toolbar.inspector_toggle_button")
         }
-        .frame(width: 0, height: 0)
-        .opacity(0)
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
     }
 
     // MARK: - Drag & Drop Helper
@@ -739,5 +894,165 @@ public struct MainWorkspaceView: View {
             }
         }
         return matched
+    }
+}
+
+// MARK: - Guarded Window Shortcut Monitor
+
+/// Handles single-key studio shortcuts (`A`, `P`, `S`, `K`, `B`, `E`, `J`, `L`, `H`, `N`,
+/// `Return`, `Delete`, `Hold \`, `[`, `]`, `←`, `→`) ONLY when no `NSTextView` / `NSTextField`
+/// is `firstResponder` and no sheet is active, ensuring `TextField` editing in Export Recipes
+/// never triggers studio tools or navigation.
+private struct WindowKeyMonitorView: NSViewRepresentable {
+    var viewModel: AppViewModel
+
+    func makeNSView(context: Context) -> KeyMonitorNSView {
+        let view = KeyMonitorNSView()
+        view.viewModel = viewModel
+        return view
+    }
+
+    func updateNSView(_ nsView: KeyMonitorNSView, context: Context) {
+        nsView.viewModel = viewModel
+    }
+
+    final class KeyMonitorNSView: NSView {
+        weak var viewModel: AppViewModel?
+        nonisolated(unsafe) private var monitor: Any?
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            installMonitor()
+        }
+
+        required init?(coder: NSCoder) {
+            super.init(coder: coder)
+            installMonitor()
+        }
+
+        deinit {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+            }
+        }
+
+        private func installMonitor() {
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
+                guard let self,
+                      let viewModel = self.viewModel,
+                      let window = self.window,
+                      event.window === window,
+                      window.attachedSheet == nil else {
+                    return event
+                }
+
+                // Critical guard: never intercept keys when a TextField / NSTextView is editing
+                if let responder = window.firstResponder,
+                   responder is NSTextView || responder is NSTextField {
+                    return event
+                }
+
+                // Handle ⌘A for gallery multi-select when not editing text
+                let cmdOnly = event.modifierFlags.intersection([.command, .control, .option, .shift])
+                if event.type == .keyDown, cmdOnly == [.command],
+                   event.charactersIgnoringModifiers?.lowercased() == "a" {
+                    if !viewModel.galleryItems.isEmpty {
+                        viewModel.selectAllGalleryItems()
+                        return nil
+                    }
+                    return event
+                }
+
+                // Ignore events with Command, Control, or Option modifiers for single-key shortcuts
+                let blockedMods = event.modifierFlags.intersection([.command, .control, .option])
+                guard blockedMods.isEmpty else { return event }
+
+                let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+
+                // Hold `\` for instant Before/Original preview
+                if chars == "\\" || event.keyCode == 42 {
+                    if event.type == .keyDown {
+                        if !event.isARepeat {
+                            viewModel.isHoldingBeforePreview = true
+                        }
+                    } else if event.type == .keyUp {
+                        viewModel.isHoldingBeforePreview = false
+                    }
+                    return nil
+                }
+
+                guard event.type == .keyDown else { return event }
+
+                switch event.keyCode {
+                case 123: // Left arrow
+                    viewModel.selectAdjacentGalleryItem(step: -1)
+                    return nil
+                case 124: // Right arrow
+                    viewModel.selectAdjacentGalleryItem(step: 1)
+                    return nil
+                case 36, 76: // Return / Enter -> Approve uncertain & advance
+                    if !viewModel.uncertainCandidates.isEmpty,
+                       (viewModel.mode == .semiAutomatic || viewModel.selectedCandidateID != nil) {
+                        viewModel.triageSelectedUncertainAndAdvance(approved: true)
+                        return nil
+                    }
+                    return event
+                case 51, 117: // Delete / Forward Delete -> Reject uncertain & advance
+                    if !viewModel.uncertainCandidates.isEmpty,
+                       (viewModel.mode == .semiAutomatic || viewModel.selectedCandidateID != nil) {
+                        viewModel.triageSelectedUncertainAndAdvance(approved: false)
+                        return nil
+                    }
+                    return event
+                default:
+                    break
+                }
+
+                switch chars {
+                case "v":
+                    viewModel.activeTool = .panInspect
+                    return nil
+                case "a":
+                    viewModel.activeTool = .autoMaskBrush
+                    return nil
+                case "p":
+                    viewModel.activeTool = .protectBrush
+                    return nil
+                case "s":
+                    viewModel.activeTool = .sam2Click
+                    return nil
+                case "k":
+                    viewModel.activeTool = .sampleDust
+                    return nil
+                case "b":
+                    viewModel.activeTool = .maskBrush
+                    return nil
+                case "e":
+                    viewModel.activeTool = .maskEraser
+                    return nil
+                case "j":
+                    viewModel.activeTool = .spotHeal
+                    return nil
+                case "l":
+                    viewModel.activeTool = .hairTrace
+                    return nil
+                case "h":
+                    viewModel.toggleSpotCheck()
+                    return nil
+                case "n":
+                    let step = event.modifierFlags.contains(.shift) ? -1 : 1
+                    viewModel.selectAdjacentUncertain(step: step)
+                    return nil
+                case "[":
+                    viewModel.adjustBrushRadius(delta: -2.0)
+                    return nil
+                case "]":
+                    viewModel.adjustBrushRadius(delta: 2.0)
+                    return nil
+                default:
+                    return event
+                }
+            }
+        }
     }
 }

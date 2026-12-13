@@ -8,6 +8,7 @@ public struct DetectionResult: Sendable {
     public let confirmedMask: BitMask
     public let uncertainMask: BitMask
     public let protectionMaps: ProtectionMapSet?
+    public let defocusMap: DefocusMapResult?
     public let diagnostics: DetectionDiagnostics?
 
     public init(
@@ -17,6 +18,7 @@ public struct DetectionResult: Sendable {
         confirmedMask: BitMask,
         uncertainMask: BitMask,
         protectionMaps: ProtectionMapSet? = nil,
+        defocusMap: DefocusMapResult? = nil,
         diagnostics: DetectionDiagnostics? = nil
     ) {
         self.width = width
@@ -25,6 +27,7 @@ public struct DetectionResult: Sendable {
         self.confirmedMask = confirmedMask
         self.uncertainMask = uncertainMask
         self.protectionMaps = protectionMaps
+        self.defocusMap = defocusMap
         self.diagnostics = diagnostics
     }
 
@@ -32,6 +35,32 @@ public struct DetectionResult: Sendable {
         var combined = confirmedMask
         combined.union(uncertainMask)
         return combined
+    }
+}
+
+/// Diagnostic & calibration output from sampling a user-clicked missed dust speck.
+public struct SampleDustCalibrationResult: Sendable, Equatable {
+    public let point: MaskPoint
+    public let localCIELStar: Float
+    public let localTangentZ: Float
+    public let localANEScore: Float
+    public let detectedPolarity: DefectType
+    public let recommendedSensitivityBoost: Float
+
+    public init(
+        point: MaskPoint,
+        localCIELStar: Float,
+        localTangentZ: Float,
+        localANEScore: Float,
+        detectedPolarity: DefectType,
+        recommendedSensitivityBoost: Float
+    ) {
+        self.point = point
+        self.localCIELStar = localCIELStar
+        self.localTangentZ = localTangentZ
+        self.localANEScore = localANEScore
+        self.detectedPolarity = detectedPolarity
+        self.recommendedSensitivityBoost = recommendedSensitivityBoost
     }
 }
 
@@ -72,6 +101,23 @@ public enum DefectDetector: Sendable {
         let effectiveSettings = settings ?? profile.defaultSettings
         let width = buffer.width
         let height = buffer.height
+
+        let resolvedZones: [RetouchZone] = {
+            var list = zones
+            if profile == .autoMaterial && effectiveSettings.autoDetectMaterialZones {
+                let hasMaterialZones = list.contains {
+                    $0.enabled && ($0.kind == .materialFDM || $0.kind == .materialPlastic || $0.kind == .materialGlass || $0.materialOverride != nil)
+                }
+                if !hasMaterialZones && width >= 32 && height >= 32 {
+                    let subject = list.first { $0.enabled && $0.kind == .subjectAuto }
+                    if let autoZones = try? MaterialZoneClassifier.classifyZones(in: buffer, subjectZone: subject),
+                       !autoZones.isEmpty {
+                        list.append(contentsOf: autoZones)
+                    }
+                }
+            }
+            return list
+        }()
 
         let requestedBackend = effectiveSettings.detectorBackend
         let aneAvailable = DustSegANEDetector.isModelAvailable()
@@ -117,12 +163,12 @@ public enum DefectDetector: Sendable {
         let zoneEvalStart = CFAbsoluteTimeGetCurrent()
         let zoneCoverage = ZoneMaskCombiner.zoneCoverageFraction(
             imageSize: imageSize,
-            zones: zones,
+            zones: resolvedZones,
             useZoneMasking: effectiveSettings.useZoneMasking
         )
         let activeRect = ZoneMaskCombiner.activeBoundingRect(
             imageSize: imageSize,
-            zones: zones,
+            zones: resolvedZones,
             useZoneMasking: effectiveSettings.useZoneMasking
         )
         let zoneEvalMs = (CFAbsoluteTimeGetCurrent() - zoneEvalStart) * 1000.0
@@ -153,7 +199,7 @@ public enum DefectDetector: Sendable {
                in: buffer,
                profile: profile,
                settings: effectiveSettings,
-               zones: zones
+               zones: resolvedZones
            )
         {
             let refineStart = CFAbsoluteTimeGetCurrent()
@@ -166,7 +212,7 @@ public enum DefectDetector: Sendable {
                 tileMaps: maps,
                 settings: effectiveSettings
             )
-            refined = clipCandidatesToZones(refined, zones: zones, useZoneMasking: effectiveSettings.useZoneMasking)
+            refined = clipCandidatesToZones(refined, zones: resolvedZones, useZoneMasking: effectiveSettings.useZoneMasking)
             let refineMs = (CFAbsoluteTimeGetCurrent() - refineStart) * 1000.0
 
             var diag = aneOut.diagnostics
@@ -199,7 +245,7 @@ public enum DefectDetector: Sendable {
                 coreRect: activeRect,
                 profile: profile,
                 settings: effectiveSettings,
-                zones: zones,
+                zones: resolvedZones,
                 backend: effectiveBackend,
                 retainProtectionMaps: includeProtectionMaps || needMapsForHalo,
                 highRecallMode: highRecallMode,
@@ -221,7 +267,7 @@ public enum DefectDetector: Sendable {
                 tileMaps: tileOut.protectionMaps,
                 settings: effectiveSettings
             )
-            finalized = clipCandidatesToZones(finalized, zones: zones, useZoneMasking: effectiveSettings.useZoneMasking)
+            finalized = clipCandidatesToZones(finalized, zones: resolvedZones, useZoneMasking: effectiveSettings.useZoneMasking)
             let finalizeMs = (CFAbsoluteTimeGetCurrent() - finalizeStart) * 1000.0
 
             let totalMs = (CFAbsoluteTimeGetCurrent() - totalStart) * 1000.0
@@ -248,6 +294,7 @@ public enum DefectDetector: Sendable {
                 height: height,
                 candidates: finalized,
                 protectionMaps: includeProtectionMaps ? tileOut.protectionMaps : nil,
+                defocusMap: tileOut.defocusMap,
                 diagnostics: diag
             )
         }
@@ -286,7 +333,7 @@ public enum DefectDetector: Sendable {
                             coreRect: spec.coreRect,
                             profile: profile,
                             settings: effectiveSettings,
-                            zones: zones,
+                            zones: resolvedZones,
                             backend: effectiveBackend,
                             retainProtectionMaps: false,
                             highRecallMode: highRecallMode,
@@ -309,7 +356,7 @@ public enum DefectDetector: Sendable {
                                 coreRect: spec.coreRect,
                                 profile: profile,
                                 settings: effectiveSettings,
-                                zones: zones,
+                                zones: resolvedZones,
                                 backend: effectiveBackend,
                                 retainProtectionMaps: false,
                                 highRecallMode: highRecallMode,
@@ -359,7 +406,7 @@ public enum DefectDetector: Sendable {
             tileMaps: nil,
             settings: effectiveSettings
         )
-        finalized = clipCandidatesToZones(finalized, zones: zones, useZoneMasking: effectiveSettings.useZoneMasking)
+        finalized = clipCandidatesToZones(finalized, zones: resolvedZones, useZoneMasking: effectiveSettings.useZoneMasking)
         let finalizeMs = (CFAbsoluteTimeGetCurrent() - finalizeStart) * 1000.0
 
         let globalMaps: ProtectionMapSet? = includeProtectionMaps
@@ -524,11 +571,16 @@ public enum DefectDetector: Sendable {
         var maxAneProtect: Float = 0
         var sumAneDefect: Float = 0
         var maxAneDefect: Float = 0
+        var compactTangentVotes: Int = 0
+        var sumTangentZ: Float = 0
+        var maxTangentZ: Float = 0
+        var defocusUncertainVotes: Int = 0
     }
 
     private struct TileDetectionOutput: Sendable {
         let candidates: [TileCandidate]
         let protectionMaps: ProtectionMapSet?
+        let defocusMap: DefocusMapResult?
         let specializedMs: Double
         let aneMs: Double
         let suppressedZoneCount: Int
@@ -589,6 +641,7 @@ public enum DefectDetector: Sendable {
             return TileDetectionOutput(
                 candidates: [],
                 protectionMaps: nil,
+                defocusMap: nil,
                 specializedMs: 0,
                 aneMs: 0,
                 suppressedZoneCount: coreCount,
@@ -596,7 +649,10 @@ public enum DefectDetector: Sendable {
             )
         }
 
-        let (luma, chroma, labA, labB) = MorphologyEngine.extractLuminanceChromaAndLabAB(from: buffer, rect: tileRect)
+        let tileROI = buffer.extractFloat32ROI(rect: tileRect)
+        let luma = MorphologyEngine.extractLuminance(from: tileROI)
+        let chroma = MorphologyEngine.extractChroma(from: tileROI)
+        let (lStar, labA, labB) = LocalTangentField.computeCIELab(roi: tileROI)
 
         try Task.checkCancellation()
         let maps = ProtectionMaps.compute(
@@ -605,6 +661,21 @@ public enum DefectDetector: Sendable {
             width: w,
             height: h,
             settings: settings
+        )
+        let tangentField = LocalTangentField.compute(
+            lStar: lStar,
+            width: w,
+            height: h,
+            sigmaGrad: 0.9,
+            sigmaInt: 2.2,
+            suppressStepEdges: true
+        )
+        let defocusMap = DefocusMap.estimateScale(
+            luma: lStar,
+            width: w,
+            height: h,
+            inclusionMask: effectiveZone,
+            rect: tileRect
         )
 
         // Optional Dense ANE semantic probabilities for .hybrid fusion
@@ -616,7 +687,8 @@ public enum DefectDetector: Sendable {
                 in: buffer,
                 roiRect: tileRect,
                 zones: zones,
-                useZoneMasking: settings.useZoneMasking
+                useZoneMasking: settings.useZoneMasking,
+                precomputedLStar: lStar
             )
             aneElapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         } else {
@@ -624,16 +696,21 @@ public enum DefectDetector: Sendable {
             aneElapsedMs = 0.0
         }
 
-        // Material-specialized 16-bit detectors (FDM 1D row-median, Smooth Plastic 2D + faint hair, Glass/LCD digit guard)
+        // Universal multi-material + out-of-focus 16-bit detectors in CIE L*
         let specStart = CFAbsoluteTimeGetCurrent()
         let specOut = runSpecializedDetectorsForTile(
-            luma: luma,
+            lStar: lStar,
+            labA: labA,
+            labB: labB,
+            tangentField: tangentField,
+            defocusMap: defocusMap,
             width: w,
             height: h,
             tileRect: tileRect,
             effectiveZone: effectiveZone,
             explicitProtect: explicitProtect,
             textShield: maps.textShield,
+            edgeShield: maps.edgeShield,
             profile: profile,
             settings: settings,
             zones: zones
@@ -978,7 +1055,7 @@ public enum DefectDetector: Sendable {
                             toleranceDegrees: 32.0,
                             minEdgeBand: 0.15
                         )
-                    let hairSpecBlocked = !highRecallMode && isBrightHair && !isDarkHair && specPen >= 0.45
+                    let hairSpecBlocked = !highRecallMode && specPen >= 0.45 && ((isBrightHair && !isDarkHair) || maps.specularShield[tIdx] >= 0.70)
                     if !alignedWithTex && !alignedWithBevel && !hairSpecBlocked {
                         role |= 4
                         role |= (isBrightHair ? 1 : 2)
@@ -1017,20 +1094,23 @@ public enum DefectDetector: Sendable {
                     }
                 }
 
-                // Fuse material-specialized 16-bit detectors (FDM 1D rows, Smooth Plastic 2D + faint hair, Glass/LCD)
+                // Fuse material-specialized 16-bit detectors (All-Angle Tangent, Glossy/Glass, Metal, Texture, & Bokeh)
                 if specOut.brightDust[tx, ty] && settings.dustLightDetection && edgePen < edgeGate && textPen < textGate && !specBlockedBright {
                     role |= 1
-                    let sz = max(zWhite[tIdx], max(zDustThresh + 0.6, wthMax[tIdx] / max(bgNoise[tIdx], 0.004)))
+                    let tz = tIdx < specOut.tangentZMap.count ? specOut.tangentZMap[tIdx] : 0.0
+                    let sz = max(zWhite[tIdx], max(zDustThresh + 0.6, max(tz, wthMax[tIdx] / max(bgNoise[tIdx], 0.004))))
                     zBest = max(zBest, sz)
                     cBest = max(cBest, max(wthMax[tIdx], 0.055))
                 }
                 if specOut.darkDust[tx, ty] && settings.dustDarkDetection && edgePen < edgeGate && textPen < textGate {
                     role |= 2
-                    let sz = max(zBlack[tIdx], max(zDustThresh + 0.6, bthMax[tIdx] / max(bgNoise[tIdx], 0.004)))
+                    let tz = tIdx < specOut.tangentZMap.count ? specOut.tangentZMap[tIdx] : 0.0
+                    let sz = max(zBlack[tIdx], max(zDustThresh + 0.6, max(tz, bthMax[tIdx] / max(bgNoise[tIdx], 0.004))))
                     zBest = max(zBest, sz)
                     cBest = max(cBest, max(bthMax[tIdx], 0.043))
                 }
-                if specOut.hair[tx, ty] && edgePen < hairEdgeGate && textPen < hairTextGate {
+                let specBlockedHair = !highRecallMode && specPen >= 0.45 && maps.specularShield[tIdx] >= 0.70
+                if specOut.hair[tx, ty] && edgePen < hairEdgeGate && textPen < hairTextGate && !specBlockedHair {
                     role |= 4
                     let isBr = wthMax[tIdx] >= bthMax[tIdx]
                     if (isBr && settings.dustLightDetection) || (!isBr && settings.dustDarkDetection) {
@@ -1040,12 +1120,27 @@ public enum DefectDetector: Sendable {
                         cBest = max(cBest, max(amp, 0.025))
                     }
                 }
+                if specOut.defocusUncertain[tx, ty]
+                    && explicitProtect[tIdx] == 0
+                    && maps.edgeShield[tIdx] < 0.16
+                    && maps.textShield[tIdx] < 0.20
+                    && edgePen < edgeGate
+                    && textPen < textGate {
+                    let isBr = wthMax[tIdx] >= bthMax[tIdx]
+                    if (isBr && settings.dustLightDetection) || (!isBr && settings.dustDarkDetection) {
+                        role |= (isBr ? 1 : 2)
+                        zBest = max(zBest, 3.2)
+                        cBest = max(cBest, max(0.024, max(wthMax[tIdx], bthMax[tIdx])))
+                    }
+                }
 
                 // Hybrid ANE fusion: collect ANE protect/defect probabilities & hysteresis-inject true ANE hits
+                // Compact tangent-verified high-SNR pinpoints bypass ANE protect veto while wood/LCD/fillet/periodic-ridge remain airtight.
+                let isCompactTangentVerified = specOut.compactTangentVerified[tx, ty]
                 if aneMaps != nil {
                     let aneDef = max(aneBright, max(aneDark, aneHair))
                     let hasStructureOrNoise = bgNoise[tIdx] >= 0.002 || maps.edgeShield[tIdx] >= 0.12 || maps.textShield[tIdx] >= 0.12
-                    if aneProt >= 0.60 && hasStructureOrNoise && cBest < 0.30 && aneDef < 0.42 {
+                    if aneProt >= 0.60 && hasStructureOrNoise && cBest < 0.30 && aneDef < 0.42 && !isCompactTangentVerified {
                         if role != 0 {
                             suppressedProtectCount += 1
                         }
@@ -1054,19 +1149,26 @@ public enum DefectDetector: Sendable {
                         cBest = 0
                     } else if aneProt < 0.52 {
                         let minAneGate: Float = role != 0 ? 0.24 : 0.42
-                        if aneHair >= minAneGate && edgePen < hairEdgeGate && textPen < hairTextGate {
-                            role |= 4
-                            role |= (wthMax[tIdx] >= bthMax[tIdx] ? 1 : 2)
-                            zBest = max(zBest, 4.0 + 4.5 * aneHair)
-                            cBest = max(cBest, max(0.035, max(wthMax[tIdx], bthMax[tIdx])))
-                        } else if aneBright >= minAneGate && edgePen < edgeGate && textPen < textGate {
-                            role |= 1
-                            zBest = max(zBest, 3.8 + 4.5 * aneBright)
-                            cBest = max(cBest, max(0.045, wthMax[tIdx]))
-                        } else if aneDark >= minAneGate && edgePen < edgeGate && textPen < textGate {
-                            role |= 2
-                            zBest = max(zBest, 3.8 + 4.5 * aneDark)
-                            cBest = max(cBest, max(0.045, bthMax[tIdx]))
+                        let periodicRidgeBlocked = settings.preservePeriodicRidges && maps.textureShield[tIdx] >= 0.28 && cBest < 0.035
+                        let uncorroboratedClean = role != 0 || (maps.textShield[tIdx] < 0.22 && maps.edgeShield[tIdx] < 0.25 && !periodicRidgeBlocked)
+                        if uncorroboratedClean {
+                            if aneHair >= minAneGate && edgePen < hairEdgeGate && textPen < hairTextGate {
+                                let alignedTex = settings.preservePeriodicRidges && maps.textureShield[tIdx] >= 0.35 && role == 0 && wthMax[tIdx] < 0.04 && bthMax[tIdx] < 0.04
+                                if !alignedTex {
+                                    role |= 4
+                                    role |= (wthMax[tIdx] >= bthMax[tIdx] ? 1 : 2)
+                                    zBest = max(zBest, 4.0 + 4.5 * aneHair)
+                                    cBest = max(cBest, max(0.035, max(wthMax[tIdx], bthMax[tIdx])))
+                                }
+                            } else if aneBright >= minAneGate && edgePen < edgeGate && textPen < textGate && !specBlockedBright && specPen < 0.30 && maps.specularShield[tIdx] < 0.45 && !periodicRidgeBlocked {
+                                role |= 1
+                                zBest = max(zBest, 3.8 + 4.5 * aneBright)
+                                cBest = max(cBest, max(0.045, wthMax[tIdx]))
+                            } else if aneDark >= minAneGate && edgePen < edgeGate && textPen < textGate && !periodicRidgeBlocked {
+                                role |= 2
+                                zBest = max(zBest, 3.8 + 4.5 * aneDark)
+                                cBest = max(cBest, max(0.045, bthMax[tIdx]))
+                            }
                         }
                     }
                 }
@@ -1453,6 +1555,10 @@ public enum DefectDetector: Sendable {
             var maxAneProtect: Float = 0
             var sumAneDefect: Float = 0
             var maxAneDefect: Float = 0
+            var compactTangentVotes = 0
+            var sumTangentZ: Float = 0
+            var maxTangentZ: Float = 0
+            var defocusUncertainVotes = 0
 
             while head < queue.count {
                 let cur = queue[head]
@@ -1487,6 +1593,15 @@ public enum DefectDetector: Sendable {
                 let tx = coreLocalX0 + cx
                 let ty = coreLocalY0 + cy
                 let tIdx = ty * w + tx
+                if specOut.compactTangentVerified[tx, ty] {
+                    compactTangentVotes += 1
+                }
+                if specOut.defocusUncertain[tx, ty] {
+                    defocusUncertainVotes += 1
+                }
+                let tzVal = tIdx < specOut.tangentZMap.count ? specOut.tangentZMap[tIdx] : 0.0
+                sumTangentZ += tzVal
+                if tzVal > maxTangentZ { maxTangentZ = tzVal }
                 if let aMaps = aneMaps {
                     let pProt = aMaps.protect[tIdx]
                     let pB = settings.dustLightDetection ? aMaps.brightDust[tIdx] : 0.0
@@ -1612,7 +1727,11 @@ public enum DefectDetector: Sendable {
                 sumAneProtect: sumAneProtect,
                 maxAneProtect: maxAneProtect,
                 sumAneDefect: sumAneDefect,
-                maxAneDefect: maxAneDefect
+                maxAneDefect: maxAneDefect,
+                compactTangentVotes: compactTangentVotes,
+                sumTangentZ: sumTangentZ,
+                maxTangentZ: maxTangentZ,
+                defocusUncertainVotes: defocusUncertainVotes
             ))
         }
 
@@ -1633,6 +1752,7 @@ public enum DefectDetector: Sendable {
         return TileDetectionOutput(
             candidates: candidates,
             protectionMaps: retainProtectionMaps ? maps : nil,
+            defocusMap: defocusMap,
             specializedMs: specElapsedMs,
             aneMs: aneElapsedMs,
             suppressedZoneCount: suppressedZoneCount,
@@ -1641,22 +1761,158 @@ public enum DefectDetector: Sendable {
     }
 
     private static func runSpecializedDetectorsForTile(
-        luma: [Float],
+        lStar: [Float],
+        labA: [Float],
+        labB: [Float],
+        tangentField: LocalTangentFieldResult,
+        defocusMap: DefocusMapResult,
         width: Int,
         height: Int,
         tileRect: PixelRect,
         effectiveZone: [UInt8],
         explicitProtect: [UInt8],
         textShield: [Float],
+        edgeShield: [Float],
         profile: MaterialProfile,
         settings: RetouchSettings,
         zones: [RetouchZone]
-    ) -> (brightDust: BitMask, darkDust: BitMask, hair: BitMask, digitProtectMask: BitMask) {
+    ) -> (
+        brightDust: BitMask,
+        darkDust: BitMask,
+        hair: BitMask,
+        digitProtectMask: BitMask,
+        defocusUncertain: BitMask,
+        compactTangentVerified: BitMask,
+        tangentZMap: [Float]
+    ) {
         let count = width * height
         var bright = BitMask(width: width, height: height)
         var dark = BitMask(width: width, height: height)
         var hair = BitMask(width: width, height: height)
         var digitProtect = BitMask(width: width, height: height)
+        var defocusUncertain = BitMask(width: width, height: height)
+        var compactVerified = BitMask(width: width, height: height)
+        var tangentZMap = [Float](repeating: 0, count: count)
+
+        func mergeSpecialized(_ out: SpecializedDetectionOutput, copyDigitProtect: Bool = false) {
+            bright.union(out.brightDustMask)
+            dark.union(out.darkDustMask)
+            hair.union(out.hairMask)
+            if copyDigitProtect {
+                digitProtect.union(out.protectMask)
+            }
+            defocusUncertain.union(out.uncertainMask)
+            compactVerified.union(out.compactTangentVerifiedMask)
+            if out.tangentZMap.count == count {
+                for i in 0..<count where out.tangentZMap[i] > tangentZMap[i] {
+                    tangentZMap[i] = out.tangentZMap[i]
+                }
+            }
+        }
+
+        func dispatchSingleMaterial(_ mat: MaterialProfile, mask: [UInt8]) {
+            switch mat {
+            case .fdmDark:
+                let out = SpecializedDetectors.detectAllAngleTangent1D(
+                    lStar: lStar, tangentField: tangentField, width: width, height: height,
+                    inclusionMask: mask, protectMask: explicitProtect, textShield: textShield, edgeShield: edgeShield,
+                    detectBright: settings.dustLightDetection, detectDark: false,
+                    sensitivity: settings.sensitivity, hairSensitivity: settings.hairSensitivity,
+                    halfWindow: 9, edgeErodePx: 12, isBrushedMetal: false,
+                    tangentFilterEnabled: settings.tangentFilterEnabled,
+                    enableHairTipTracking: settings.enableHairTipTracking
+                )
+                mergeSpecialized(out)
+            case .fdmLight, .fdmPrint:
+                let out = SpecializedDetectors.detectAllAngleTangent1D(
+                    lStar: lStar, tangentField: tangentField, width: width, height: height,
+                    inclusionMask: mask, protectMask: explicitProtect, textShield: textShield, edgeShield: edgeShield,
+                    detectBright: settings.dustLightDetection, detectDark: settings.dustDarkDetection,
+                    sensitivity: settings.sensitivity, hairSensitivity: settings.hairSensitivity,
+                    halfWindow: 10, edgeErodePx: 12, isBrushedMetal: false,
+                    tangentFilterEnabled: settings.tangentFilterEnabled,
+                    enableHairTipTracking: settings.enableHairTipTracking
+                )
+                mergeSpecialized(out)
+            case .brushedMetal:
+                let out = SpecializedDetectors.detectAllAngleTangent1D(
+                    lStar: lStar, tangentField: tangentField, width: width, height: height,
+                    inclusionMask: mask, protectMask: explicitProtect, textShield: textShield, edgeShield: edgeShield,
+                    detectBright: settings.dustLightDetection, detectDark: settings.dustDarkDetection,
+                    sensitivity: settings.sensitivity, hairSensitivity: settings.hairSensitivity,
+                    halfWindow: 10, edgeErodePx: 12, isBrushedMetal: true,
+                    tangentFilterEnabled: settings.tangentFilterEnabled,
+                    enableHairTipTracking: settings.enableHairTipTracking
+                )
+                mergeSpecialized(out)
+            case .glassDisplay:
+                let out = SpecializedDetectors.detectGlossyPlasticAndGlassV2(
+                    lStar: lStar, tangentField: tangentField, width: width, height: height,
+                    isGlassDisplay: true,
+                    inclusionMask: mask, protectMask: explicitProtect, textShield: textShield, edgeShield: edgeShield,
+                    detectBright: settings.dustLightDetection, detectDark: false,
+                    sensitivity: settings.sensitivity, hairSensitivity: settings.hairSensitivity,
+                    enableHairTipTracking: settings.enableHairTipTracking
+                )
+                mergeSpecialized(out, copyDigitProtect: true)
+            case .glossyPlastic:
+                let out = SpecializedDetectors.detectGlossyPlasticAndGlassV2(
+                    lStar: lStar, tangentField: tangentField, width: width, height: height,
+                    isGlassDisplay: false,
+                    inclusionMask: mask, protectMask: explicitProtect, textShield: textShield, edgeShield: edgeShield,
+                    detectBright: settings.dustLightDetection, detectDark: settings.dustDarkDetection,
+                    sensitivity: settings.sensitivity, hairSensitivity: settings.hairSensitivity,
+                    enableHairTipTracking: settings.enableHairTipTracking
+                )
+                mergeSpecialized(out)
+            case .metal:
+                let out = SpecializedDetectors.detectTextureAwareLoGMAD(
+                    lStar: lStar, tangentField: tangentField, width: width, height: height,
+                    isAnodizedMetal: true, isComplexTexture: false,
+                    inclusionMask: mask, protectMask: explicitProtect, textShield: textShield, edgeShield: edgeShield,
+                    detectBright: settings.dustLightDetection, detectDark: settings.dustDarkDetection,
+                    sensitivity: settings.sensitivity, hairSensitivity: settings.hairSensitivity,
+                    enableHairTipTracking: settings.enableHairTipTracking,
+                    detectHairs: false
+                )
+                mergeSpecialized(out)
+            case .mattePlastic:
+                let out = SpecializedDetectors.detectTextureAwareLoGMAD(
+                    lStar: lStar, tangentField: tangentField, width: width, height: height,
+                    isAnodizedMetal: false, isComplexTexture: false,
+                    inclusionMask: mask, protectMask: explicitProtect, textShield: textShield, edgeShield: edgeShield,
+                    detectBright: settings.dustLightDetection, detectDark: settings.dustDarkDetection,
+                    sensitivity: settings.sensitivity, hairSensitivity: settings.hairSensitivity,
+                    enableHairTipTracking: settings.enableHairTipTracking,
+                    detectHairs: false
+                )
+                mergeSpecialized(out)
+            case .complexTexture:
+                let out = SpecializedDetectors.detectTextureAwareLoGMAD(
+                    lStar: lStar, tangentField: tangentField, width: width, height: height,
+                    isAnodizedMetal: false, isComplexTexture: true,
+                    inclusionMask: mask, protectMask: explicitProtect, textShield: textShield, edgeShield: edgeShield,
+                    detectBright: settings.dustLightDetection, detectDark: settings.dustDarkDetection,
+                    sensitivity: settings.sensitivity, hairSensitivity: settings.hairSensitivity,
+                    enableHairTipTracking: settings.enableHairTipTracking,
+                    detectHairs: false
+                )
+                mergeSpecialized(out)
+            case .autoMaterial:
+                let out = SpecializedDetectors.detectTextureAwareLoGMAD(
+                    lStar: lStar, tangentField: tangentField, width: width, height: height,
+                    isAnodizedMetal: false, isComplexTexture: false,
+                    inclusionMask: mask, protectMask: explicitProtect, textShield: textShield, edgeShield: edgeShield,
+                    detectBright: settings.dustLightDetection, detectDark: settings.dustDarkDetection,
+                    sensitivity: settings.sensitivity, hairSensitivity: settings.hairSensitivity,
+                    enableHairTipTracking: settings.enableHairTipTracking,
+                    detectHairs: false
+                )
+                mergeSpecialized(out)
+            case .custom:
+                break
+            }
+        }
 
         let enabledMatZones = zones.filter {
             $0.enabled && $0.kind != .protect && (
@@ -1668,140 +1924,55 @@ public enum DefectDetector: Sendable {
         }
 
         if enabledMatZones.isEmpty {
-            switch profile {
-            case .fdmDark:
-                var cfg = SpecializedDetectors.FDMRowConfig.darkFDM(sensitivity: settings.sensitivity)
-                cfg.dilatePx = 0
-                let out = SpecializedDetectors.detectFDM1DRows(
-                    luma: luma, width: width, height: height,
-                    inclusionMask: effectiveZone, protectMask: explicitProtect, textShield: textShield,
-                    config: cfg
-                )
-                return (out.brightDustMask, out.darkDustMask, out.hairMask, digitProtect)
-            case .fdmLight:
-                var cfg = SpecializedDetectors.FDMRowConfig.lightFDM(sensitivity: settings.sensitivity)
-                cfg.dilatePx = 0
-                let out = SpecializedDetectors.detectFDM1DRows(
-                    luma: luma, width: width, height: height,
-                    inclusionMask: effectiveZone, protectMask: explicitProtect, textShield: textShield,
-                    config: cfg
-                )
-                return (out.brightDustMask, out.darkDustMask, out.hairMask, digitProtect)
-            case .fdmPrint:
-                var cfg = SpecializedDetectors.FDMRowConfig.lightFDM(sensitivity: settings.sensitivity)
-                cfg.detectBright = settings.dustLightDetection
-                cfg.detectDark = settings.dustDarkDetection
-                cfg.maxBrightBgLuma = 0.88
-                cfg.minDarkBgLuma = 0.22
-                cfg.dilatePx = 0
-                let out = SpecializedDetectors.detectFDM1DRows(
-                    luma: luma, width: width, height: height,
-                    inclusionMask: effectiveZone, protectMask: explicitProtect, textShield: textShield,
-                    config: cfg
-                )
-                return (out.brightDustMask, out.darkDustMask, out.hairMask, digitProtect)
-            case .glassDisplay:
-                var cfg = SpecializedDetectors.GlassDisplayConfig.tuned(sensitivity: settings.sensitivity)
-                cfg.dilatePx = 0
-                let out = SpecializedDetectors.detectGlassDisplay(
-                    luma: luma, width: width, height: height,
-                    inclusionMask: effectiveZone, protectMask: explicitProtect,
-                    config: cfg
-                )
-                return (out.brightDustMask, out.darkDustMask, out.hairMask, out.protectMask)
-            case .mattePlastic, .glossyPlastic:
-                var cfg = SpecializedDetectors.SmoothPlasticConfig.tuned(
-                    sensitivity: settings.sensitivity,
-                    hairSensitivity: settings.hairSensitivity
-                )
-                cfg.detectBright = settings.dustLightDetection
-                cfg.detectDark = settings.dustDarkDetection
-                cfg.dilatePx = 0
-                let out = SpecializedDetectors.detectSmoothPlastic(
-                    luma: luma, width: width, height: height,
-                    inclusionMask: effectiveZone, protectMask: explicitProtect, textShield: textShield,
-                    config: cfg
-                )
-                return (out.brightDustMask, out.darkDustMask, out.hairMask, digitProtect)
-            case .metal, .brushedMetal, .complexTexture, .custom:
-                return (bright, dark, hair, digitProtect)
-            }
-        }
+            dispatchSingleMaterial(profile, mask: effectiveZone)
+        } else {
+            var masksByProfile: [MaterialProfile: [UInt8]] = [:]
+            let fallbackProfile: MaterialProfile = (profile == .autoMaterial || profile == .custom) ? .mattePlastic : profile
 
-        // Partition pixels in tileRect by material zone bucket
-        var fdmMask = [UInt8](repeating: 0, count: count)
-        var plasticMask = [UInt8](repeating: 0, count: count)
-        var glassMask = [UInt8](repeating: 0, count: count)
-        var anyFDM = false
-        var anyPlastic = false
-        var anyGlass = false
-
-        for ly in 0..<height {
-            let gy = tileRect.y + ly
-            let row = ly * width
-            for lx in 0..<width where effectiveZone[row + lx] != 0 {
-                let gx = tileRect.x + lx
-                let mat = ZoneMaskCombiner.dominantMaterialProfile(atX: gx, y: gy, zones: zones, defaultProfile: profile)
-                switch mat {
-                case .fdmPrint, .fdmDark, .fdmLight:
-                    fdmMask[row + lx] = 1
-                    anyFDM = true
-                case .glassDisplay:
-                    glassMask[row + lx] = 1
-                    anyGlass = true
-                case .mattePlastic, .glossyPlastic:
-                    plasticMask[row + lx] = 1
-                    anyPlastic = true
-                default:
-                    break
+            for ly in 0..<height {
+                let gy = tileRect.y + ly
+                let row = ly * width
+                for lx in 0..<width where effectiveZone[row + lx] != 0 {
+                    let gx = tileRect.x + lx
+                    let resolved = ZoneMaskCombiner.dominantMaterialProfile(
+                        atX: gx,
+                        y: gy,
+                        zones: zones,
+                        defaultProfile: fallbackProfile
+                    )
+                    let key = (resolved == .autoMaterial || resolved == .custom) ? .mattePlastic : resolved
+                    if masksByProfile[key] == nil {
+                        masksByProfile[key] = [UInt8](repeating: 0, count: count)
+                    }
+                    masksByProfile[key]![row + lx] = 1
                 }
             }
+
+            for (mat, mask) in masksByProfile {
+                dispatchSingleMaterial(mat, mask: mask)
+            }
         }
 
-        if anyFDM {
-            var cfg = SpecializedDetectors.FDMRowConfig.lightFDM(sensitivity: settings.sensitivity)
-            cfg.detectBright = settings.dustLightDetection
-            cfg.detectDark = settings.dustDarkDetection
-            cfg.dilatePx = 0
-            let out = SpecializedDetectors.detectFDM1DRows(
-                luma: luma, width: width, height: height,
-                inclusionMask: fdmMask, protectMask: explicitProtect, textShield: textShield,
-                config: cfg
+        // Out-of-focus bokeh dust & wide-hair detector on DefocusMap soft interior regions
+        if settings.defocusDustSensitivity > 0.02 && defocusMap.defocusedFraction > 0.005 {
+            let bokehOut = SpecializedDetectors.detectDefocusedBokeh(
+                lStar: lStar,
+                aStar: labA,
+                bStar: labB,
+                defocusMap: defocusMap,
+                width: width,
+                height: height,
+                protectMask: explicitProtect,
+                textShield: textShield,
+                edgeShield: edgeShield,
+                detectBright: settings.dustLightDetection,
+                detectDark: settings.dustDarkDetection,
+                defocusSensitivity: settings.defocusDustSensitivity
             )
-            bright.union(out.brightDustMask)
-            dark.union(out.darkDustMask)
-            hair.union(out.hairMask)
-        }
-        if anyPlastic {
-            var cfg = SpecializedDetectors.SmoothPlasticConfig.tuned(
-                sensitivity: settings.sensitivity,
-                hairSensitivity: settings.hairSensitivity
-            )
-            cfg.detectBright = settings.dustLightDetection
-            cfg.detectDark = settings.dustDarkDetection
-            cfg.dilatePx = 0
-            let out = SpecializedDetectors.detectSmoothPlastic(
-                luma: luma, width: width, height: height,
-                inclusionMask: plasticMask, protectMask: explicitProtect, textShield: textShield,
-                config: cfg
-            )
-            bright.union(out.brightDustMask)
-            dark.union(out.darkDustMask)
-            hair.union(out.hairMask)
-        }
-        if anyGlass {
-            var cfg = SpecializedDetectors.GlassDisplayConfig.tuned(sensitivity: settings.sensitivity)
-            cfg.dilatePx = 0
-            let out = SpecializedDetectors.detectGlassDisplay(
-                luma: luma, width: width, height: height,
-                inclusionMask: glassMask, protectMask: explicitProtect,
-                config: cfg
-            )
-            bright.union(out.brightDustMask)
-            digitProtect.union(out.protectMask)
+            mergeSpecialized(bokehOut)
         }
 
-        return (bright, dark, hair, digitProtect)
+        return (bright, dark, hair, digitProtect, defocusUncertain, compactVerified, tangentZMap)
     }
 
     @inline(__always)
@@ -2130,6 +2301,10 @@ public enum DefectDetector: Sendable {
             var maxAneProtect: Float = 0
             var sumAneDefect: Float = 0
             var maxAneDefect: Float = 0
+            var compactTangentVotes = 0
+            var sumTangentZ: Float = 0
+            var maxTangentZ: Float = 0
+            var defocusUncertainVotes = 0
 
             for item in group {
                 unionMask.union(
@@ -2188,6 +2363,10 @@ public enum DefectDetector: Sendable {
                 maxAneProtect = max(maxAneProtect, item.maxAneProtect)
                 sumAneDefect += item.sumAneDefect
                 maxAneDefect = max(maxAneDefect, item.maxAneDefect)
+                compactTangentVotes += item.compactTangentVotes
+                sumTangentZ += item.sumTangentZ
+                maxTangentZ = max(maxTangentZ, item.maxTangentZ)
+                defocusUncertainVotes += item.defocusUncertainVotes
             }
 
             result.append(TileCandidate(
@@ -2218,7 +2397,11 @@ public enum DefectDetector: Sendable {
                 sumAneProtect: sumAneProtect,
                 maxAneProtect: maxAneProtect,
                 sumAneDefect: sumAneDefect,
-                maxAneDefect: maxAneDefect
+                maxAneDefect: maxAneDefect,
+                compactTangentVotes: compactTangentVotes,
+                sumTangentZ: sumTangentZ,
+                maxTangentZ: maxTangentZ,
+                defocusUncertainVotes: defocusUncertainVotes
             ))
         }
 
@@ -2331,7 +2514,7 @@ public enum DefectDetector: Sendable {
         }
 
         if defectType == .hairOrLint && maxSpan < 10 {
-            if item.area < 14 && (meanText >= 0.08 || meanEdgeBand16 >= 0.30 || meanTexture >= 0.25) {
+            if item.area < 24 && (meanText >= 0.08 || meanEdgeBand16 >= 0.30 || meanTexture >= 0.25) {
                 passesClassical = false
             }
             if item.area < 28 && meanEdgeBand16 >= 0.85 && meanTexture >= 0.75 {
@@ -2414,6 +2597,9 @@ public enum DefectDetector: Sendable {
             && (meanEdge * settings.edgeProtectionStrength >= 0.24 && item.area >= 15)
         let edgePenalty = 0.38 * meanEdge * settings.edgeProtectionStrength + (applyEdgeCliff ? 0.55 : 0.0)
         let textPenalty = 0.65 * meanText
+        if defectType == .hairOrLint && meanSpecular >= 0.65 && settings.specularHighlightProtection >= 0.40 && item.area >= 300 {
+            passesClassical = false
+        }
         let rawSpecPenalty = (defectType == .darkDust)
             ? 0.0
             : 0.42 * meanSpecular * settings.specularHighlightProtection
@@ -2535,16 +2721,30 @@ public enum DefectDetector: Sendable {
                 let aneDefMean = item.sumAneDefect / fArea
                 let meanBgNoise = item.sumBgNoise / fArea
                 let meanEdge = item.sumEdge / fArea
+                let meanEdgeBand16 = item.sumEdgeBand16 / fArea
                 let meanText = item.sumText / fArea
+                let meanTangentZ = item.sumTangentZ / fArea
+                let isDefocusBorderline = item.defocusUncertainVotes * 2 > e.area
 
                 // 1. ANE protectFeature veto (wood grain, digits, specular edges, chamfer seams)
-                // Exempt ultra-clean low-noise sharp specks, subtle clean-surface specks, & verified cross-ridge hairs.
+                // Exempt ultra-clean low-noise sharp specks, subtle clean-surface specks,
+                // verified cross-ridge hairs, and compact tangent-verified high-SNR pinpoints.
+                let compactTangentPinpoint = e.defectType != .hairOrLint
+                    && e.area <= 32
+                    && item.compactTangentVotes > 0
+                    && meanTangentZ >= 4.5
+                    && e.meanZ >= 4.2
+                    && meanText < 0.18
+                    && meanEdge < 0.16
+                    && meanEdgeBand16 < 0.35
+                    && !(e.meanTexture >= 0.40 && e.texAlignDot >= 0.92 && item.compactTangentVotes * 2 < e.area)
                 let cleanSurfaceSharpSpeck = e.defectType != .hairOrLint
                     && e.area <= 140
                     && e.meanZ >= 4.2
                     && e.meanRawContrast >= 0.10
-                    && meanText < 0.25
-                    && meanEdge < 0.25
+                    && meanText < 0.20
+                    && meanEdge < 0.18
+                    && meanEdgeBand16 < 0.40
                     && meanBgNoise < 0.005
                 let cleanSurfaceSubtleSpeck = e.defectType != .hairOrLint
                     && e.area <= 80
@@ -2553,15 +2753,29 @@ public enum DefectDetector: Sendable {
                     && meanText < 0.12
                     && meanEdge < 0.12
                     && meanBgNoise < 0.002
-                    && aneProtMean < 0.78
+                    && aneProtMean < 0.72
                 let cleanSurfaceCrossHair = e.defectType == .hairOrLint
                     && e.passesClassicalGuards
                     && e.meanZ >= 4.2
                     && e.meanRawContrast >= 0.08
-                    && meanText < 0.25
-                    && meanEdge < 0.25
-                let aneProtVeto = (aneProtMean >= 0.42 || (aneProtMean >= 0.32 && aneDefMax < 0.30))
-                if aneProtVeto && !cleanSurfaceSharpSpeck && !cleanSurfaceSubtleSpeck && !cleanSurfaceCrossHair {
+                    && meanText < 0.22
+                    && meanEdge < 0.20
+                let aneProtVeto = (aneProtMean >= 0.38 || (aneProtMean >= 0.28 && aneDefMax < 0.25))
+                if aneProtVeto && !compactTangentPinpoint && !cleanSurfaceSharpSpeck && !cleanSurfaceSubtleSpeck && !cleanSurfaceCrossHair {
+                    continue
+                }
+
+                // Suppress unverified periodic ridge / text / specular artifacts even when ANE fires
+                if settings.preservePeriodicRidges && e.meanTexture >= 0.35 && e.defectType != .hairOrLint && e.meanRawContrast < 0.045 && item.compactTangentVotes == 0 && aneDefMax < 0.65 {
+                    continue
+                }
+                if meanText >= 0.22 && e.defectType != .hairOrLint && e.meanRawContrast < 0.25 {
+                    continue
+                }
+                if e.defectType == .hairOrLint && (item.sumSpecular / fArea) >= 0.65 && settings.specularHighlightProtection >= 0.40 && e.area >= 300 {
+                    continue
+                }
+                if isDefocusBorderline && e.area > 350 && aneDefMax < 0.45 {
                     continue
                 }
 
@@ -2569,57 +2783,94 @@ public enum DefectDetector: Sendable {
                 let isUncorroborated = aneDefMax < 0.20
                 var uncorroboratedCanConfirm = false
                 if isUncorroborated {
-                    guard e.passesClassicalGuards, meanBgNoise < 0.006, meanEdge < 0.20, meanText < 0.18 else {
-                        continue
-                    }
-                    if e.defectType == .smudge && (e.area > 600 || meanBgNoise >= 0.004 || meanEdge >= 0.15) {
-                        continue
-                    }
-                    if e.defectType == .hairOrLint {
-                        guard e.meanZ >= 3.5, e.meanRawContrast >= 0.04, e.area <= 2000 else { continue }
-                        uncorroboratedCanConfirm = true
-                    } else if e.area <= 140 && e.meanZ >= 3.8 && e.meanRawContrast >= 0.08 {
-                        uncorroboratedCanConfirm = true
-                    } else if e.area <= 120 && e.meanZ >= 2.8 && e.meanRawContrast >= 0.025 {
-                        uncorroboratedCanConfirm = false
+                    if compactTangentPinpoint {
+                        uncorroboratedCanConfirm = meanTangentZ >= 5.2 && e.meanRawContrast >= 0.065
                     } else {
-                        continue
+                        guard e.passesClassicalGuards,
+                              meanBgNoise < 0.0045,
+                              meanEdge < 0.14,
+                              meanEdgeBand16 < 0.35,
+                              meanText < 0.14 else {
+                            continue
+                        }
+                        if e.defectType == .smudge && (e.area > 250 || meanBgNoise >= 0.003 || meanEdge >= 0.08 || meanText >= 0.08 || e.meanZ < 4.0) {
+                            continue
+                        }
+                        if e.defectType == .hairOrLint {
+                            guard e.meanZ >= 3.8, e.meanRawContrast >= 0.045, e.area <= 2000 else { continue }
+                            uncorroboratedCanConfirm = true
+                        } else if e.area <= 140 && e.meanZ >= 3.8 && e.meanRawContrast >= 0.08 {
+                            uncorroboratedCanConfirm = true
+                        } else if e.area <= 120 && e.meanZ >= 2.8 && e.meanRawContrast >= 0.025 {
+                            uncorroboratedCanConfirm = false
+                        } else if isDefocusBorderline && e.area <= 350 {
+                            uncorroboratedCanConfirm = false
+                        } else {
+                            continue
+                        }
                     }
                 } else {
-                    if !e.passesClassicalGuards && aneDefMax < 0.42 {
+                    if !e.passesClassicalGuards && aneDefMax < 0.42 && !compactTangentPinpoint {
+                        continue
+                    }
+                    let tangentVerifiedDefect = (item.compactTangentVotes > 0 && e.meanZ >= 5.0 && meanEdge < 0.22 && meanText < 0.20)
+                    if !e.passesClassicalGuards && (meanEdge >= 0.28 || meanText >= 0.22) && !compactTangentPinpoint {
+                        continue
+                    }
+                    if !e.passesClassicalGuards && e.meanTexture >= 0.35 && !compactTangentPinpoint && !(aneDefMax >= 0.55 && tangentVerifiedDefect) {
                         continue
                     }
                 }
 
                 // 3. Fuse ANE + Classical Physics confidence calibration
                 let aneCore = 0.65 * aneDefMax + 0.35 * aneDefMean
-                let aneConf: Float
+                let rawAneConf: Float
                 if aneCore >= 0.55 {
                     let t = min(1.0, (aneCore - 0.55) / 0.35)
-                    aneConf = min(0.99, 0.81 + t * 0.17)
+                    rawAneConf = min(0.99, 0.81 + t * 0.17)
                 } else if aneCore >= 0.34 {
-                    aneConf = 0.46 + ((aneCore - 0.34) / 0.21) * 0.24
+                    rawAneConf = 0.46 + ((aneCore - 0.34) / 0.21) * 0.24
                 } else {
-                    aneConf = aneCore * 1.15
+                    rawAneConf = aneCore * 1.15
                 }
+                let textAneDiscount: Float = meanText >= 0.18 ? 0.45 * meanText : 0.0
+                let aneConf = max(0.0, rawAneConf - textAneDiscount)
 
                 let chromaBoost: Float = e.meanChromaContrast >= 0.045
                     ? min(0.18, (e.meanChromaContrast - 0.03) * 1.4)
                     : 0.0
-                let physConf = min(max(e.stage1Confidence + chromaBoost, 0.0), 0.99)
+                let tangentBoost: Float = (compactTangentPinpoint && e.meanRawContrast >= 0.065)
+                    ? min(0.14, (meanTangentZ - 4.5) * 0.05)
+                    : 0.0
+                let physConf = min(max(e.stage1Confidence + chromaBoost + tangentBoost, 0.0), 0.99)
 
                 var finalConf: Float
-                if aneProtVeto && (cleanSurfaceSharpSpeck || cleanSurfaceCrossHair) {
+                if aneProtVeto && compactTangentPinpoint {
+                    finalConf = (meanTangentZ >= 5.2 && e.meanRawContrast >= 0.065)
+                        ? max(physConf, min(0.84, settings.confidenceAutoThreshold + 0.02))
+                        : min(physConf, settings.confidenceAutoThreshold - 0.03)
+                } else if aneProtVeto && (cleanSurfaceSharpSpeck || cleanSurfaceCrossHair) {
                     finalConf = (e.meanZ >= 5.2 && e.meanRawContrast >= 0.15)
                         ? physConf
                         : min(physConf, settings.confidenceAutoThreshold - 0.03)
                 } else if aneProtVeto && cleanSurfaceSubtleSpeck {
                     finalConf = min(physConf, settings.confidenceAutoThreshold - 0.03)
                 } else if isUncorroborated {
-                    finalConf = uncorroboratedCanConfirm ? physConf : min(physConf, settings.confidenceAutoThreshold - 0.03)
+                    finalConf = uncorroboratedCanConfirm
+                        ? max(physConf, (compactTangentPinpoint && e.meanRawContrast >= 0.065) ? min(0.84, settings.confidenceAutoThreshold + 0.02) : 0.0)
+                        : min(physConf, settings.confidenceAutoThreshold - 0.03)
                 } else {
-                    let boost: Float = (aneDefMax >= 0.34 && e.passesClassicalGuards) ? 0.06 : 0.0
-                    finalConf = min(0.99, max(physConf, aneConf) + boost)
+                    let contrastScale = min(1.0, e.meanRawContrast / 0.08)
+                    let boost: Float = (aneDefMax >= 0.34 && (e.passesClassicalGuards || compactTangentPinpoint)) ? 0.06 * contrastScale : 0.0
+                    let cappedAneConf = e.meanRawContrast < 0.06 ? min(aneConf, 0.83) : aneConf
+                    finalConf = min(0.99, max(physConf, cappedAneConf) + boost)
+                    if e.meanRawContrast < 0.06 {
+                        finalConf = min(finalConf, 0.83)
+                    }
+                }
+
+                if isDefocusBorderline && aneDefMax < 0.45 {
+                    finalConf = min(finalConf, settings.confidenceAutoThreshold - 0.04)
                 }
 
                 guard finalConf >= 0.46 else { continue }
@@ -3131,11 +3382,101 @@ public enum DefectDetector: Sendable {
         return out
     }
 
+    /// Samples local perceptual `CIE L*`, all-angle tangent SNR, and `DustSegANE` probability
+    /// in a `64x64` patch centered at a user-clicked missed speck `(x, y)` to recommend a
+    /// calibrated sensitivity boost and promote subtle nearby missed specks.
+    public static func sampleDustCalibration(
+        at point: MaskPoint,
+        in buffer: ImageBuffer16,
+        profile: MaterialProfile,
+        settings: RetouchSettings,
+        zones: [RetouchZone] = []
+    ) -> SampleDustCalibrationResult {
+        let px = min(max(Int(point.x.rounded()), 0), max(0, buffer.width - 1))
+        let py = min(max(Int(point.y.rounded()), 0), max(0, buffer.height - 1))
+        let patchRect = PixelRect(x: px - 32, y: py - 32, width: 64, height: 64)
+            .clamped(toWidth: buffer.width, height: buffer.height)
+        guard !patchRect.isEmpty else {
+            return SampleDustCalibrationResult(
+                point: point,
+                localCIELStar: 0,
+                localTangentZ: 0,
+                localANEScore: 0,
+                detectedPolarity: .brightDust,
+                recommendedSensitivityBoost: 0.08
+            )
+        }
+
+        let roi = buffer.extractFloat32ROI(rect: patchRect)
+        let lStar = LocalTangentField.computeCIELStar(roi: roi)
+        let field = LocalTangentField.compute(lStar: lStar, width: patchRect.width, height: patchRect.height)
+        let stats = LocalTangentField.tangent1DMedianStats(field: field, halfWindow: 9)
+
+        let lx = px - patchRect.x
+        let ly = py - patchRect.y
+        let w = patchRect.width
+        let h = patchRect.height
+
+        var peakAbsRes: Float = 0
+        var signedPeakRes: Float = 0
+        var peakZ: Float = 0
+        var centerL: Float = lStar[ly * w + lx]
+        for dy in -2...2 {
+            let sy = min(max(ly + dy, 0), h - 1)
+            for dx in -2...2 {
+                let sx = min(max(lx + dx, 0), w - 1)
+                let idx = sy * w + sx
+                let res = stats.residual[idx]
+                let noise = max(0.005, stats.mad[idx])
+                let z = abs(res) / noise
+                if abs(res) > peakAbsRes {
+                    peakAbsRes = abs(res)
+                    signedPeakRes = res
+                    centerL = lStar[idx]
+                }
+                if z > peakZ { peakZ = z }
+            }
+        }
+
+        var localAne: Float = 0
+        if let aneMaps = try? DustSegANEDetector.shared.predictMaps(
+            in: buffer,
+            roiRect: patchRect,
+            zones: zones,
+            useZoneMasking: settings.useZoneMasking
+        ) {
+            for dy in -2...2 {
+                let sy = min(max(ly + dy, 0), h - 1)
+                for dx in -2...2 {
+                    let sx = min(max(lx + dx, 0), w - 1)
+                    let idx = sy * w + sx
+                    let s = max(aneMaps.brightDust[idx], max(aneMaps.darkDust[idx], aneMaps.hair[idx]))
+                    if s > localAne { localAne = s }
+                }
+            }
+        }
+
+        let polarity: DefectType = signedPeakRes >= 0 ? .brightDust : .darkDust
+        // Compute gentle calibrated sensitivity boost based on how faint the missed speck is
+        let zDeficit = max(0.0, 4.8 - peakZ)
+        let boost = min(0.28, max(0.06, 0.06 + 0.045 * zDeficit + (peakAbsRes < 0.04 ? 0.04 : 0.0)))
+
+        return SampleDustCalibrationResult(
+            point: point,
+            localCIELStar: centerL,
+            localTangentZ: peakZ,
+            localANEScore: localAne,
+            detectedPolarity: polarity,
+            recommendedSensitivityBoost: boost
+        )
+    }
+
     private static func buildResult(
         width: Int,
         height: Int,
         candidates: [DefectCandidate],
         protectionMaps: ProtectionMapSet?,
+        defocusMap: DefocusMapResult? = nil,
         diagnostics: DetectionDiagnostics? = nil
     ) -> DetectionResult {
         var confirmed = BitMask(width: width, height: height)
@@ -3157,6 +3498,7 @@ public enum DefectDetector: Sendable {
             confirmedMask: confirmed,
             uncertainMask: uncertain,
             protectionMaps: protectionMaps,
+            defocusMap: defocusMap,
             diagnostics: diagnostics
         )
     }

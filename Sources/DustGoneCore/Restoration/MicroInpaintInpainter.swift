@@ -12,20 +12,22 @@ public enum MicroInpaintError: Error, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .modelNotAvailable:
-            return "MicroInpaintFP32.mlmodelc was not found in Application Support, Bundle resources, or build/models/."
+            return "MicroInpaintANE.mlmodelc was not found in Application Support, Bundle resources, or build/models/."
         case .invalidDimensions(let w, let h):
             return "Invalid ROI dimensions for MicroInpaintInpainter: \(w)x\(h)"
         case .predictionOutputMissing(let name):
-            return "Core ML prediction did not return expected Float32 tensor '\(name)'."
+            return "Core ML prediction did not return expected tensor '\(name)'."
         case .arrayCreationFailed:
-            return "Failed to allocate MLMultiArray for MicroInpaintFP32 inference."
+            return "Failed to allocate MLMultiArray for MicroInpaintANE inference."
         }
     }
 }
 
-/// Actor-managed lazy Core ML (`MicroInpaintFP32.mlmodelc`) Float32 `128x128` macro-texture
-/// inpainter (`[1, 3, 128, 128]` Float32 NCHW in `[0, 1]` sRGB, `[1, 1, 128, 128]` Float32
-/// `{0, 1}` mask). Automatically releases unified memory via `unload()` or after 30s idle.
+/// Actor-managed lazy Core ML (`MicroInpaintANE.mlmodelc`) Float16 `128x128` ANE macro-texture
+/// inpainter (`input: Float16[1, 4, 128, 128]` NCHW `[R, G, B, mask]` with masked pixels zeroed
+/// -> `restored: Float16[1, 3, 128, 128]` in `[0, 1]` sRGB), composited via 16-bit scene-linear
+/// Screened Poisson gradient-domain blending so seams are invisible and unmasked pixels remain
+/// 100% bit-for-bit identical. Automatically releases unified memory via `unload()` or 30s idle.
 public actor MicroInpaintInpainter {
     public static let shared = MicroInpaintInpainter()
     public static let inputSize = 128
@@ -55,32 +57,42 @@ public actor MicroInpaintInpainter {
             candidates.append(URL(fileURLWithPath: envPath))
         }
 
+        let modelNames = ["MicroInpaintANE", "MicroInpaintFP32"]
+
         if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-            candidates.append(
-                appSupport
-                    .appendingPathComponent("DustGone", isDirectory: true)
-                    .appendingPathComponent("Models", isDirectory: true)
-                    .appendingPathComponent("MicroInpaintFP32.mlmodelc", isDirectory: true)
-            )
+            for name in modelNames {
+                candidates.append(
+                    appSupport
+                        .appendingPathComponent("DustGone", isDirectory: true)
+                        .appendingPathComponent("Models", isDirectory: true)
+                        .appendingPathComponent("\(name).mlmodelc", isDirectory: true)
+                )
+            }
         }
 
-        if let bundleURL = Bundle.main.url(forResource: "MicroInpaintFP32", withExtension: "mlmodelc") {
-            candidates.append(bundleURL)
+        for name in modelNames {
+            if let bundleURL = Bundle.main.url(forResource: name, withExtension: "mlmodelc") {
+                candidates.append(bundleURL)
+            }
         }
 
         for bundle in Bundle.allBundles {
-            if let url = bundle.url(forResource: "MicroInpaintFP32", withExtension: "mlmodelc") {
-                candidates.append(url)
+            for name in modelNames {
+                if let url = bundle.url(forResource: name, withExtension: "mlmodelc") {
+                    candidates.append(url)
+                }
             }
         }
 
         let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
-        candidates.append(
-            cwd
-                .appendingPathComponent("build", isDirectory: true)
-                .appendingPathComponent("models", isDirectory: true)
-                .appendingPathComponent("MicroInpaintFP32.mlmodelc", isDirectory: true)
-        )
+        for name in modelNames {
+            candidates.append(
+                cwd
+                    .appendingPathComponent("build", isDirectory: true)
+                    .appendingPathComponent("models", isDirectory: true)
+                    .appendingPathComponent("\(name).mlmodelc", isDirectory: true)
+            )
+        }
 
         return candidates
     }
@@ -157,10 +169,11 @@ public actor MicroInpaintInpainter {
         }
     }
 
-    // MARK: - Float32 Inference
+    // MARK: - Inference & 16-Bit Scene-Linear Poisson Composite
 
-    /// Runs Float32 Core ML `MicroInpaintFP32` (`128x128`) inpainting on `roi` inside `mask`,
-    /// converting wide-gamut ROIs to sRGB Float32 and back to `sourceColorSpace` without uint8 rounding.
+    /// Runs Core ML `MicroInpaintANE` (`Float16[1, 4, 128, 128] -> [1, 3, 128, 128]`)
+    /// inpainting on `roi` inside `mask`, converting wide-gamut ROIs to sRGB and compositing back
+    /// via 16-bit scene-linear Screened Poisson gradient-domain blending with `0` outside-mask diffs.
     public func inpaint(
         roi: PlanarFloatROI,
         mask: [Bool],
@@ -220,11 +233,24 @@ public actor MicroInpaintInpainter {
                     let sx = reflectIndex(cx - offsetX, limit: width)
                     let sIdx = srcRow + sx
                     let dIdx = dstRow + cx
-                    padR[dIdx] = min(max(srgbROI.red[sIdx], 0.0), 1.0)
-                    padG[dIdx] = min(max(srgbROI.green[sIdx], 0.0), 1.0)
-                    padB[dIdx] = min(max(srgbROI.blue[sIdx], 0.0), 1.0)
-                    if inY && cx >= offsetX && cx < offsetX + width {
-                        padM[dIdx] = mask[sIdx] ? 1.0 : 0.0
+                    let isMasked = mask[sIdx]
+                    if isMasked && (inY && cx >= offsetX && cx < offsetX + width) {
+                        // Exact [v4-microinpaint-spec]: zero RGB at masked pixels
+                        padR[dIdx] = 0.0
+                        padG[dIdx] = 0.0
+                        padB[dIdx] = 0.0
+                        padM[dIdx] = 1.0
+                    } else if isMasked {
+                        // Reflected border hit a masked pixel: neutralize without setting foreground mask outside ROI
+                        padR[dIdx] = 0.0
+                        padG[dIdx] = 0.0
+                        padB[dIdx] = 0.0
+                        padM[dIdx] = 1.0
+                    } else {
+                        padR[dIdx] = min(max(srgbROI.red[sIdx], 0.0), 1.0)
+                        padG[dIdx] = min(max(srgbROI.green[sIdx], 0.0), 1.0)
+                        padB[dIdx] = min(max(srgbROI.blue[sIdx], 0.0), 1.0)
+                        padM[dIdx] = 0.0
                     }
                 }
             }
@@ -254,12 +280,23 @@ public actor MicroInpaintInpainter {
             }
             restoredSRGB = PlanarFloatROI(rect: roi.rect, red: outR, green: outG, blue: outB)
         } else {
-            let dsR = resizePlanarFloat(srgbROI.red, srcW: width, srcH: height, dstW: modelSize, dstH: modelSize)
-            let dsG = resizePlanarFloat(srgbROI.green, srcW: width, srcH: height, dstW: modelSize, dstH: modelSize)
-            let dsB = resizePlanarFloat(srgbROI.blue, srcW: width, srcH: height, dstW: modelSize, dstH: modelSize)
+            var dsR = resizePlanarFloat(srgbROI.red, srcW: width, srcH: height, dstW: modelSize, dstH: modelSize)
+            var dsG = resizePlanarFloat(srgbROI.green, srcW: width, srcH: height, dstW: modelSize, dstH: modelSize)
+            var dsB = resizePlanarFloat(srgbROI.blue, srcW: width, srcH: height, dstW: modelSize, dstH: modelSize)
             let maskFloat = mask.map { $0 ? Float(1.0) : Float(0.0) }
             let dsMaskRaw = resizePlanarFloat(maskFloat, srcW: width, srcH: height, dstW: modelSize, dstH: modelSize)
             let dsMask = dsMaskRaw.map { $0 >= 0.25 ? Float(1.0) : Float(0.0) }
+            for i in 0..<dsMask.count {
+                if dsMask[i] > 0.5 {
+                    dsR[i] = 0.0
+                    dsG[i] = 0.0
+                    dsB[i] = 0.0
+                } else {
+                    dsR[i] = min(max(dsR[i], 0.0), 1.0)
+                    dsG[i] = min(max(dsG[i], 0.0), 1.0)
+                    dsB[i] = min(max(dsB[i], 0.0), 1.0)
+                }
+            }
 
             let (outR128, outG128, outB128) = try runModel128(
                 model: mlModel,
@@ -298,10 +335,39 @@ public actor MicroInpaintInpainter {
             to: sourceColorSpace
         )
 
-        var finalR = convertedBack.red
-        var finalG = convertedBack.green
-        var finalB = convertedBack.blue
-        for i in 0..<(width * height) where !mask[i] {
+        // Strict 16-bit scene-linear Screened Poisson composite eliminates Float16 quantization
+        // steps at mask borders while keeping all outside-mask pixels 100% bit-for-bit identical.
+        let linearOrig = ColorSpaceManager.linearizeROI(roi, colorSpace: sourceColorSpace)
+        var linearPred = ColorSpaceManager.linearizeROI(convertedBack, colorSpace: sourceColorSpace)
+        let count = width * height
+        for i in 0..<count where !mask[i] {
+            linearPred.red[i] = linearOrig.red[i]
+            linearPred.green[i] = linearOrig.green[i]
+            linearPred.blue[i] = linearOrig.blue[i]
+        }
+
+        let poissonLinear = PoissonBlender.blend(
+            base: linearPred,
+            hfDetail: PlanarFloatROI(rect: roi.rect, fill: 0),
+            coreMask: mask,
+            lambda: 0.035,
+            maxIterations: 140,
+            tolerance: 5e-6
+        )
+        let noiseParams = SensorNoiseModel.fit(roi: linearOrig, mask: mask, annulusRadius: 12)
+        let noiseSeed = UInt64(abs(roi.rect.x &* 73856093 ^ roi.rect.y &* 19349663 ^ count))
+        let matchedLinear = SensorNoiseModel.synthesizeDeficitNoise(
+            restored: poissonLinear,
+            mask: mask,
+            model: noiseParams,
+            seed: noiseSeed
+        )
+        let delinearized = ColorSpaceManager.delinearizeROI(matchedLinear, colorSpace: sourceColorSpace)
+
+        var finalR = delinearized.red
+        var finalG = delinearized.green
+        var finalB = delinearized.blue
+        for i in 0..<count where !mask[i] {
             finalR[i] = roi.red[i]
             finalG[i] = roi.green[i]
             finalB[i] = roi.blue[i]
@@ -309,9 +375,140 @@ public actor MicroInpaintInpainter {
         return PlanarFloatROI(rect: roi.rect, red: finalR, green: finalG, blue: finalB)
     }
 
-    // MARK: - Core ML Tensor Execution
+    // MARK: - Core ML Tensor Execution (Float16 ANE 4-Ch & Legacy FP32 Fallback)
 
     private func runModel128(
+        model: MLModel,
+        r: [Float],
+        g: [Float],
+        b: [Float],
+        mask: [Float]
+    ) throws -> (r: [Float], g: [Float], b: [Float]) {
+        if let inputDesc = model.modelDescription.inputDescriptionsByName["input"],
+           let constraint = inputDesc.multiArrayConstraint,
+           constraint.shape.count == 4,
+           constraint.shape[1].intValue == 4 {
+            let inputType = constraint.dataType == .float32 ? MLMultiArrayDataType.float32 : MLMultiArrayDataType.float16
+            return try runANE4ChannelModel128(
+                model: model,
+                inputDataType: inputType,
+                r: r,
+                g: g,
+                b: b,
+                mask: mask
+            )
+        }
+        return try runLegacyFP32Model128(model: model, r: r, g: g, b: b, mask: mask)
+    }
+
+    private func runANE4ChannelModel128(
+        model: MLModel,
+        inputDataType: MLMultiArrayDataType,
+        r: [Float],
+        g: [Float],
+        b: [Float],
+        mask: [Float]
+    ) throws -> (r: [Float], g: [Float], b: [Float]) {
+        let size = Self.inputSize
+        let planeCount = size * size
+
+        guard let inputArray = try? MLMultiArray(
+            shape: [1, 4, NSNumber(value: size), NSNumber(value: size)],
+            dataType: inputDataType
+        ) else {
+            throw MicroInpaintError.arrayCreationFailed
+        }
+
+        let cStride = inputArray.strides[1].intValue
+        let yStride = inputArray.strides[2].intValue
+        let xStride = inputArray.strides[3].intValue
+
+        if inputDataType == .float32 {
+            let ptr = inputArray.dataPointer.assumingMemoryBound(to: Float.self)
+            if cStride == planeCount && yStride == size && xStride == 1 {
+                r.withUnsafeBufferPointer { ptr.update(from: $0.baseAddress!, count: planeCount) }
+                g.withUnsafeBufferPointer { ptr.advanced(by: planeCount).update(from: $0.baseAddress!, count: planeCount) }
+                b.withUnsafeBufferPointer { ptr.advanced(by: planeCount * 2).update(from: $0.baseAddress!, count: planeCount) }
+                mask.withUnsafeBufferPointer { ptr.advanced(by: planeCount * 3).update(from: $0.baseAddress!, count: planeCount) }
+            } else {
+                for y in 0..<size {
+                    for x in 0..<size {
+                        let srcIdx = y * size + x
+                        let base = y * yStride + x * xStride
+                        ptr[base] = r[srcIdx]
+                        ptr[cStride + base] = g[srcIdx]
+                        ptr[2 * cStride + base] = b[srcIdx]
+                        ptr[3 * cStride + base] = mask[srcIdx]
+                    }
+                }
+            }
+        } else {
+            #if arch(arm64)
+            let ptr = inputArray.dataPointer.assumingMemoryBound(to: Float16.self)
+            for y in 0..<size {
+                for x in 0..<size {
+                    let srcIdx = y * size + x
+                    let base = y * yStride + x * xStride
+                    ptr[base] = Float16(r[srcIdx])
+                    ptr[cStride + base] = Float16(g[srcIdx])
+                    ptr[2 * cStride + base] = Float16(b[srcIdx])
+                    ptr[3 * cStride + base] = Float16(mask[srcIdx])
+                }
+            }
+            #else
+            throw MicroInpaintError.arrayCreationFailed
+            #endif
+        }
+
+        let inputProvider = try MLDictionaryFeatureProvider(dictionary: [
+            "input": MLFeatureValue(multiArray: inputArray)
+        ])
+
+        let prediction = try model.prediction(from: inputProvider)
+        guard let outputArray = (prediction.featureValue(for: "restored") ?? prediction.featureValue(for: "output"))?.multiArrayValue else {
+            throw MicroInpaintError.predictionOutputMissing("restored")
+        }
+
+        let outCStride = outputArray.strides[1].intValue
+        let outYStride = outputArray.strides[2].intValue
+        let outXStride = outputArray.strides[3].intValue
+
+        var outR = [Float](repeating: 0, count: planeCount)
+        var outG = [Float](repeating: 0, count: planeCount)
+        var outB = [Float](repeating: 0, count: planeCount)
+
+        if outputArray.dataType == .float32 {
+            let outPtr = outputArray.dataPointer.assumingMemoryBound(to: Float.self)
+            for y in 0..<size {
+                for x in 0..<size {
+                    let dstIdx = y * size + x
+                    let base = y * outYStride + x * outXStride
+                    outR[dstIdx] = min(max(outPtr[base], 0.0), 1.0)
+                    outG[dstIdx] = min(max(outPtr[outCStride + base], 0.0), 1.0)
+                    outB[dstIdx] = min(max(outPtr[2 * outCStride + base], 0.0), 1.0)
+                }
+            }
+        } else {
+            #if arch(arm64)
+            let outPtr = outputArray.dataPointer.assumingMemoryBound(to: Float16.self)
+            for y in 0..<size {
+                for x in 0..<size {
+                    let dstIdx = y * size + x
+                    let base = y * outYStride + x * outXStride
+                    outR[dstIdx] = min(max(Float(outPtr[base]), 0.0), 1.0)
+                    outG[dstIdx] = min(max(Float(outPtr[outCStride + base]), 0.0), 1.0)
+                    outB[dstIdx] = min(max(Float(outPtr[2 * outCStride + base]), 0.0), 1.0)
+                }
+            }
+            #else
+            throw MicroInpaintError.predictionOutputMissing("restored")
+            #endif
+        }
+
+        return (outR, outG, outB)
+    }
+
+    private func runLegacyFP32Model128(
         model: MLModel,
         r: [Float],
         g: [Float],

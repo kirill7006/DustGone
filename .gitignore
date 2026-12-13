@@ -3,12 +3,14 @@ build/
 .swiftpm/
 .bench-venv/
 .v3-venv/
+.v4-venv/
 *.mlpackage/
 *.mlmodelc/
 *.pt
 *.onnx
 testdata/generated/
 testdata/web_corpus/
+testdata/v4_corpus/
 *.zip
 .DS_Store
 scratch/

@@ -92,6 +92,8 @@ public actor RetouchSession {
     public private(set) var lastRestorationResult: RestorationResult?
     public private(set) var editHistory: EditHistory
     public private(set) var revision: Int = 0
+    public private(set) var sampleDustSensitivityBoost: Float = 0.0
+    private var recordedManualActions: [EditHistoryRecord] = []
 
     private var sessionUndoStack: [SessionUndoAction] = []
     private var sessionRedoStack: [SessionUndoAction] = []
@@ -446,7 +448,19 @@ public actor RetouchSession {
 
     @discardableResult
     public func detect(includeProtectionMaps: Bool = false) async throws -> DetectionResult {
-        try await detect(parameters: currentDetectParameters(includeProtectionMaps: includeProtectionMaps))
+        if profile == .autoMaterial && settings.autoDetectMaterialZones {
+            let hasSubject = zones.contains { $0.enabled && $0.kind == .subjectAuto }
+            if !hasSubject && settings.autoIsolateOnOpen && settings.autoIsolateSubject {
+                _ = try? await selectSubjectAuto()
+            }
+            let hasMaterialZones = zones.contains {
+                $0.enabled && ($0.kind == .materialFDM || $0.kind == .materialPlastic || $0.kind == .materialGlass || $0.materialOverride != nil)
+            }
+            if !hasMaterialZones {
+                _ = try? await autoDetectMaterialZones()
+            }
+        }
+        return try await detect(parameters: currentDetectParameters(includeProtectionMaps: includeProtectionMaps))
     }
 
     @discardableResult
@@ -587,6 +601,16 @@ public actor RetouchSession {
         }
 
         if !restoreImmediately {
+            recordedManualActions.append(EditHistoryRecord(
+                kind: .brush,
+                xPoints: points.map(\.x),
+                yPoints: points.map(\.y),
+                radius: radius,
+                algorithm: algorithm,
+                maskExpansion: options.maskExpansion,
+                restorationIntensity: options.restorationIntensity,
+                allowML: options.allowML
+            ))
             return dirtyRect
         }
 
@@ -608,6 +632,16 @@ public actor RetouchSession {
             algorithm: algorithm ?? .adaptive,
             options: options
         )
+        recordedManualActions.append(EditHistoryRecord(
+            kind: .brush,
+            xPoints: points.map(\.x),
+            yPoints: points.map(\.y),
+            radius: radius,
+            algorithm: algorithm,
+            maskExpansion: options.maskExpansion,
+            restorationIntensity: options.restorationIntensity,
+            allowML: options.allowML
+        ))
         return dirtyRect
     }
 
@@ -681,6 +715,12 @@ public actor RetouchSession {
             }
         }
 
+        recordedManualActions.append(EditHistoryRecord(
+            kind: .eraser,
+            xPoints: points.map(\.x),
+            yPoints: points.map(\.y),
+            radius: radius
+        ))
         return dirtyRect
     }
 
@@ -709,6 +749,16 @@ public actor RetouchSession {
             algorithm: algorithm ?? .adaptive,
             options: options
         )
+        recordedManualActions.append(EditHistoryRecord(
+            kind: .spotHeal,
+            xPoints: [center.x],
+            yPoints: [center.y],
+            radius: searchRadius,
+            algorithm: algorithm,
+            maskExpansion: options.maskExpansion,
+            restorationIntensity: options.restorationIntensity,
+            allowML: options.allowML
+        ))
         return spot.rect
     }
 
@@ -738,6 +788,17 @@ public actor RetouchSession {
             algorithm: algorithm ?? .directional,
             options: options
         )
+        recordedManualActions.append(EditHistoryRecord(
+            kind: .hairTrace,
+            xPoints: guidePoints.map(\.x),
+            yPoints: guidePoints.map(\.y),
+            radius: brushWidth,
+            snapRadius: snapRadius,
+            algorithm: algorithm,
+            maskExpansion: options.maskExpansion,
+            restorationIntensity: options.restorationIntensity,
+            allowML: options.allowML
+        ))
         return trace.rect
     }
 
@@ -815,6 +876,7 @@ public actor RetouchSession {
                 settings: settings,
                 profile: profile,
                 options: options,
+                defocusMap: lastDetectionResult?.defocusMap,
                 zones: zones
             )
             workingBuffer = buf
@@ -915,6 +977,8 @@ public actor RetouchSession {
                 settings: settings,
                 profile: profile,
                 options: options,
+                protectionMaps: lastDetectionResult?.protectionMaps,
+                defocusMap: lastDetectionResult?.defocusMap,
                 zones: zones,
                 progress: progress
             )
@@ -998,6 +1062,8 @@ public actor RetouchSession {
         manualEraserMask.clearAll()
         changedMask.clearAll()
         editHistory.clear()
+        recordedManualActions.removeAll(keepingCapacity: false)
+        sampleDustSensitivityBoost = 0.0
         sessionUndoStack.removeAll(keepingCapacity: false)
         sessionRedoStack.removeAll(keepingCapacity: false)
         if clearZones {
@@ -1005,6 +1071,204 @@ public actor RetouchSession {
         }
         lastRestorationResult = nil
         bumpRevision()
+    }
+
+    // MARK: - Sample-Dust Calibration & Non-Destructive Recipe State
+
+    /// Samples local perceptual CIE L*, tangent SNR, and ANE score at a user-clicked missed
+    /// speck, promotes any nearby uncertain/disabled candidate, and raises local detection sensitivity.
+    @discardableResult
+    public func sampleDustAtPoint(_ point: MaskPoint) -> SampleDustCalibrationResult {
+        let cal = DefectDetector.sampleDustCalibration(
+            at: point,
+            in: workingBuffer,
+            profile: profile,
+            settings: settings,
+            zones: zones
+        )
+
+        sampleDustSensitivityBoost = min(0.35, max(sampleDustSensitivityBoost, cal.recommendedSensitivityBoost))
+        let baseSettings = profile.defaultSettings
+        settings.sensitivity = min(0.95, max(settings.sensitivity, baseSettings.sensitivity + sampleDustSensitivityBoost))
+        settings.defocusDustSensitivity = min(0.95, max(settings.defocusDustSensitivity, baseSettings.defocusDustSensitivity + sampleDustSensitivityBoost * 0.7))
+
+        // Promote any matching nearby candidate under/near the clicked point
+        let px = Int(point.x.rounded())
+        let py = Int(point.y.rounded())
+        var promotedAny = false
+        for i in candidates.indices {
+            let expanded = candidates[i].bounds.expanded(by: 6, clampedToWidth: workingBuffer.width, height: workingBuffer.height)
+            if expanded.contains(x: px, y: py) {
+                candidates[i].tier = .confirmed
+                candidates[i].isEnabled = true
+                promotedAny = true
+            }
+        }
+        if promotedAny {
+            bumpRevision()
+        }
+        return cal
+    }
+
+    /// Exports a compact, memory-free recipe capturing all zones, settings, candidate triage
+    /// overrides, and manual brush/spot/hair actions for per-image batch export or session restore.
+    public func exportEditState(
+        maskExpansion: Int = 0,
+        restorationIntensity: Float = 1.0,
+        allowML: Bool = false
+    ) -> ImageEditState {
+        var overrides: [CandidateSpatialOverride] = []
+        overrides.reserveCapacity(candidates.count / 4 + 1)
+        for cand in candidates {
+            let modeDefaultEnabled: Bool
+            switch mode {
+            case .automatic, .semiAutomatic:
+                modeDefaultEnabled = (cand.tier == .confirmed)
+            case .manual:
+                modeDefaultEnabled = false
+            }
+            if cand.isEnabled != modeDefaultEnabled {
+                overrides.append(CandidateSpatialOverride(
+                    candidateID: cand.id,
+                    bounds: cand.bounds,
+                    type: cand.type,
+                    isEnabled: cand.isEnabled,
+                    tier: cand.tier
+                ))
+            }
+        }
+
+        return ImageEditState(
+            profile: profile,
+            mode: mode,
+            settings: settings,
+            zones: zones,
+            candidateOverrides: overrides,
+            manualActions: recordedManualActions,
+            maskExpansion: maskExpansion,
+            restorationIntensity: restorationIntensity,
+            allowML: allowML,
+            sampleDustSensitivityBoost: sampleDustSensitivityBoost
+        )
+    }
+
+    /// Applies an `ImageEditState` recipe onto this session, optionally re-running detection,
+    /// spatial candidate overrides, restoration, and recorded manual actions.
+    public func applyEditState(
+        _ state: ImageEditState,
+        replayDetectionAndEdits: Bool = true
+    ) async throws {
+        try Task.checkCancellation()
+        resetToOriginal(clearZones: true)
+
+        self.profile = state.profile
+        self.mode = state.mode
+        self.settings = state.settings
+        self.zones = state.zones
+        self.sampleDustSensitivityBoost = state.sampleDustSensitivityBoost
+        bumpRevision()
+
+        guard replayDetectionAndEdits else { return }
+
+        _ = try await detect(includeProtectionMaps: false)
+        applyCandidateOverrides(state.candidateOverrides)
+        let opts = RestorationOptions(
+            allowML: state.allowML,
+            restorationIntensity: state.restorationIntensity,
+            maskExpansion: state.maskExpansion
+        )
+        _ = try await restore(options: opts)
+        try await replayManualActions(state.manualActions)
+    }
+
+    /// Matches saved `CandidateSpatialOverride`s by UUID first, then by spatial overlap / centroid proximity.
+    public func applyCandidateOverrides(_ overrides: [CandidateSpatialOverride]) {
+        guard !overrides.isEmpty, !candidates.isEmpty else { return }
+        for ov in overrides {
+            if let exactID = ov.candidateID,
+               let idx = candidates.firstIndex(where: { $0.id == exactID }) {
+                candidates[idx].isEnabled = ov.isEnabled
+                if let tier = ov.tier { candidates[idx].tier = tier }
+                continue
+            }
+
+            let ovCx = ov.bounds.x + ov.bounds.width / 2
+            let ovCy = ov.bounds.y + ov.bounds.height / 2
+            var bestIdx: Int?
+            var bestScore: Float = 0
+
+            for i in candidates.indices {
+                let c = candidates[i]
+                let inter = c.bounds.intersection(ov.bounds)
+                let iou: Float
+                if !inter.isEmpty {
+                    let unionArea = c.bounds.area + ov.bounds.area - inter.area
+                    iou = unionArea > 0 ? Float(inter.area) / Float(unionArea) : 0
+                } else {
+                    let cCx = c.bounds.x + c.bounds.width / 2
+                    let cCy = c.bounds.y + c.bounds.height / 2
+                    let dist = hypotf(Float(cCx - ovCx), Float(cCy - ovCy))
+                    iou = dist <= 8.0 ? (1.0 - dist / 16.0) * 0.5 : 0
+                }
+                let typeBonus: Float = c.type == ov.type ? 0.15 : 0.0
+                let score = iou > 0 ? iou + typeBonus : 0
+                if score > bestScore {
+                    bestScore = score
+                    bestIdx = i
+                }
+            }
+
+            if let idx = bestIdx {
+                candidates[idx].isEnabled = ov.isEnabled
+                if let tier = ov.tier { candidates[idx].tier = tier }
+            }
+        }
+    }
+
+    /// Replays recorded manual brush, eraser, spot-heal, and hair-trace actions cleanly.
+    public func replayManualActions(_ actions: [EditHistoryRecord]) async throws {
+        for action in actions {
+            try Task.checkCancellation()
+            let count = min(action.xPoints.count, action.yPoints.count)
+            guard count > 0 else { continue }
+            let pts = (0..<count).map { MaskPoint(x: action.xPoints[$0], y: action.yPoints[$0]) }
+            let opts = RestorationOptions(
+                allowML: action.allowML ?? false,
+                restorationIntensity: action.restorationIntensity ?? 1.0,
+                maskExpansion: action.maskExpansion ?? 0
+            )
+            switch action.kind {
+            case .brush:
+                _ = try await applyBrushStroke(
+                    points: pts,
+                    radius: action.radius,
+                    algorithm: action.algorithm,
+                    options: opts,
+                    restoreImmediately: true
+                )
+            case .eraser:
+                _ = try applyEraserStroke(
+                    points: pts,
+                    radius: action.radius,
+                    restoreOriginalPixels: true
+                )
+            case .spotHeal:
+                _ = try await applySpotHeal(
+                    at: pts[0],
+                    searchRadius: action.radius,
+                    algorithm: action.algorithm,
+                    options: opts
+                )
+            case .hairTrace:
+                _ = try await applyHairTrace(
+                    guidePoints: pts,
+                    brushWidth: action.radius,
+                    snapRadius: action.snapRadius,
+                    algorithm: action.algorithm,
+                    options: opts
+                )
+            }
+        }
     }
 
     private func syncChangedMask(in rect: PixelRect) {
@@ -1024,7 +1288,7 @@ public actor RetouchSession {
 
     private func bumpRevision() {
         revision &+= 1
-        previewCache.removeAll { $0.documentID == id && $0.variant == "restored" }
+        previewCache.removeAll { $0.documentID == id && ($0.variant == "restored" || $0.variant.hasPrefix("spotcheck")) }
     }
 
     // MARK: - Fast Preview Rendering (LRU <= 128 MB)
@@ -1045,6 +1309,119 @@ public actor RetouchSession {
         let cgImage = try Self.makeDownscaledPreviewCGImage(from: source, maxDimension: clampedDim)
         previewCache.insert(cgImage, forKey: key)
         return cgImage
+    }
+
+    /// Fast non-destructive CLAHE + high-pass micro-contrast diagnostic preview (`H` hotkey)
+    /// that amplifies subtle dust and hairs on dark/flat substrates without altering pixel buffers.
+    public func makeSpotCheckPreview(
+        maxDimension: Int = 1600,
+        strength: Float = 1.0,
+        showOriginal: Bool = false
+    ) throws -> CGImage {
+        let clampedDim = max(64, maxDimension)
+        let s = min(max(strength, 0.0), 1.0)
+        let variant = "spotcheck_\(showOriginal ? "orig" : "rest")_\(Int((s * 100).rounded()))"
+        let key = PreviewCacheKey(
+            documentID: id,
+            revision: showOriginal ? -1 : revision,
+            maxDimension: clampedDim,
+            variant: variant
+        )
+        if let cached = previewCache.image(forKey: key) {
+            return cached
+        }
+
+        let source = showOriginal ? originalBuffer : workingBuffer
+        let cgImage = try Self.makeSpotCheckCGImage(from: source, maxDimension: clampedDim, strength: s)
+        previewCache.insert(cgImage, forKey: key)
+        return cgImage
+    }
+
+    private static func makeSpotCheckCGImage(
+        from buffer: ImageBuffer16,
+        maxDimension: Int,
+        strength: Float
+    ) throws -> CGImage {
+        let srcW = buffer.width
+        let srcH = buffer.height
+        guard srcW > 0, srcH > 0 else {
+            throw PrecisionImageIOError.failedToCreateCGImage
+        }
+
+        let scale = min(1.0, Double(maxDimension) / Double(max(srcW, srcH)))
+        let dstW = max(1, Int((Double(srcW) * scale).rounded()))
+        let dstH = max(1, Int((Double(srcH) * scale).rounded()))
+        let count = dstW * dstH
+
+        var rArr = [Float](repeating: 0, count: count)
+        var gArr = [Float](repeating: 0, count: count)
+        var bArr = [Float](repeating: 0, count: count)
+        var luma = [Float](repeating: 0, count: count)
+        let inv65535: Float = 1.0 / 65535.0
+
+        for dy in 0..<dstH {
+            let sy = min(srcH - 1, (dy * srcH) / dstH)
+            let srcRow = sy * srcW
+            let dstRow = dy * dstW
+            for dx in 0..<dstW {
+                let sx = min(srcW - 1, (dx * srcW) / dstW)
+                let sIdx = (srcRow + sx) * 3
+                let dIdx = dstRow + dx
+                let r = Float(buffer.pixels[sIdx]) * inv65535
+                let g = Float(buffer.pixels[sIdx + 1]) * inv65535
+                let b = Float(buffer.pixels[sIdx + 2]) * inv65535
+                rArr[dIdx] = r
+                gArr[dIdx] = g
+                bArr[dIdx] = b
+                luma[dIdx] = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            }
+        }
+
+        // Local mean & std (CLAHE-style local gain normalization) + multi-scale high-pass detail boost
+        let (localMean, localMAD) = MorphologyEngine.localMeanAndMAD(luma, width: dstW, height: dstH, windowRadius: 20)
+        let hpSmooth = MorphologyEngine.gaussianBlur(luma, width: dstW, height: dstH, sigma: 2.5)
+
+        var rgba8 = [UInt8](repeating: 255, count: count * 4)
+        for i in 0..<count {
+            let origL = luma[i]
+            let sigma = max(0.022, 1.48 * localMAD[i])
+            let claheL = min(max(0.5 + ((origL - localMean[i]) / sigma) * 0.22, 0.0), 1.0)
+            let hp = (origL - hpSmooth[i]) * 2.8
+            let eqL = min(max(claheL + hp, 0.0), 1.0)
+
+            let outL = origL * (1.0 - strength) + eqL * strength
+            let ratio = origL > 1e-4 ? (outL / origL) : 1.0
+            // Softly desaturate extreme gains so chroma noise stays clean
+            let chromaGain = min(max(1.0 + (ratio - 1.0) * 0.55, 0.0), 3.0)
+            let rr = rArr[i] * (1.0 - strength) + min(max(outL + (rArr[i] - origL) * chromaGain, 0.0), 1.0) * strength
+            let gg = gArr[i] * (1.0 - strength) + min(max(outL + (gArr[i] - origL) * chromaGain, 0.0), 1.0) * strength
+            let bb = bArr[i] * (1.0 - strength) + min(max(outL + (bArr[i] - origL) * chromaGain, 0.0), 1.0) * strength
+
+            let dIdx = i * 4
+            rgba8[dIdx] = UInt8(min(255.0, max(0.0, (rr * 255.0).rounded())))
+            rgba8[dIdx + 1] = UInt8(min(255.0, max(0.0, (gg * 255.0).rounded())))
+            rgba8[dIdx + 2] = UInt8(min(255.0, max(0.0, (bb * 255.0).rounded())))
+            rgba8[dIdx + 3] = 255
+        }
+
+        let data = Data(rgba8)
+        guard let provider = CGDataProvider(data: data as CFData),
+              let image = CGImage(
+                  width: dstW,
+                  height: dstH,
+                  bitsPerComponent: 8,
+                  bitsPerPixel: 32,
+                  bytesPerRow: dstW * 4,
+                  space: buffer.colorSpace,
+                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+                  provider: provider,
+                  decode: nil,
+                  shouldInterpolate: true,
+                  intent: .defaultIntent
+              ) else {
+            throw PrecisionImageIOError.failedToCreateCGImage
+        }
+        return image
     }
 
     private static func makeDownscaledPreviewCGImage(from buffer: ImageBuffer16, maxDimension: Int) throws -> CGImage {

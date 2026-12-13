@@ -131,7 +131,7 @@ struct DustGoneSwiftUIApp: App {
                 .disabled(viewModel.session == nil || viewModel.isBusy)
 
                 Button(L("menu.batch_export")) {
-                    viewModel.presentBatchSheet()
+                    viewModel.toggleExportQueue()
                 }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
                 .disabled(viewModel.galleryItems.isEmpty)
@@ -162,6 +162,20 @@ struct DustGoneSwiftUIApp: App {
                     viewModel.rerunAutoClean()
                 }
                 .disabled(viewModel.session == nil || viewModel.isBusy)
+
+                Divider()
+
+                Button(L("action.copy_settings")) {
+                    viewModel.copyCurrentEditSettings()
+                }
+                .keyboardShortcut("c", modifiers: [.command, .shift])
+                .disabled(viewModel.session == nil)
+
+                Button(L("action.apply_settings")) {
+                    viewModel.presentCopyApplySheet()
+                }
+                .keyboardShortcut("v", modifiers: [.command, .shift])
+                .disabled(viewModel.galleryItems.isEmpty)
             }
 
             CommandMenu("Canvas") {
@@ -189,6 +203,16 @@ struct DustGoneSwiftUIApp: App {
                 Button(L("menu.toggle_mask_overlay")) {
                     viewModel.toggleMaskOverlay()
                 }
+
+                Button(L("tool.spot_check")) {
+                    viewModel.toggleSpotCheck()
+                }
+                .disabled(viewModel.session == nil)
+
+                Button(L("inspector.toggle")) {
+                    viewModel.isInspectorPresented.toggle()
+                }
+                .keyboardShortcut("i", modifiers: [.command, .option])
 
                 Divider()
 

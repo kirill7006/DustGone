@@ -10,6 +10,12 @@ public struct RestorationOptions: Codable, Equatable, Sendable {
     public var roiPaddingOverride: Int?
     public var maskExpansion: Int
 
+    /// Explicit A/B toggle alias for `allowMicroInpaint` (`MicroInpaintANE.mlmodelc` vs `PatchMatch v2`).
+    public var useMicroInpaintANE: Bool {
+        get { allowMicroInpaint }
+        set { allowMicroInpaint = newValue }
+    }
+
     public init(
         allowML: Bool = false,
         allowMicroInpaint: Bool = false,
@@ -80,6 +86,8 @@ public struct RestorationResult: Sendable {
     public let appliedDefectCount: Int
     public let algorithmsUsed: [UUID: RestorationAlgorithm]
     public let usedLaMa: Bool
+    public let usedMicroInpaint: Bool
+    public let microInpaintCount: Int
     public let elapsedSeconds: Double
 
     public init(
@@ -87,12 +95,16 @@ public struct RestorationResult: Sendable {
         appliedDefectCount: Int,
         algorithmsUsed: [UUID: RestorationAlgorithm],
         usedLaMa: Bool,
+        usedMicroInpaint: Bool = false,
+        microInpaintCount: Int = 0,
         elapsedSeconds: Double
     ) {
         self.changedMask = changedMask
         self.appliedDefectCount = appliedDefectCount
         self.algorithmsUsed = algorithmsUsed
         self.usedLaMa = usedLaMa
+        self.usedMicroInpaint = usedMicroInpaint
+        self.microInpaintCount = microInpaintCount
         self.elapsedSeconds = elapsedSeconds
     }
 }
@@ -115,6 +127,7 @@ public struct RestorationRouter: Sendable {
         profile: MaterialProfile = .custom,
         options: RestorationOptions = RestorationOptions(),
         protectionMaps: ProtectionMapSet? = nil,
+        defocusMap: DefocusMapResult? = nil,
         zones: [RetouchZone] = [],
         progress: (@Sendable (Float) -> Void)? = nil
     ) async throws -> RestorationResult {
@@ -168,6 +181,7 @@ public struct RestorationRouter: Sendable {
         var algorithmsUsed: [UUID: RestorationAlgorithm] = [:]
         algorithmsUsed.reserveCapacity(totalWork)
         var usedLaMa = false
+        var microInpaintCount = 0
         var completed = 0
 
         // Process enabled defect candidates
@@ -196,13 +210,17 @@ public struct RestorationRouter: Sendable {
                 options: options
             )
 
+            let prelimDefocusSigma = defocusMap?.localSigma(in: targetBounds)
+            let defocusPad = prelimDefocusSigma.map { Int(ceilf(max(0.0, $0 - 1.0) * 2.2)) }
+                ?? (settings.defocusDustSensitivity > 0.35 && settings.haloRefinementStrength > 0.01 ? 6 : 0)
+
             let pad: Int
             if prelimAlgo == .lamaCoreML {
                 pad = max(basePadding, min(192, max(64, (512 - max(targetBounds.width, targetBounds.height)) / 2)))
             } else if options.allowMicroInpaint && MicroInpaintInpainter.isModelAvailable() && prelimAlgo == .patchTexture {
                 pad = max(basePadding, min(64, max(24, (128 - max(targetBounds.width, targetBounds.height)) / 2)))
             } else {
-                pad = basePadding + (settings.haloRefinementStrength > 0.01 ? 4 : 0)
+                pad = basePadding + (settings.haloRefinementStrength > 0.01 ? 4 : 0) + defocusPad
             }
             let roiRect = targetBounds.expanded(by: pad, clampedToWidth: buffer.width, height: buffer.height)
             guard !roiRect.isEmpty else { continue }
@@ -250,7 +268,21 @@ public struct RestorationRouter: Sendable {
             let localEdgeShield = sliceProtectionMap(protectionMaps?.edgeShield, mapWidth: buffer.width, mapHeight: buffer.height, rect: roiRect)
             let localTextShield = sliceProtectionMap(protectionMaps?.textShield, mapWidth: buffer.width, mapHeight: buffer.height, rect: roiRect)
 
-            // Refine mask radially to capture optical PSF halo + 1-2px USM sharpening ring,
+            let localDefocusSigma: Float?
+            if let prelimDefocusSigma {
+                localDefocusSigma = prelimDefocusSigma
+            } else if settings.defocusDustSensitivity > 0.05 && roiRect.width >= 16 && roiRect.height >= 16 {
+                localDefocusSigma = estimateLocalDefocusSigma(
+                    roi: roi,
+                    excludeMask: targetMask,
+                    pendingMask: pendingSlice,
+                    targetBounds: targetBounds
+                )
+            } else {
+                localDefocusSigma = nil
+            }
+
+            // Refine mask radially to capture optical PSF halo + 1-2px USM sharpening ring + defocus bokeh tail,
             // strictly stopping at structural edges and text/logos, and build smooth feather alpha.
             let refinement = HaloRefiner.refineCandidateMask(
                 roi: roi,
@@ -260,18 +292,25 @@ public struct RestorationRouter: Sendable {
                 textShield: localTextShield,
                 haloRefinementStrength: settings.haloRefinementStrength,
                 featherRadius: featherRadius,
+                localDefocusSigma: localDefocusSigma,
                 settings: settings
             )
-            var refinedCoreMask = refinement.coreBoolMask
+
+            var featherAlpha: [Float]
+            if intensity >= 0.9999 {
+                featherAlpha = refinement.featherAlpha
+            } else {
+                featherAlpha = refinement.featherAlpha.map { $0 * intensity }
+            }
             if let ez = effectiveZoneSlice {
-                for i in 0..<refinedCoreMask.count where ez[i] == 0 {
-                    refinedCoreMask[i] = false
+                for i in 0..<featherAlpha.count where ez[i] == 0 {
+                    featherAlpha[i] = 0.0
                 }
             }
 
-            // Build donor exclusion mask (refinedCoreMask UNION any other still-pending defects in roiRect)
+            // Build donor exclusion mask (active refined/feathered pixels UNION any other pending defects in roiRect)
             var combinedMask = pendingSlice
-            for i in 0..<refinedCoreMask.count where refinedCoreMask[i] {
+            for i in 0..<featherAlpha.count where featherAlpha[i] > 0.0 {
                 combinedMask[i] = true
             }
 
@@ -295,8 +334,11 @@ public struct RestorationRouter: Sendable {
                 algorithm: chosenAlgo,
                 defectType: candidate.type,
                 area: candidate.area,
+                profile: effectiveProfile,
+                annulusCoherence: annulusStats.coherence,
                 options: options
             )
+            if useMicroInpaintHook { microInpaintCount += 1 }
 
             let restoredROI = try await runAlgorithm(
                 chosenAlgo,
@@ -304,24 +346,13 @@ public struct RestorationRouter: Sendable {
                 mask: combinedMask,
                 sourceColorSpace: buffer.colorSpace,
                 profile: effectiveProfile,
+                defectType: candidate.type,
                 annulusStats: annulusStats,
                 linearLight: settings.linearLightRestoration,
                 useMicroInpaintHook: useMicroInpaintHook,
                 defectID: candidate.id,
                 zoneLayerAngleDeg: zoneLayerAngle
             )
-
-            var featherAlpha: [Float]
-            if intensity >= 0.9999 {
-                featherAlpha = refinement.featherAlpha
-            } else {
-                featherAlpha = refinement.featherAlpha.map { $0 * intensity }
-            }
-            if let ez = effectiveZoneSlice {
-                for i in 0..<featherAlpha.count where ez[i] == 0 {
-                    featherAlpha[i] = 0.0
-                }
-            }
 
             buffer.applyRestoredROI(
                 rect: roiRect,
@@ -407,8 +438,21 @@ public struct RestorationRouter: Sendable {
                 }
             }
 
+            var featherAlpha = ROIOps.buildFeatheredAlpha(
+                defectMask: targetMask,
+                width: roiRect.width,
+                height: roiRect.height,
+                featherRadius: featherRadius,
+                intensity: intensity
+            )
+            if let ez = effectiveZoneSlice {
+                for i in 0..<featherAlpha.count where ez[i] == 0 {
+                    featherAlpha[i] = 0.0
+                }
+            }
+
             var combinedMask = ROIOps.extractLocalMask(from: pendingDirtyMask, rect: roiRect)
-            for i in 0..<targetMask.count where targetMask[i] {
+            for i in 0..<featherAlpha.count where featherAlpha[i] > 0.0 {
                 combinedMask[i] = true
             }
 
@@ -431,8 +475,11 @@ public struct RestorationRouter: Sendable {
                 algorithm: chosenAlgo,
                 defectType: manualType,
                 area: comp.area,
+                profile: effectiveProfile,
+                annulusCoherence: annulusStats.coherence,
                 options: options
             )
+            if useMicroInpaintHook { microInpaintCount += 1 }
 
             let restoredROI = try await runAlgorithm(
                 chosenAlgo,
@@ -440,25 +487,13 @@ public struct RestorationRouter: Sendable {
                 mask: combinedMask,
                 sourceColorSpace: buffer.colorSpace,
                 profile: effectiveProfile,
+                defectType: manualType,
                 annulusStats: annulusStats,
                 linearLight: settings.linearLightRestoration,
                 useMicroInpaintHook: useMicroInpaintHook,
                 defectID: comp.id,
                 zoneLayerAngleDeg: zoneLayerAngle
             )
-
-            var featherAlpha = ROIOps.buildFeatheredAlpha(
-                defectMask: targetMask,
-                width: roiRect.width,
-                height: roiRect.height,
-                featherRadius: featherRadius,
-                intensity: intensity
-            )
-            if let ez = effectiveZoneSlice {
-                for i in 0..<featherAlpha.count where ez[i] == 0 {
-                    featherAlpha[i] = 0.0
-                }
-            }
 
             buffer.applyRestoredROI(
                 rect: roiRect,
@@ -478,6 +513,8 @@ public struct RestorationRouter: Sendable {
             appliedDefectCount: completed,
             algorithmsUsed: algorithmsUsed,
             usedLaMa: usedLaMa,
+            usedMicroInpaint: microInpaintCount > 0,
+            microInpaintCount: microInpaintCount,
             elapsedSeconds: CFAbsoluteTimeGetCurrent() - startTime
         )
     }
@@ -489,6 +526,7 @@ public struct RestorationRouter: Sendable {
         settings: RetouchSettings,
         profile: MaterialProfile = .custom,
         options: RestorationOptions = RestorationOptions(),
+        defocusMap: DefocusMapResult? = nil,
         zones: [RetouchZone] = [],
         progress: (@Sendable (Float) -> Void)? = nil
     ) async throws -> RestorationResult {
@@ -510,6 +548,7 @@ public struct RestorationRouter: Sendable {
         let hasZoneConstraints = !zones.isEmpty && (settings.useZoneMasking || zones.contains { $0.enabled && $0.kind == .protect })
         var algorithmsUsed: [UUID: RestorationAlgorithm] = [:]
         var usedLaMa = false
+        var microInpaintCount = 0
 
         for (index, region) in regions.enumerated() {
             try Task.checkCancellation()
@@ -545,8 +584,11 @@ public struct RestorationRouter: Sendable {
                 algorithm: chosenAlgo,
                 defectType: region.defectType,
                 area: region.area,
+                profile: effectiveProfile,
+                annulusCoherence: annulusStats.coherence,
                 options: options
             )
+            if useMicroInpaintHook { microInpaintCount += 1 }
 
             let restoredROI = try await runAlgorithm(
                 chosenAlgo,
@@ -554,6 +596,7 @@ public struct RestorationRouter: Sendable {
                 mask: region.mask,
                 sourceColorSpace: buffer.colorSpace,
                 profile: effectiveProfile,
+                defectType: region.defectType,
                 annulusStats: annulusStats,
                 linearLight: settings.linearLightRestoration,
                 useMicroInpaintHook: useMicroInpaintHook,
@@ -599,6 +642,8 @@ public struct RestorationRouter: Sendable {
             appliedDefectCount: regions.count,
             algorithmsUsed: algorithmsUsed,
             usedLaMa: usedLaMa,
+            usedMicroInpaint: microInpaintCount > 0,
+            microInpaintCount: microInpaintCount,
             elapsedSeconds: CFAbsoluteTimeGetCurrent() - startTime
         )
     }
@@ -668,21 +713,39 @@ public struct RestorationRouter: Sendable {
         }
 
         let isFDMProfile = (profile == .fdmPrint || profile == .fdmDark || profile == .fdmLight)
-        let isAnisotropicSurface = isFDMProfile || profile == .brushedMetal ||
+        let isAutoAnisotropic = (profile == .autoMaterial && coh >= 0.58 && hfStd > 0.0025)
+        let isAnisotropicSurface = isFDMProfile || profile == .brushedMetal || isAutoAnisotropic ||
             (coh >= 0.70 && hfStd > 0.004)
 
-        // 3. Coherent anisotropic 1D surface (FDM layer lines, brushed metal, sharp edges)
+        // 3. Coherent anisotropic 1D surface (FDM layer lines, brushed metal, sharp edges, or .autoMaterial ridges)
         if isAnisotropicSurface && area <= 2_400 && defectType != .smudge {
             return .directional
         }
 
-        // 4. Micro-speck or Glass/LCD display specks -> harmonic biharmonic PDE
+        // 4. Textured 24..4096 px MicroInpaintANE hook when explicitly enabled for A/B benchmarking
+        let isTexturedMicroInpaintEligible = (
+            profile == .complexTexture ||
+            profile == .mattePlastic ||
+            profile == .glossyPlastic ||
+            profile == .metal ||
+            profile == .custom ||
+            (profile == .autoMaterial && !isAutoAnisotropic)
+        )
+        if options.allowMicroInpaint &&
+           MicroInpaintInpainter.isModelAvailable() &&
+           isTexturedMicroInpaintEligible &&
+           area >= 24 && area <= 4096 &&
+           !(area > 900 && options.allowML && LaMaInpainter.isModelAvailable()) {
+            return .patchTexture
+        }
+
+        // 5. Micro-speck or Glass/LCD display specks -> harmonic biharmonic PDE
         if (profile == .glassDisplay && area <= 225 && defectType != .smudge) ||
-            (area <= 36 && defectType != .smudge) {
+            (area <= 36 && defectType != .smudge && (profile != .autoMaterial || hfStd <= 0.004)) {
             return .harmonic
         }
 
-        // 5. Large or complex defect
+        // 6. Large or complex defect
         let isLargeOrComplex = area > 900 ||
             (defectType == .smudge && area > 400) ||
             (aspectRatio > 6.0 && area > 600)
@@ -694,8 +757,7 @@ public struct RestorationRouter: Sendable {
             return .patchTexture
         }
 
-        // 6. Medium dust / smudge: use frequency-separated PatchTexture + PoissonBlender + SensorNoiseModel
-        // unless caller explicitly preferred another algorithm.
+        // 7. Medium dust / smudge / textured .autoMaterial zone: frequency-separated PatchTexture v2
         if recommended != .adaptive && recommended != .lamaCoreML && recommended != .telea {
             return recommended
         }
@@ -707,17 +769,32 @@ public struct RestorationRouter: Sendable {
         algorithm: RestorationAlgorithm,
         defectType: DefectType,
         area: Int,
+        profile: MaterialProfile,
+        annulusCoherence: Float,
         options: RestorationOptions
     ) -> Bool {
         guard options.allowMicroInpaint,
-              options.algorithmOverride == nil,
+              (options.algorithmOverride == nil || options.algorithmOverride == .patchTexture || options.algorithmOverride == .adaptive),
               MicroInpaintInpainter.isModelAvailable(),
               defectType != .hairOrLint,
-              area > 36,
+              area >= 24,
               area <= 4096 else {
             return false
         }
-        return algorithm == .patchTexture || algorithm == .telea
+        // Keep 1D periodic surfaces (FDM / brushed metal / coherent anisotropic streaks) on DirectionalLayerInpainter.
+        let is1DLayerProfile = (profile == .fdmPrint || profile == .fdmDark || profile == .fdmLight || profile == .brushedMetal)
+        if is1DLayerProfile || (profile == .autoMaterial && annulusCoherence >= 0.58) {
+            return false
+        }
+        let isTexturedSurface = (
+            profile == .complexTexture ||
+            profile == .mattePlastic ||
+            profile == .glossyPlastic ||
+            profile == .metal ||
+            profile == .autoMaterial ||
+            profile == .custom
+        )
+        return (algorithm == .patchTexture || algorithm == .telea) && isTexturedSurface
     }
 
     // MARK: - Algorithm Execution (with Scene-Linear Conversion)
@@ -728,6 +805,7 @@ public struct RestorationRouter: Sendable {
         mask: [Bool],
         sourceColorSpace: CGColorSpace,
         profile: MaterialProfile,
+        defectType: DefectType? = nil,
         annulusStats: (theta: Float, coherence: Float, highFreqStdDev: Float),
         linearLight: Bool,
         useMicroInpaintHook: Bool,
@@ -788,8 +866,9 @@ public struct RestorationRouter: Sendable {
             }
 
         case .directional:
-            let isFDM = (profile == .fdmPrint || profile == .fdmDark || profile == .fdmLight)
-            if isFDM || zoneLayerAngleDeg != nil {
+            let isLayeredOrBrushed = (profile == .fdmPrint || profile == .fdmDark || profile == .fdmLight || profile == .brushedMetal)
+                || (profile == .autoMaterial && workingStats.coherence >= 0.58 && defectType != .hairOrLint)
+            if isLayeredOrBrushed || zoneLayerAngleDeg != nil {
                 restoredWorking = DirectionalLayerInpainter.inpaint(
                     roi: workingROI,
                     mask: mask,
@@ -870,6 +949,35 @@ public struct RestorationRouter: Sendable {
     }
 
     // MARK: - Mask & Protection Map Utilities
+
+    private func estimateLocalDefocusSigma(
+        roi: PlanarFloatROI,
+        excludeMask: [Bool],
+        pendingMask: [Bool],
+        targetBounds: PixelRect
+    ) -> Float {
+        let w = roi.rect.width
+        let h = roi.rect.height
+        let count = roi.rect.area
+        var luma = ROIOps.luminance(roi: roi)
+        var cleanSum: Double = 0
+        var cleanCount = 0
+        for i in 0..<count where !excludeMask[i] && !pendingMask[i] {
+            cleanSum += Double(luma[i])
+            cleanCount += 1
+        }
+        let cleanMean: Float = cleanCount > 0 ? Float(cleanSum / Double(cleanCount)) : 0.5
+        for i in 0..<count where excludeMask[i] || pendingMask[i] {
+            luma[i] = cleanMean
+        }
+        let map = DefocusMap.estimateScale(
+            luma: luma,
+            width: w,
+            height: h,
+            rect: roi.rect
+        )
+        return map.localSigma(in: targetBounds)
+    }
 
     private func resolveZoneAngle(atX x: Int, y: Int, zones: [RetouchZone]) -> Float? {
         var bestOrder = Int.min

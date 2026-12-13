@@ -9,6 +9,9 @@ public struct SpecializedDetectionOutput: Sendable {
     public let darkDustMask: BitMask
     public let hairMask: BitMask
     public let protectMask: BitMask
+    public let uncertainMask: BitMask
+    public let compactTangentVerifiedMask: BitMask
+    public let tangentZMap: [Float]
     public let estimatedLayerAngleDeg: Float
     public let layerCoherence: Float
 
@@ -19,6 +22,9 @@ public struct SpecializedDetectionOutput: Sendable {
         darkDustMask: BitMask,
         hairMask: BitMask,
         protectMask: BitMask,
+        uncertainMask: BitMask? = nil,
+        compactTangentVerifiedMask: BitMask? = nil,
+        tangentZMap: [Float] = [],
         estimatedLayerAngleDeg: Float = 0,
         layerCoherence: Float = 0
     ) {
@@ -28,6 +34,9 @@ public struct SpecializedDetectionOutput: Sendable {
         self.darkDustMask = darkDustMask
         self.hairMask = hairMask
         self.protectMask = protectMask
+        self.uncertainMask = uncertainMask ?? BitMask(width: width, height: height)
+        self.compactTangentVerifiedMask = compactTangentVerifiedMask ?? BitMask(width: width, height: height)
+        self.tangentZMap = tangentZMap
         self.estimatedLayerAngleDeg = estimatedLayerAngleDeg
         self.layerCoherence = layerCoherence
     }
@@ -1136,26 +1145,30 @@ public enum SpecializedDetectors: Sendable {
         x: Int,
         y: Int,
         isBright: Bool,
-        minContrast: Float
+        minContrast: Float,
+        distances: (Float, Float) = (6.0, 11.0),
+        maxStepAsymmetry: Float = 0.085
     ) -> Bool {
         let fx = Float(x)
         let fy = Float(y)
         let center = luma[y * width + x]
         let sign: Float = isBright ? 1.0 : -1.0
         let dirs: [(Float, Float)] = [(1, 0), (0, 1), (0.70710677, 0.70710677), (-0.70710677, 0.70710677)]
+        let dNear = distances.0
+        let dFar = distances.1
 
         return luma.withUnsafeBufferPointer { lPtr -> Bool in
             guard let l = lPtr.baseAddress else { return false }
             var goodAxes = 0
             for (ux, uy) in dirs {
-                let p6 = sampleBilinearClamped(l, width: width, height: height, x: fx + 6.0 * ux, y: fy + 6.0 * uy)
-                let m6 = sampleBilinearClamped(l, width: width, height: height, x: fx - 6.0 * ux, y: fy - 6.0 * uy)
-                let p11 = sampleBilinearClamped(l, width: width, height: height, x: fx + 11.0 * ux, y: fy + 11.0 * uy)
-                let m11 = sampleBilinearClamped(l, width: width, height: height, x: fx - 11.0 * ux, y: fy - 11.0 * uy)
+                let p6 = sampleBilinearClamped(l, width: width, height: height, x: fx + dNear * ux, y: fy + dNear * uy)
+                let m6 = sampleBilinearClamped(l, width: width, height: height, x: fx - dNear * ux, y: fy - dNear * uy)
+                let p11 = sampleBilinearClamped(l, width: width, height: height, x: fx + dFar * ux, y: fy + dFar * uy)
+                let m11 = sampleBilinearClamped(l, width: width, height: height, x: fx - dFar * ux, y: fy - dFar * uy)
 
                 let step6 = p6 - m6
                 let step11 = p11 - m11
-                if (step6 * step11 > 0) && abs(step6) > 0.085 && abs(step11) > 0.085 {
+                if (step6 * step11 > 0) && abs(step6) > maxStepAsymmetry && abs(step11) > maxStepAsymmetry {
                     continue
                 }
                 let ok6 = (sign * (center - p6) >= minContrast) && (sign * (center - m6) >= minContrast)
@@ -1468,18 +1481,1175 @@ public enum SpecializedDetectors: Sendable {
         x: Float,
         y: Float
     ) -> Float {
-        let cx = min(max(x, 0.0), Float(width - 1))
-        let cy = min(max(y, 0.0), Float(height - 1))
-        let x0 = Int(floorf(cx))
-        let y0 = Int(floorf(cy))
-        let x1 = min(x0 + 1, width - 1)
-        let y1 = min(y0 + 1, height - 1)
-        let fx = cx - Float(x0)
-        let fy = cy - Float(y0)
-        let r0 = y0 * width
-        let r1 = y1 * width
-        let top = ptr[r0 + x0] + fx * (ptr[r0 + x1] - ptr[r0 + x0])
-        let bot = ptr[r1 + x0] + fx * (ptr[r1 + x1] - ptr[r1 + x0])
-        return top + fy * (bot - top)
+        LocalTangentField.sampleBilinearClamped(ptr, width: width, height: height, x: x, y: y)
+    }
+
+    // MARK: - 4. All-Angle 0°…180° Tangent 1D Median (CIE L*) for FDM & Brushed Metal
+
+    /// Detects bright/dark dust specks and cross-ridge hairs across arbitrary `0°…180°`
+    /// iso-luminance ridge/brush directions in perceptual `CIE L*`, while suppressing
+    /// extended specular gleams running along concave fillets (`alongTangentRunLength >= 10`).
+    public static func detectAllAngleTangent1D(
+        lStar: [Float],
+        tangentField: LocalTangentFieldResult,
+        width: Int,
+        height: Int,
+        inclusionMask: [UInt8]? = nil,
+        protectMask: [UInt8]? = nil,
+        textShield: [Float]? = nil,
+        edgeShield: [Float]? = nil,
+        detectBright: Bool = true,
+        detectDark: Bool = true,
+        sensitivity: Float = 0.56,
+        hairSensitivity: Float = 0.72,
+        halfWindow: Int = 9,
+        edgeErodePx: Int = 12,
+        isBrushedMetal: Bool = false,
+        tangentFilterEnabled: Bool = true,
+        enableHairTipTracking: Bool = true
+    ) -> SpecializedDetectionOutput {
+        let count = width * height
+        var brightMask = BitMask(width: width, height: height)
+        var darkMask = BitMask(width: width, height: height)
+        var hairMask = BitMask(width: width, height: height)
+        var guardMask = BitMask(width: width, height: height)
+        var compactVerifiedMask = BitMask(width: width, height: height)
+        var tangentZMap = [Float](repeating: 0, count: count)
+
+        guard width >= 12, height >= 12, lStar.count >= count else {
+            return SpecializedDetectionOutput(
+                width: width, height: height,
+                brightDustMask: brightMask, darkDustMask: darkMask,
+                hairMask: hairMask, protectMask: guardMask
+            )
+        }
+
+        let baseInclusion = (inclusionMask != nil && inclusionMask!.count >= count)
+            ? inclusionMask!
+            : [UInt8](repeating: 1, count: count)
+        let innerMask = erodeMaskBytes(baseInclusion, width: width, height: height, radius: max(1, edgeErodePx))
+        let softInnerMask = erodeMaskBytes(baseInclusion, width: width, height: height, radius: max(1, edgeErodePx / 2))
+
+        let effectiveProtect: [UInt8]
+        if let protectMask, protectMask.count >= count {
+            effectiveProtect = dilateMaskBytes(protectMask, width: width, height: height, radius: 2)
+        } else {
+            effectiveProtect = [UInt8](repeating: 0, count: count)
+        }
+
+        let smoothed2D = MorphologyEngine.gaussianBlur(lStar, width: width, height: height, sigma: 0.7)
+        let sharpStepGuard = computeBevelAndTextGuard(smoothed2D, width: width, height: height, textShield: textShield)
+        let hfMAD = estimateLocalHighFreqMAD(luma: lStar, width: width, height: height, radius: 10)
+
+        var activeForTangent = [UInt8](repeating: 0, count: count)
+        for i in 0..<count {
+            if innerMask[i] != 0 && effectiveProtect[i] == 0 && sharpStepGuard[i] == 0 {
+                activeForTangent[i] = 1
+            } else if effectiveProtect[i] != 0 || sharpStepGuard[i] != 0 {
+                guardMask.set(i % width, i / width, true)
+            }
+        }
+
+        let s = min(max(sensitivity, 0.0), 1.0)
+        // Perceptual CIE L* thresholds (Weber's law on dark & light substrates)
+        let brightThresh: Float = (isBrushedMetal ? 0.052 : 0.058) - 0.018 * s
+        let darkThresh: Float = (isBrushedMetal ? 0.044 : 0.048) - 0.014 * s
+        let minPreRes = min(brightThresh, darkThresh) * 0.65
+        let tStats: (median: [Float], residual: [Float], mad: [Float])
+        if tangentFilterEnabled {
+            tStats = LocalTangentField.tangent1DMedianStats(
+                field: tangentField,
+                halfWindow: halfWindow,
+                activeMask: activeForTangent,
+                minResidualForMAD: minPreRes
+            )
+        } else {
+            let med2D = median2D12Bit(lStar, width: width, height: height, radius: 6)
+            var res = [Float](repeating: 0, count: count)
+            for i in 0..<count { res[i] = lStar[i] - med2D[i] }
+            tStats = (med2D, res, hfMAD)
+        }
+
+        let maxTangentMAD: Float = isBrushedMetal ? 0.042 : 0.046
+        let maxStepDiff: Float = 0.060
+        let hpad = max(4, min(14, halfWindow))
+
+        var rawBright = [UInt8](repeating: 0, count: count)
+        var rawDark = [UInt8](repeating: 0, count: count)
+        var anyBright = false
+        var anyDark = false
+
+        for y in 0..<height {
+            let row = y * width
+            for x in 0..<width {
+                let idx = row + x
+                guard activeForTangent[idx] != 0 else { continue }
+                let res = tStats.residual[idx]
+                guard abs(res) >= minPreRes else { continue }
+                if let es = edgeShield, idx < es.count, es[idx] >= 0.35 {
+                    continue
+                }
+
+                let tMed = tStats.median[idx]
+                let tMAD = tStats.mad[idx]
+                let noiseFloor = max(0.005, max(tMAD, hfMAD[idx]))
+                let tz = abs(res) / noiseFloor
+                tangentZMap[idx] = tz
+
+                guard tMAD < maxTangentMAD else { continue }
+
+                let ux = tangentField.tx[idx]
+                let uy = tangentField.ty[idx]
+
+                // Step-edge guard along tangent direction
+                let lx = min(max(Int((Float(x) - Float(hpad) * ux).rounded()), 0), width - 1)
+                let ly = min(max(Int((Float(y) - Float(hpad) * uy).rounded()), 0), height - 1)
+                let rx = min(max(Int((Float(x) + Float(hpad) * ux).rounded()), 0), width - 1)
+                let ry = min(max(Int((Float(y) + Float(hpad) * uy).rounded()), 0), height - 1)
+                let stepDiff = abs(tStats.median[ly * width + lx] - tStats.median[ry * width + rx])
+                guard stepDiff < maxStepDiff else { continue }
+
+                let perpX = -uy
+                let perpY = ux
+                let effBright = max(brightThresh, 3.6 * noiseFloor)
+                let effDark = max(darkThresh, 3.6 * noiseFloor)
+
+                // Extended specular gleams running along concave fillets or brush streaks have run >= 10 px
+                let runGate = max(0.014, 0.42 * (res >= 0 ? effBright : effDark))
+                let alongRun = tangentFilterEnabled
+                    ? LocalTangentField.alongTangentHighResidualRunLength(
+                        residual: tStats.residual,
+                        tx: ux,
+                        ty: uy,
+                        width: width,
+                        height: height,
+                        x: x,
+                        y: y,
+                        threshold: runGate,
+                        maxHalfSteps: 11
+                    )
+                    : 0
+                guard alongRun < 10 else { continue }
+
+                // Compact tangent-verified pinpoint flag for hybrid ANE rescue
+                let textClean = (textShield == nil || idx >= textShield!.count || textShield![idx] < 0.20)
+                let edgeClean = (edgeShield == nil || idx >= edgeShield!.count || edgeShield![idx] < 0.18)
+                let isCompactPinpoint = tz >= 4.2 && alongRun <= 8 && textClean && edgeClean
+
+                if detectBright && tMed < 0.92 && res > effBright {
+                    if passesPerpBilateralCheck(
+                        luma: lStar, width: width, height: height,
+                        x: x, y: y, nx: perpX, ny: perpY,
+                        isBright: true, minContrast: effBright * 0.40
+                    ) && passes4AxisBilateralCheck(
+                        luma: lStar, width: width, height: height,
+                        x: x, y: y, isBright: true, minContrast: effBright * 0.35,
+                        maxStepAsymmetry: 0.068
+                    ) {
+                        rawBright[idx] = 1
+                        anyBright = true
+                        if isCompactPinpoint {
+                            compactVerifiedMask.set(x, y, true)
+                        }
+                    }
+                } else if detectDark && tMed >= 0.16 && -res > effDark {
+                    if passesPerpBilateralCheck(
+                        luma: lStar, width: width, height: height,
+                        x: x, y: y, nx: perpX, ny: perpY,
+                        isBright: false, minContrast: effDark * 0.40
+                    ) && passes4AxisBilateralCheck(
+                        luma: lStar, width: width, height: height,
+                        x: x, y: y, isBright: false, minContrast: effDark * 0.35,
+                        maxStepAsymmetry: 0.068
+                    ) {
+                        rawDark[idx] = 1
+                        anyDark = true
+                        if isCompactPinpoint {
+                            compactVerifiedMask.set(x, y, true)
+                        }
+                    }
+                }
+            }
+        }
+
+        if anyBright {
+            let dens = boxSumBytes(rawBright, width: width, height: height, radius: 18)
+            for y in 0..<height {
+                let row = y * width
+                for x in 0..<width {
+                    let i = row + x
+                    if rawBright[i] != 0 && dens[i] <= 55 {
+                        brightMask.set(x, y, true)
+                    }
+                }
+            }
+        }
+        if anyDark {
+            let dens = boxSumBytes(rawDark, width: width, height: height, radius: 18)
+            for y in 0..<height {
+                let row = y * width
+                for x in 0..<width {
+                    let i = row + x
+                    if rawDark[i] != 0 && dens[i] <= 55 {
+                        darkMask.set(x, y, true)
+                    }
+                }
+            }
+        }
+
+        // Cross-ridge faint hair detection in CIE L*
+        var smoothArea = [Bool](repeating: false, count: count)
+        for i in 0..<count {
+            let edgeOK = (edgeShield == nil || i >= edgeShield!.count || edgeShield![i] < 0.35)
+            let textOK = (textShield == nil || i >= textShield!.count || textShield![i] < 0.45)
+            smoothArea[i] = effectiveProtect[i] == 0 && sharpStepGuard[i] == 0 && edgeOK && textOK
+        }
+        let hs = min(max(hairSensitivity, 0.0), 1.0)
+        hairMask = detectFaintCurvedHairs(
+            luma: lStar,
+            medianBG: tStats.median,
+            width: width,
+            height: height,
+            validMask: softInnerMask,
+            smoothArea: smoothArea,
+            protectMask: effectiveProtect,
+            minDelta: 0.032 - 0.012 * hs,
+            maxDelta: 0.22
+        )
+        if enableHairTipTracking {
+            extendHairTips(
+                hairMask: &hairMask,
+                residual: tStats.residual,
+                hfMAD: hfMAD,
+                width: width,
+                height: height,
+                inclusionMask: softInnerMask,
+                protectMask: effectiveProtect,
+                edgeShield: edgeShield
+            )
+        }
+
+        return SpecializedDetectionOutput(
+            width: width,
+            height: height,
+            brightDustMask: brightMask,
+            darkDustMask: darkMask,
+            hairMask: hairMask,
+            protectMask: guardMask,
+            compactTangentVerifiedMask: compactVerifiedMask,
+            tangentZMap: tangentZMap
+        )
+    }
+
+    // MARK: - 5. Glossy Plastic & Glass/LCD v2 (Highlight vs Dust + Haze Specks)
+
+    /// Detects crisp dust, low-contrast haze specks, and faint hairs on glossy plastic
+    /// and glass/LCD displays in perceptual `CIE L*`, separating compact specks from
+    /// smooth specular highlights and protecting dark LCD digits/icons.
+    public static func detectGlossyPlasticAndGlassV2(
+        lStar: [Float],
+        tangentField: LocalTangentFieldResult,
+        width: Int,
+        height: Int,
+        isGlassDisplay: Bool,
+        inclusionMask: [UInt8]? = nil,
+        protectMask: [UInt8]? = nil,
+        textShield: [Float]? = nil,
+        edgeShield: [Float]? = nil,
+        detectBright: Bool = true,
+        detectDark: Bool = true,
+        sensitivity: Float = 0.58,
+        hairSensitivity: Float = 0.70,
+        enableHairTipTracking: Bool = true
+    ) -> SpecializedDetectionOutput {
+        let count = width * height
+        var brightMask = BitMask(width: width, height: height)
+        var darkMask = BitMask(width: width, height: height)
+        var hairMask = BitMask(width: width, height: height)
+        var guardMask = BitMask(width: width, height: height)
+        var compactVerifiedMask = BitMask(width: width, height: height)
+        var tangentZMap = [Float](repeating: 0, count: count)
+
+        guard width >= 12, height >= 12, lStar.count >= count else {
+            return SpecializedDetectionOutput(
+                width: width, height: height,
+                brightDustMask: brightMask, darkDustMask: darkMask,
+                hairMask: hairMask, protectMask: guardMask
+            )
+        }
+
+        let baseInclusion = (inclusionMask != nil && inclusionMask!.count >= count)
+            ? inclusionMask!
+            : [UInt8](repeating: 1, count: count)
+        let innerMask = erodeMaskBytes(baseInclusion, width: width, height: height, radius: 6)
+        let softInnerMask = erodeMaskBytes(baseInclusion, width: width, height: height, radius: 3)
+
+        var darkProtected = [UInt8](repeating: 0, count: count)
+        if isGlassDisplay {
+            // Dark digit/icon guard in CIE L*
+            var hist = [Int](repeating: 0, count: 4096)
+            var innerCount = 0
+            for i in 0..<count where innerMask[i] != 0 {
+                let bin = min(4095, max(0, Int(lStar[i] * 4095.0 + 0.5)))
+                hist[bin] += 1
+                innerCount += 1
+            }
+            if innerCount > 100 {
+                let targetRank = Int((Double(innerCount) * 0.75).rounded())
+                var cum = 0
+                var p75Bin = 2048
+                for b in 0..<4096 {
+                    cum += hist[b]
+                    if cum >= targetRank { p75Bin = b; break }
+                }
+                let bgP75 = Float(p75Bin) / 4095.0
+                let darkCeiling = min(0.65, bgP75 - 0.075)
+                var rawDarkDigits = [UInt8](repeating: 0, count: count)
+                for i in 0..<count where lStar[i] < darkCeiling {
+                    rawDarkDigits[i] = 1
+                }
+                darkProtected = dilateMaskBytes(rawDarkDigits, width: width, height: height, radius: 7)
+            }
+        }
+        if let protectMask, protectMask.count >= count {
+            let dilP = dilateMaskBytes(protectMask, width: width, height: height, radius: 2)
+            for i in 0..<count where dilP[i] != 0 {
+                darkProtected[i] = 1
+            }
+        }
+        for y in 0..<height {
+            let row = y * width
+            for x in 0..<width where darkProtected[row + x] != 0 {
+                guardMask.set(x, y, true)
+            }
+        }
+
+        let smoothed2D = MorphologyEngine.gaussianBlur(lStar, width: width, height: height, sigma: 0.7)
+        let sharpStepGuard = computeBevelAndTextGuard(smoothed2D, width: width, height: height, textShield: textShield)
+
+        let med = median2D12Bit(lStar, width: width, height: height, radius: 6)
+        let medBlur = MorphologyEngine.boxFilter(med, width: width, height: height, radius: 3)
+        let hfMAD = estimateLocalHighFreqMAD(luma: lStar, width: width, height: height, radius: 10)
+
+        var residual = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            residual[i] = lStar[i] - med[i]
+        }
+
+        let s = min(max(sensitivity, 0.0), 1.0)
+        let brightBase: Float = 0.046 - 0.015 * s
+        let darkBase: Float = 0.044 - 0.014 * s
+        let hazeFloor: Float = 0.024 - 0.004 * s
+
+        var smoothArea = [Bool](repeating: false, count: count)
+        for y in 0..<height {
+            let row = y * width
+            for x in 0..<width {
+                let i = row + x
+                let localGrad = abs(med[i] - medBlur[i])
+                let textBlocked = (textShield != nil && i < textShield!.count) ? textShield![i] >= 0.35 : false
+                let edgeBlocked = (edgeShield != nil && i < edgeShield!.count) ? edgeShield![i] >= 0.34 : false
+                let specPlateauBlocked = med[i] >= 0.82 || lStar[i] >= 0.88
+                smoothArea[i] = localGrad < 0.024 && !textBlocked && !edgeBlocked && !specPlateauBlocked && darkProtected[i] == 0 && sharpStepGuard[i] == 0
+                if !smoothArea[i] {
+                    guardMask.set(x, y, true)
+                    continue
+                }
+                guard innerMask[i] != 0 else { continue }
+
+                let m = med[i]
+                let g = lStar[i]
+                let res = g - m
+                guard abs(res) >= min(hazeFloor, min(brightBase, darkBase)) * 0.70 else { continue }
+                let noise = max(0.004, hfMAD[i])
+                tangentZMap[i] = abs(res) / noise
+
+                // Highlight vs dust separator: reject extended specular gleams or saturated plateaus/domes
+                let isSpecularPlateau = (m >= 0.85 && tangentField.sobelGradMag[i] < 0.05) || (m >= 0.84 && g >= 0.90)
+                if isSpecularPlateau { continue }
+
+                let alongRun = LocalTangentField.alongTangentHighResidualRunLength(
+                    residual: residual,
+                    tx: tangentField.tx[i],
+                    ty: tangentField.ty[i],
+                    width: width,
+                    height: height,
+                    x: x,
+                    y: y,
+                    threshold: 0.016,
+                    maxHalfSteps: 11
+                )
+                guard alongRun < 10 else { continue }
+
+                let isVeryClean = hfMAD[i] < 0.0045
+                let effBright = isVeryClean ? max(hazeFloor, 3.6 * noise) : max(brightBase, 3.8 * noise)
+                let effDark = isVeryClean ? max(hazeFloor, 3.6 * noise) : max(darkBase, 3.8 * noise)
+                let textClean = (textShield == nil || i >= textShield!.count || textShield![i] < 0.20)
+                let edgeClean = (edgeShield == nil || i >= edgeShield!.count || edgeShield![i] < 0.22)
+
+                if detectBright && m <= 0.92 && res > effBright {
+                    if passes4AxisBilateralCheck(
+                        luma: lStar, width: width, height: height,
+                        x: x, y: y, isBright: true, minContrast: effBright * 0.42
+                    ) {
+                        brightMask.set(x, y, true)
+                        if tangentZMap[i] >= 4.5 && alongRun <= 8 && textClean && edgeClean {
+                            compactVerifiedMask.set(x, y, true)
+                        }
+                    }
+                } else if detectDark && !isGlassDisplay && m >= 0.10 && -res > effDark {
+                    if passes4AxisBilateralCheck(
+                        luma: lStar, width: width, height: height,
+                        x: x, y: y, isBright: false, minContrast: effDark * 0.42
+                    ) {
+                        darkMask.set(x, y, true)
+                        if tangentZMap[i] >= 4.5 && alongRun <= 8 && textClean && edgeClean {
+                            compactVerifiedMask.set(x, y, true)
+                        }
+                    }
+                }
+            }
+        }
+
+        let hs = min(max(hairSensitivity, 0.0), 1.0)
+        hairMask = detectFaintCurvedHairs(
+            luma: lStar,
+            medianBG: med,
+            width: width,
+            height: height,
+            validMask: softInnerMask,
+            smoothArea: smoothArea,
+            protectMask: darkProtected,
+            minDelta: 0.028 - 0.010 * hs,
+            maxDelta: 0.22
+        )
+        if enableHairTipTracking {
+            extendHairTips(
+                hairMask: &hairMask,
+                residual: residual,
+                hfMAD: hfMAD,
+                width: width,
+                height: height,
+                inclusionMask: softInnerMask,
+                protectMask: darkProtected,
+                edgeShield: edgeShield
+            )
+        }
+
+        return SpecializedDetectionOutput(
+            width: width,
+            height: height,
+            brightDustMask: brightMask,
+            darkDustMask: darkMask,
+            hairMask: hairMask,
+            protectMask: guardMask,
+            compactTangentVerifiedMask: compactVerifiedMask,
+            tangentZMap: tangentZMap
+        )
+    }
+
+    // MARK: - 6. Anodized Metal & Complex Texture (LoG/DoG + Local MAD in CIE L*)
+
+    /// Multi-scale `CIE L*` LoG/DoG detector normalized by local MAD for anodized metal,
+    /// matte plastic, fabric, leather, and complex textured surfaces.
+    public static func detectTextureAwareLoGMAD(
+        lStar: [Float],
+        tangentField: LocalTangentFieldResult,
+        width: Int,
+        height: Int,
+        isAnodizedMetal: Bool,
+        isComplexTexture: Bool,
+        inclusionMask: [UInt8]? = nil,
+        protectMask: [UInt8]? = nil,
+        textShield: [Float]? = nil,
+        edgeShield: [Float]? = nil,
+        detectBright: Bool = true,
+        detectDark: Bool = true,
+        sensitivity: Float = 0.56,
+        hairSensitivity: Float = 0.68,
+        enableHairTipTracking: Bool = true,
+        detectHairs: Bool = true
+    ) -> SpecializedDetectionOutput {
+        let count = width * height
+        var brightMask = BitMask(width: width, height: height)
+        var darkMask = BitMask(width: width, height: height)
+        var hairMask = BitMask(width: width, height: height)
+        var guardMask = BitMask(width: width, height: height)
+        var compactVerifiedMask = BitMask(width: width, height: height)
+        var tangentZMap = [Float](repeating: 0, count: count)
+
+        guard width >= 12, height >= 12, lStar.count >= count else {
+            return SpecializedDetectionOutput(
+                width: width, height: height,
+                brightDustMask: brightMask, darkDustMask: darkMask,
+                hairMask: hairMask, protectMask: guardMask
+            )
+        }
+
+        let baseInclusion = (inclusionMask != nil && inclusionMask!.count >= count)
+            ? inclusionMask!
+            : [UInt8](repeating: 1, count: count)
+        let innerMask = erodeMaskBytes(baseInclusion, width: width, height: height, radius: 6)
+        let softInnerMask = erodeMaskBytes(baseInclusion, width: width, height: height, radius: 3)
+        let effectiveProtect: [UInt8] = (protectMask != nil && protectMask!.count >= count)
+            ? dilateMaskBytes(protectMask!, width: width, height: height, radius: 2)
+            : [UInt8](repeating: 0, count: count)
+
+        let smoothed2D = MorphologyEngine.gaussianBlur(lStar, width: width, height: height, sigma: 0.7)
+        let sharpStepGuard = computeBevelAndTextGuard(smoothed2D, width: width, height: height, textShield: textShield)
+
+        // Multi-scale normalized DoG (approximates scale-normalized LoG across r=1..7px)
+        let g1 = MorphologyEngine.gaussianBlur(lStar, width: width, height: height, sigma: 1.0)
+        let g2 = MorphologyEngine.gaussianBlur(lStar, width: width, height: height, sigma: 2.2)
+        let g3 = MorphologyEngine.gaussianBlur(lStar, width: width, height: height, sigma: 4.5)
+        let gBg = MorphologyEngine.gaussianBlur(lStar, width: width, height: height, sigma: 9.0)
+        let gBgBlur = MorphologyEngine.boxFilter(gBg, width: width, height: height, radius: 3)
+
+        var dogResp = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            let d1 = lStar[i] - g2[i]
+            let d2 = g1[i] - g3[i]
+            let d3 = g2[i] - gBg[i]
+            let bestPos = max(d1, max(d2, d3))
+            let bestNeg = min(d1, min(d2, d3))
+            dogResp[i] = abs(bestPos) >= abs(bestNeg) ? bestPos : bestNeg
+        }
+
+        let hfMAD = estimateLocalHighFreqMAD(luma: lStar, width: width, height: height, radius: 10)
+        var absDog = [Float](repeating: 0, count: count)
+        for i in 0..<count { absDog[i] = abs(dogResp[i]) }
+        let (_, localDogMAD) = MorphologyEngine.localMeanAndMAD(absDog, width: width, height: height, windowRadius: isComplexTexture ? 18 : 14)
+
+        let s = min(max(sensitivity, 0.0), 1.0)
+        let zGate: Float = (isComplexTexture ? 4.4 : (isAnodizedMetal ? 3.9 : 3.6)) - 0.8 * s
+        let minAmpFloor: Float = (isComplexTexture ? 0.048 : 0.034) - 0.010 * s
+        let noiseFloorScale: Float = isAnodizedMetal ? 3.9 : (isComplexTexture ? 4.1 : 3.6)
+
+        var smoothArea = [Bool](repeating: false, count: count)
+        for y in 0..<height {
+            let row = y * width
+            for x in 0..<width {
+                let i = row + x
+                let textBlocked = (textShield != nil && i < textShield!.count) ? textShield![i] >= 0.35 : false
+                let edgeBlocked = (edgeShield != nil && i < edgeShield!.count) ? edgeShield![i] >= 0.34 : false
+                let stepBlocked = sharpStepGuard[i] != 0
+                let bgGradBlocked = (!isComplexTexture && !isAnodizedMetal) && abs(gBg[i] - gBgBlur[i]) >= 0.030
+                if effectiveProtect[i] != 0 || textBlocked || edgeBlocked || stepBlocked || bgGradBlocked {
+                    guardMask.set(x, y, true)
+                    continue
+                }
+                smoothArea[i] = true
+                guard innerMask[i] != 0 else { continue }
+
+                let localNoise = max(0.005, max(hfMAD[i], localDogMAD[i]))
+                let d = dogResp[i]
+                let z = abs(d) / localNoise
+                tangentZMap[i] = z
+                guard z >= zGate else { continue }
+
+                // Specular highlight / fillet gleam suppression along local tangent
+                let alongRun = LocalTangentField.alongTangentHighResidualRunLength(
+                    residual: dogResp,
+                    tx: tangentField.tx[i],
+                    ty: tangentField.ty[i],
+                    width: width,
+                    height: height,
+                    x: x,
+                    y: y,
+                    threshold: max(0.016, 0.45 * abs(d)),
+                    maxHalfSteps: 11
+                )
+                guard alongRun < 10 else { continue }
+
+                let effAmp = max(minAmpFloor, noiseFloorScale * hfMAD[i])
+                let textClean = (textShield == nil || i >= textShield!.count || textShield![i] < 0.20)
+                let edgeClean = (edgeShield == nil || i >= edgeShield!.count || edgeShield![i] < 0.24)
+                if detectBright && d >= effAmp && gBg[i] < 0.92 {
+                    if passes4AxisBilateralCheck(
+                        luma: lStar, width: width, height: height,
+                        x: x, y: y, isBright: true, minContrast: effAmp * 0.40
+                    ) {
+                        brightMask.set(x, y, true)
+                        if z >= 4.5 && alongRun <= 8 && textClean && edgeClean {
+                            compactVerifiedMask.set(x, y, true)
+                        }
+                    }
+                } else if detectDark && -d >= effAmp && gBg[i] > 0.08 {
+                    if passes4AxisBilateralCheck(
+                        luma: lStar, width: width, height: height,
+                        x: x, y: y, isBright: false, minContrast: effAmp * 0.40
+                    ) {
+                        darkMask.set(x, y, true)
+                        if z >= 4.5 && alongRun <= 8 && textClean && edgeClean {
+                            compactVerifiedMask.set(x, y, true)
+                        }
+                    }
+                }
+            }
+        }
+
+        if detectHairs {
+            let hs = min(max(hairSensitivity, 0.0), 1.0)
+            hairMask = detectFaintCurvedHairs(
+                luma: lStar,
+                medianBG: gBg,
+                width: width,
+                height: height,
+                validMask: softInnerMask,
+                smoothArea: smoothArea,
+                protectMask: effectiveProtect,
+                minDelta: (isComplexTexture ? 0.044 : 0.030) - 0.012 * hs,
+                maxDelta: 0.25
+            )
+            if enableHairTipTracking {
+                var hairProtect = effectiveProtect
+                if let ts = textShield {
+                    for i in 0..<min(count, ts.count) where ts[i] >= 0.15 {
+                        hairProtect[i] = 1
+                    }
+                }
+                for i in 0..<count where sharpStepGuard[i] != 0 {
+                    hairProtect[i] = 1
+                }
+                extendHairTips(
+                    hairMask: &hairMask,
+                    residual: dogResp,
+                    hfMAD: hfMAD,
+                    width: width,
+                    height: height,
+                    inclusionMask: softInnerMask,
+                    protectMask: hairProtect,
+                    edgeShield: edgeShield
+                )
+            }
+        }
+
+        return SpecializedDetectionOutput(
+            width: width,
+            height: height,
+            brightDustMask: brightMask,
+            darkDustMask: darkMask,
+            hairMask: hairMask,
+            protectMask: guardMask,
+            compactTangentVerifiedMask: compactVerifiedMask,
+            tangentZMap: tangentZMap
+        )
+    }
+
+    // MARK: - 7. Out-of-Focus Bokeh Dust & Wide-Hair Detector
+
+    /// Detects soft out-of-focus bokeh dust blobs (`sigma = 3, 6, 10 px` in `CIE L*` + `Δa*/Δb*`)
+    /// and wide faint hairs (`4..12 px`) inside `DefocusMap` soft interior regions (`sigmaBlur >= 1.8`),
+    /// subtracting local planar illumination trends over a `26..38 px` annulus and routing
+    /// borderline hits cleanly to `uncertainMask`.
+    public static func detectDefocusedBokeh(
+        lStar: [Float],
+        aStar: [Float],
+        bStar: [Float],
+        defocusMap: DefocusMapResult,
+        width: Int,
+        height: Int,
+        protectMask: [UInt8]? = nil,
+        textShield: [Float]? = nil,
+        edgeShield: [Float]? = nil,
+        detectBright: Bool = true,
+        detectDark: Bool = true,
+        defocusSensitivity: Float = 0.55
+    ) -> SpecializedDetectionOutput {
+        let count = width * height
+        var brightMask = BitMask(width: width, height: height)
+        var darkMask = BitMask(width: width, height: height)
+        var hairMask = BitMask(width: width, height: height)
+        var uncertainMask = BitMask(width: width, height: height)
+        let guardMask = BitMask(width: width, height: height)
+
+        let ds = min(max(defocusSensitivity, 0.0), 1.0)
+        guard ds > 0.02,
+              width >= 64,
+              height >= 64,
+              lStar.count >= count,
+              defocusMap.isDefocusedMask.count >= count,
+              defocusMap.defocusedFraction >= 0.03 else {
+            return SpecializedDetectionOutput(
+                width: width, height: height,
+                brightDustMask: brightMask, darkDustMask: darkMask,
+                hairMask: hairMask, protectMask: guardMask,
+                uncertainMask: uncertainMask
+            )
+        }
+
+        let effectiveProtect: [UInt8] = (protectMask != nil && protectMask!.count >= count)
+            ? dilateMaskBytes(protectMask!, width: width, height: height, radius: 4)
+            : [UInt8](repeating: 0, count: count)
+
+        // Work at 2x downsampled scale for fast wide-sigma bokeh filtering (sigma = 3, 6, 10 px full-res)
+        let dL = MorphologyEngine.downsample2xMean(lStar, width: width, height: height)
+        let dA = MorphologyEngine.downsample2xMean(aStar, width: width, height: height)
+        let dB = MorphologyEngine.downsample2xMean(bStar, width: width, height: height)
+        let dw = dL.width
+        let dh = dL.height
+        let dCount = dw * dh
+        guard dw >= 24, dh >= 24 else {
+            return SpecializedDetectionOutput(
+                width: width, height: height,
+                brightDustMask: brightMask, darkDustMask: darkMask,
+                hairMask: hairMask, protectMask: guardMask,
+                uncertainMask: uncertainMask
+            )
+        }
+
+        // Band-pass responses at sigma = 3, 6, 10 px full-res (= 1.5, 3.0, 5.0 @ 2x) vs wide background (14.0 @ 2x)
+        let lS3 = MorphologyEngine.gaussianBlur(dL.data, width: dw, height: dh, sigma: 1.5)
+        let lS6 = MorphologyEngine.gaussianBlur(dL.data, width: dw, height: dh, sigma: 3.0)
+        let lS10 = MorphologyEngine.gaussianBlur(dL.data, width: dw, height: dh, sigma: 5.0)
+        let lBgWide = MorphologyEngine.gaussianBlur(dL.data, width: dw, height: dh, sigma: 14.0)
+        let sharpStep2x = computeBevelAndTextGuard(lS3, width: dw, height: dh, textShield: nil)
+
+        let aS6 = MorphologyEngine.gaussianBlur(dA.data, width: dw, height: dh, sigma: 3.0)
+        let aBg = MorphologyEngine.gaussianBlur(dA.data, width: dw, height: dh, sigma: 14.0)
+        let bS6 = MorphologyEngine.gaussianBlur(dB.data, width: dw, height: dh, sigma: 3.0)
+        let bBg = MorphologyEngine.gaussianBlur(dB.data, width: dw, height: dh, sigma: 14.0)
+
+        var lBand = [Float](repeating: 0, count: dCount)
+        var cBand = [Float](repeating: 0, count: dCount)
+        var absL = [Float](repeating: 0, count: dCount)
+        for i in 0..<dCount {
+            let b3 = lS3[i] - lBgWide[i]
+            let b6 = lS6[i] - lBgWide[i]
+            let b10 = lS10[i] - lBgWide[i]
+            let bestPos = max(b3, max(b6, b10))
+            let bestNeg = min(b3, min(b6, b10))
+            let val = abs(bestPos) >= abs(bestNeg) ? bestPos : bestNeg
+            lBand[i] = val
+            absL[i] = abs(val)
+            let da = aS6[i] - aBg[i]
+            let db = bS6[i] - bBg[i]
+            cBand[i] = hypotf(da, db)
+        }
+
+        let (_, madL) = MorphologyEngine.localMeanAndMAD(absL, width: dw, height: dh, windowRadius: 20)
+        let (_, madC) = MorphologyEngine.localMeanAndMAD(cBand, width: dw, height: dh, windowRadius: 20)
+
+        let confirmZ: Float = 6.0 - 0.8 * ds
+        let uncertainZ: Float = max(4.2, 4.6 - 0.5 * ds)
+        let minLContrast: Float = 0.028 - 0.008 * ds
+        let minCContrast: Float = 0.036 - 0.010 * ds
+
+        // Annular planar illumination fit at radius ~34 full-res px (17 px @ 2x)
+        let annOffsets: [(Float, Float)] = {
+            var pts: [(Float, Float)] = []
+            for k in 0..<8 {
+                let ang = Float(k) * (Float.pi / 4.0)
+                pts.append((17.0 * cosf(ang), 17.0 * sinf(ang)))
+            }
+            return pts
+        }()
+
+        // Collect candidate pixel grids + per-pixel Z before strict component geometry/flatness filtering
+        var rawPolarity = [Int8](repeating: 0, count: count) // 1=bright, -1=dark
+        var rawZMap = [Float](repeating: 0, count: count)
+        var anyRaw = false
+
+        for y in 4..<(height - 4) {
+            let dy = min(y >> 1, dh - 1)
+            let row = y * width
+            let dRow = dy * dw
+            for x in 4..<(width - 4) {
+                let idx = row + x
+                guard defocusMap.isDefocusedMask[idx] != 0,
+                      defocusMap.sigmaBlur[idx] >= 2.2,
+                      effectiveProtect[idx] == 0 else { continue }
+                if let es = edgeShield, idx < es.count, es[idx] >= 0.20 { continue }
+                if let ts = textShield, idx < ts.count, ts[idx] >= 0.25 { continue }
+
+                let dx = min(x >> 1, dw - 1)
+                let di = dRow + dx
+                if sharpStep2x[di] != 0 { continue }
+                if dL.data[di] >= 0.86 || lS3[di] >= 0.88 { continue }
+
+                let lv = lBand[di]
+                let cv = cBand[di]
+                let zL = abs(lv) / max(0.006, madL[di])
+                let zC = cv / max(0.008, madC[di])
+                let zCombined = max(zL, 0.90 * zC)
+                guard zCombined >= uncertainZ else { continue }
+
+                let isBright = lv >= 0
+                if isBright && !detectBright && zC < uncertainZ { continue }
+                if !isBright && !detectDark && zC < uncertainZ { continue }
+
+                var sumL: Float = 0
+                var sumA: Float = 0
+                var sumB: Float = 0
+                for (ox, oy) in annOffsets {
+                    let sx = min(max(Int((Float(dx) + ox).rounded()), 0), dw - 1)
+                    let sy = min(max(Int((Float(dy) + oy).rounded()), 0), dh - 1)
+                    let si = sy * dw + sx
+                    sumL += dL.data[si]
+                    sumA += dA.data[si]
+                    sumB += dB.data[si]
+                }
+                let inv8: Float = 0.125
+                let planeDiffL = lS3[di] - sumL * inv8
+                let planeDiffC = hypotf(aS6[di] - sumA * inv8, bS6[di] - sumB * inv8)
+                guard abs(planeDiffL) >= minLContrast || planeDiffC >= minCContrast else { continue }
+
+                let symOK = passes4AxisBilateralCheck(
+                    luma: lS3,
+                    width: dw,
+                    height: dh,
+                    x: dx,
+                    y: dy,
+                    isBright: planeDiffL >= 0,
+                    minContrast: max(0.010, minLContrast * 0.45),
+                    distances: (6.0, 12.0),
+                    maxStepAsymmetry: 0.045
+                )
+                guard symOK || planeDiffC >= minCContrast * 1.25 else { continue }
+
+                rawPolarity[idx] = planeDiffL >= 0 ? 1 : -1
+                rawZMap[idx] = zCombined
+                anyRaw = true
+            }
+        }
+
+        // Strict CCL filtering: area in 12...450, circularity >= 0.25, peakZ >= 4.2,
+        // sharpStepGuard == false, and 4-axis perpendicular bilateral flatness (|L_pos - L_neg| <= 0.045).
+        if anyRaw {
+            var visited = [UInt8](repeating: 0, count: count)
+            var queue = [Int]()
+            var comp = [Int]()
+
+            lStar.withUnsafeBufferPointer { lPtr in
+                guard let lBase = lPtr.baseAddress else { return }
+                for start in 0..<count where visited[start] == 0 && rawPolarity[start] != 0 {
+                    let pol = rawPolarity[start]
+                    visited[start] = 1
+                    queue.removeAll(keepingCapacity: true)
+                    comp.removeAll(keepingCapacity: true)
+                    queue.append(start)
+                    var head = 0
+                    var peakZ: Float = 0
+                    var sumX = 0
+                    var sumY = 0
+                    var minX = width, maxX = -1, minY = height, maxY = -1
+                    var perim = 0
+
+                    while head < queue.count {
+                        let cur = queue[head]
+                        head += 1
+                        comp.append(cur)
+                        if rawZMap[cur] > peakZ { peakZ = rawZMap[cur] }
+                        let cx = cur % width
+                        let cy = cur / width
+                        sumX += cx
+                        sumY += cy
+                        if cx < minX { minX = cx }
+                        if cx > maxX { maxX = cx }
+                        if cy < minY { minY = cy }
+                        if cy > maxY { maxY = cy }
+
+                        var isBorder = false
+                        if cx == 0 || rawPolarity[cur - 1] != pol { isBorder = true }
+                        if cx + 1 == width || rawPolarity[cur + 1] != pol { isBorder = true }
+                        if cy == 0 || rawPolarity[cur - width] != pol { isBorder = true }
+                        if cy + 1 == height || rawPolarity[cur + width] != pol { isBorder = true }
+                        if isBorder { perim += 1 }
+
+                        for dy in -1...1 {
+                            let ny = cy + dy
+                            guard ny >= 0, ny < height else { continue }
+                            for dx in -1...1 where (dx != 0 || dy != 0) {
+                                let nx = cx + dx
+                                guard nx >= 0, nx < width else { continue }
+                                let nIdx = ny * width + nx
+                                if visited[nIdx] == 0 && rawPolarity[nIdx] == pol {
+                                    visited[nIdx] = 1
+                                    queue.append(nIdx)
+                                }
+                            }
+                        }
+                    }
+
+                    let area = comp.count
+                    guard area >= 12 && area <= 450, peakZ >= 4.2 else { continue }
+                    let pSq = Float(max(1, perim * perim))
+                    let circularity = (4.0 * Float.pi * Float(area)) / pSq
+                    guard circularity >= 0.25 else { continue }
+
+                    // 4-axis perpendicular bilateral flatness outside the blob
+                    let centX = Float(sumX) / Float(area)
+                    let centY = Float(sumY) / Float(area)
+                    let span = max(maxX - minX + 1, maxY - minY + 1)
+                    let dOut = max(14.0, min(28.0, Float(span) * 0.65 + 8.0))
+                    let lR = LocalTangentField.sampleBilinearClamped(lBase, width: width, height: height, x: centX + dOut, y: centY)
+                    let lL = LocalTangentField.sampleBilinearClamped(lBase, width: width, height: height, x: centX - dOut, y: centY)
+                    let lD = LocalTangentField.sampleBilinearClamped(lBase, width: width, height: height, x: centX, y: centY + dOut)
+                    let lU = LocalTangentField.sampleBilinearClamped(lBase, width: width, height: height, x: centX, y: centY - dOut)
+                    guard abs(lR - lL) <= 0.045 && abs(lD - lU) <= 0.045 else { continue }
+
+                    let dDiag = dOut * 0.70710677
+                    let lDR = LocalTangentField.sampleBilinearClamped(lBase, width: width, height: height, x: centX + dDiag, y: centY + dDiag)
+                    let lUL = LocalTangentField.sampleBilinearClamped(lBase, width: width, height: height, x: centX - dDiag, y: centY - dDiag)
+                    let lDL = LocalTangentField.sampleBilinearClamped(lBase, width: width, height: height, x: centX - dDiag, y: centY + dDiag)
+                    let lUR = LocalTangentField.sampleBilinearClamped(lBase, width: width, height: height, x: centX + dDiag, y: centY - dDiag)
+                    guard abs(lDR - lUL) <= 0.055 && abs(lDL - lUR) <= 0.055 else { continue }
+
+                    let isStrongConfirmed = peakZ >= confirmZ && area <= 260
+                    for p in comp {
+                        let px = p % width
+                        let py = p / width
+                        if isStrongConfirmed {
+                            if pol > 0 {
+                                brightMask.set(px, py, true)
+                            } else {
+                                darkMask.set(px, py, true)
+                            }
+                        } else {
+                            uncertainMask.set(px, py, true)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Wide faint out-of-focus hairs (width 4..12 px): run matched ridge filter at 2x downsampled scale
+        var valid2x = [UInt8](repeating: 0, count: dCount)
+        var smooth2x = [Bool](repeating: false, count: dCount)
+        var prot2x = [UInt8](repeating: 0, count: dCount)
+        for dy in 0..<dh {
+            let fy = min(dy * 2, height - 1)
+            let fRow = fy * width
+            let dRow = dy * dw
+            for dx in 0..<dw {
+                let fx = min(dx * 2, width - 1)
+                let fIdx = fRow + fx
+                let dIdx = dRow + dx
+                if defocusMap.isDefocusedMask[fIdx] != 0 && sharpStep2x[dIdx] == 0 {
+                    valid2x[dIdx] = 1
+                    smooth2x[dIdx] = true
+                }
+                if effectiveProtect[fIdx] != 0 || sharpStep2x[dIdx] != 0 {
+                    prot2x[dIdx] = 1
+                }
+            }
+        }
+        let wideHair2x = detectFaintCurvedHairs(
+            luma: lS3,
+            medianBG: lBgWide,
+            width: dw,
+            height: dh,
+            validMask: valid2x,
+            smoothArea: smooth2x,
+            protectMask: prot2x,
+            minDelta: max(0.015, 0.026 - 0.010 * ds),
+            maxDelta: 0.20
+        )
+        // Filter wideHair2x components to <= 140 2x-px (<= 560 full-res px) & bilateral flatness <= 0.065
+        var hVisited = [UInt8](repeating: 0, count: dCount)
+        var hQueue = [Int]()
+        var hComp = [Int]()
+        for start in 0..<dCount {
+            let sx = start % dw
+            let sy = start / dw
+            guard hVisited[start] == 0 && wideHair2x[sx, sy] else { continue }
+            hVisited[start] = 1
+            hQueue.removeAll(keepingCapacity: true)
+            hComp.removeAll(keepingCapacity: true)
+            hQueue.append(start)
+            var head = 0
+            var sumX = 0
+            var sumY = 0
+            while head < hQueue.count {
+                let cur = hQueue[head]
+                head += 1
+                hComp.append(cur)
+                let cx = cur % dw
+                let cy = cur / dw
+                sumX += cx
+                sumY += cy
+                for oy in -1...1 {
+                    let ny = cy + oy
+                    guard ny >= 0, ny < dh else { continue }
+                    for ox in -1...1 where (ox != 0 || oy != 0) {
+                        let nx = cx + ox
+                        guard nx >= 0, nx < dw else { continue }
+                        let nIdx = ny * dw + nx
+                        if hVisited[nIdx] == 0 && wideHair2x[nx, ny] {
+                            hVisited[nIdx] = 1
+                            hQueue.append(nIdx)
+                        }
+                    }
+                }
+            }
+            guard hComp.count >= 6 && hComp.count <= 140 else { continue }
+            let cx = Float(sumX) / Float(hComp.count)
+            let cy = Float(sumY) / Float(hComp.count)
+            let lOk = lS3.withUnsafeBufferPointer { ptr -> Bool in
+                guard let b = ptr.baseAddress else { return false }
+                let lr = LocalTangentField.sampleBilinearClamped(b, width: dw, height: dh, x: cx + 10, y: cy)
+                let ll = LocalTangentField.sampleBilinearClamped(b, width: dw, height: dh, x: cx - 10, y: cy)
+                let ld = LocalTangentField.sampleBilinearClamped(b, width: dw, height: dh, x: cx, y: cy + 10)
+                let lu = LocalTangentField.sampleBilinearClamped(b, width: dw, height: dh, x: cx, y: cy - 10)
+                return abs(lr - ll) <= 0.065 && abs(ld - lu) <= 0.065
+            }
+            guard lOk else { continue }
+            for p in hComp {
+                let dx = p % dw
+                let dy = p / dw
+                let y0 = dy * 2
+                let x0 = dx * 2
+                for oy in 0...1 {
+                    let py = y0 + oy
+                    guard py < height else { continue }
+                    for ox in 0...1 {
+                        let px = x0 + ox
+                        if px < width && effectiveProtect[py * width + px] == 0 {
+                            hairMask.set(px, py, true)
+                        }
+                    }
+                }
+            }
+        }
+
+        return SpecializedDetectionOutput(
+            width: width,
+            height: height,
+            brightDustMask: brightMask,
+            darkDustMask: darkMask,
+            hairMask: hairMask,
+            protectMask: guardMask,
+            uncertainMask: uncertainMask
+        )
+    }
+
+    // MARK: - 8. Geodesic Hair-Tip Extension
+
+    /// Extends detected hair endpoints along local curvature tangent (`5..20 px`) down to the
+    /// fading noise floor so long hairs disappear end-to-end without leaving stubs.
+    public static func extendHairTips(
+        hairMask: inout BitMask,
+        residual: [Float],
+        hfMAD: [Float],
+        width: Int,
+        height: Int,
+        inclusionMask: [UInt8]? = nil,
+        protectMask: [UInt8]? = nil,
+        edgeShield: [Float]? = nil,
+        maxExtensionPx: Int = 18
+    ) {
+        let count = width * height
+        guard width >= 12, height >= 12, residual.count >= count, maxExtensionPx > 0 else { return }
+
+        // Find endpoints of hairMask: pixels with 1 or 2 neighbors that point in a consistent direction
+        var endpoints: [(x: Int, y: Int, dirX: Float, dirY: Float, isBright: Bool)] = []
+        for y in 2..<(height - 2) {
+            for x in 2..<(width - 2) {
+                guard hairMask[x, y] else { continue }
+                var sumNx: Float = 0
+                var sumNy: Float = 0
+                var nCount = 0
+                for dy in -1...1 {
+                    for dx in -1...1 where (dx != 0 || dy != 0) {
+                        if hairMask[x + dx, y + dy] {
+                            sumNx += Float(dx)
+                            sumNy += Float(dy)
+                            nCount += 1
+                        }
+                    }
+                }
+                guard nCount >= 1 && nCount <= 2 else { continue }
+                // Look back up to 3px along hair body to get a smoother outgoing tip tangent
+                var backX: Float = 0
+                var backY: Float = 0
+                var backCount = 0
+                for dy in -3...3 {
+                    let py = y + dy
+                    guard py >= 0, py < height else { continue }
+                    for dx in -3...3 where (dx != 0 || dy != 0) {
+                        let px = x + dx
+                        guard px >= 0, px < width else { continue }
+                        if hairMask[px, py] {
+                            let invD = 1.0 / max(1.0, hypotf(Float(dx), Float(dy)))
+                            backX += Float(dx) * invD
+                            backY += Float(dy) * invD
+                            backCount += 1
+                        }
+                    }
+                }
+                let vx = backCount > 0 ? -backX : -sumNx
+                let vy = backCount > 0 ? -backY : -sumNy
+                let vLen = hypotf(vx, vy)
+                guard vLen > 1e-4 else { continue }
+                let idx = y * width + x
+                endpoints.append((x, y, vx / vLen, vy / vLen, residual[idx] >= 0))
+            }
+        }
+        guard !endpoints.isEmpty else { return }
+
+        let cosSteer = cosf(22.0 * Float.pi / 180.0)
+        let sinSteer = sinf(22.0 * Float.pi / 180.0)
+
+        residual.withUnsafeBufferPointer { rPtr in
+            guard let r = rPtr.baseAddress else { return }
+            for ep in endpoints {
+                var cx = Float(ep.x)
+                var cy = Float(ep.y)
+                var tx = ep.dirX
+                var ty = ep.dirY
+                let polSign: Float = ep.isBright ? 1.0 : -1.0
+
+                for step in 1...maxExtensionPx {
+                    // Fan 3 candidate angles (-22 deg, 0 deg, +22 deg) and pick highest same-polarity residual
+                    let candidates: [(Float, Float)] = [
+                        (tx, ty),
+                        (tx * cosSteer - ty * sinSteer, tx * sinSteer + ty * cosSteer),
+                        (tx * cosSteer + ty * sinSteer, -tx * sinSteer + ty * cosSteer)
+                    ]
+                    var bestScore: Float = -Float.greatestFiniteMagnitude
+                    var bestX = cx + tx
+                    var bestY = cy + ty
+                    var bestTx = tx
+                    var bestTy = ty
+
+                    for (ux, uy) in candidates {
+                        let nx = cx + ux
+                        let ny = cy + uy
+                        guard nx >= 2, nx < Float(width - 2), ny >= 2, ny < Float(height - 2) else { continue }
+                        let val = polSign * LocalTangentField.sampleBilinearClamped(r, width: width, height: height, x: nx, y: ny)
+                        // Small preference for straight continuation
+                        let straightBias: Float = (ux == tx && uy == ty) ? 1.05 : 1.0
+                        if val * straightBias > bestScore {
+                            bestScore = val * straightBias
+                            bestX = nx
+                            bestY = ny
+                            bestTx = ux
+                            bestTy = uy
+                        }
+                    }
+
+                    let ix = min(max(Int(bestX.rounded()), 0), width - 1)
+                    let iy = min(max(Int(bestY.rounded()), 0), height - 1)
+                    let idx = iy * width + ix
+                    if let inc = inclusionMask, idx < inc.count, inc[idx] == 0 { break }
+                    if let prot = protectMask, idx < prot.count, prot[idx] != 0 { break }
+                    if let es = edgeShield, idx < es.count, es[idx] >= 0.45 { break }
+
+                    let madFloor = idx < hfMAD.count ? hfMAD[idx] : 0.005
+                    let stopFloor = max(0.008, 1.55 * madFloor)
+                    let rawVal = polSign * r[idx]
+                    guard rawVal >= stopFloor else { break }
+
+                    // Stop if we merged into another already-detected hair pixel after step >= 2
+                    if step >= 2 && hairMask[ix, iy] { break }
+
+                    hairMask.set(ix, iy, true)
+                    cx = bestX
+                    cy = bestY
+                    tx = bestTx
+                    ty = bestTy
+                }
+            }
+        }
     }
 }

@@ -52,7 +52,8 @@ public enum HaloRefiner: Sendable {
         edgeShield: [Float]? = nil,
         textShield: [Float]? = nil,
         settings: RetouchSettings = RetouchSettings(),
-        featherRadiusOverride: Float? = nil
+        featherRadiusOverride: Float? = nil,
+        localDefocusSigma: Float? = nil
     ) -> HaloRefinementResult {
         let w = roi.rect.width
         var targetMask = [Bool](repeating: false, count: roi.rect.area)
@@ -74,6 +75,7 @@ public enum HaloRefiner: Sendable {
             textShield: textShield,
             haloRefinementStrength: settings.haloRefinementStrength,
             featherRadius: featherRadiusOverride ?? settings.featherRadius,
+            localDefocusSigma: localDefocusSigma,
             settings: settings
         )
     }
@@ -86,6 +88,7 @@ public enum HaloRefiner: Sendable {
         textShield: [Float]? = nil,
         haloRefinementStrength: Float = 0.75,
         featherRadius: Float = 1.75,
+        localDefocusSigma: Float? = nil,
         settings: RetouchSettings = RetouchSettings()
     ) -> HaloRefinementResult {
         let w = roi.rect.width
@@ -162,10 +165,14 @@ public enum HaloRefiner: Sendable {
 
         var addedCount = 0
         var bgSigma: Float = 0.004
+        let excessBlur = max(0.0, (localDefocusSigma ?? 0.0) - 1.0)
+        var darkGroundFactor: Float = 0.0
+        var coreSign: Float = 1.0
 
         if strength > 0.01 {
             let rCore = sqrt(Float(coreArea) / Float.pi)
-            let annulusOuter = max(8.0, min(20.0, 6.0 + 0.55 * rCore))
+            let annulusInner = 2.5 + min(6.0, 1.1 * excessBlur)
+            let annulusOuter = max(annulusInner + 4.0, min(28.0, 6.0 + 0.55 * rCore + 2.2 * excessBlur))
             let bgFit = fitAnnulusBackgroundPlane(
                 roi: roi,
                 luma: luma,
@@ -174,9 +181,22 @@ public enum HaloRefiner: Sendable {
                 otherMask: otherMask,
                 edgeShield: resolvedEdge,
                 textShield: resolvedText,
+                innerRadius: annulusInner,
                 outerRadius: annulusOuter
             )
             bgSigma = bgFit.sigmaBg
+
+            // Calibrate substrate tone (dark vs bright ground) from the fitted clean annulus plane.
+            var bgLumaSum: Double = 0
+            var bgLumaCount = 0
+            for i in 0..<count where !coreBool[i] && !otherMask[i] && dist[i] >= 1.5 && dist[i] <= annulusOuter {
+                let bl = 0.2126 * bgFit.bR[i] + 0.7152 * bgFit.bG[i] + 0.0722 * bgFit.bB[i]
+                bgLumaSum += Double(bl)
+                bgLumaCount += 1
+            }
+            let bgMeanLuma: Float = bgLumaCount > 0 ? Float(bgLumaSum / Double(bgLumaCount)) : 0.35
+            darkGroundFactor = min(max((0.32 - bgMeanLuma) / 0.24, 0.0), 1.0)
+            let brightGroundFactor = min(max((bgMeanLuma - 0.55) / 0.30, 0.0), 1.0)
 
             // Evaluate core polarity and peak contrast relative to fitted background plane B(x,y)
             var sumSignedLumaRes: Double = 0
@@ -190,14 +210,30 @@ public enum HaloRefiner: Sendable {
                     peakCoreContrast = absDl
                 }
             }
-            let coreSign: Float = sumSignedLumaRes >= 0.0 ? 1.0 : -1.0
+            coreSign = sumSignedLumaRes >= 0.0 ? 1.0 : -1.0
 
-            let maxRadius = strength * min(10.0, max(2.5, 2.5 + 0.45 * rCore))
+            // Dark-ground bright dust needs tighter residual floor so subtle gray PSF skirts on
+            // black FDM/glossy plastic are fully captured; defocus blur expands capture radius.
+            let isBrightOnDark = (coreSign > 0.0) ? darkGroundFactor : 0.0
+            let defocusExtraRadius = min(14.0, 1.85 * excessBlur)
+            let darkExtraRadius: Float = 1.5 * isBrightOnDark
+            let maxRadius = strength * (min(10.0, max(2.5, 2.5 + 0.45 * rCore)) + darkExtraRadius + defocusExtraRadius)
             let maxShell = max(1, Int(ceil(maxRadius)))
-            let kThresh: Float = max(1.5, 1.75 - 0.25 * strength)
-            let residThresh = max(kThresh * bgSigma, max(0.0038, 0.016 * peakCoreContrast))
-            let usmThresh = max(1.55 * bgSigma, 0.0065)
-            let allowUSMRing = peakCoreContrast >= 0.08
+
+            let baseKThresh = max(1.5, 1.75 - 0.25 * strength)
+            let darkKScale: Float = 1.0 - 0.20 * isBrightOnDark
+            let defocusKScale: Float = max(0.75, 1.0 - 0.06 * min(excessBlur, 4.0))
+            let kThresh = baseKThresh * darkKScale * defocusKScale
+
+            let contrastRatio: Float = (0.016 - 0.0105 * isBrightOnDark) * max(0.50, 1.0 - 0.12 * min(excessBlur, 4.0))
+            let residFloor: Float = 0.0038 - 0.0020 * isBrightOnDark + 0.0004 * brightGroundFactor
+            let residThresh = max(kThresh * bgSigma, max(residFloor, contrastRatio * peakCoreContrast))
+
+            let usmFloor: Float = 0.0065 - 0.0022 * brightGroundFactor + 0.0015 * darkGroundFactor
+            let usmThresh = max((1.55 - 0.15 * brightGroundFactor) * bgSigma, usmFloor)
+            let allowUSMRing = peakCoreContrast >= (0.08 - 0.02 * brightGroundFactor) && excessBlur < 1.5
+            let decayRatio: Float = (excessBlur > 0.5 || isBrightOnDark > 0.35) ? 0.99 : 0.96
+            let decayNoiseSlack: Float = (0.25 * min(excessBlur, 2.0) + 0.20 * isBrightOnDark) * bgSigma
 
             var resR = [Float](repeating: 0, count: count)
             var resG = [Float](repeating: 0, count: count)
@@ -307,8 +343,8 @@ public enum HaloRefiner: Sendable {
                         var accept = false
                         if rMag > residThresh && (samePolarity || chromaOnlyDominant) {
                             // Beyond immediate 1.5px skirt, enforce continuous monotonic radial decay so sharp edges
-                            // and smooth shading ramps stop immediately while PSF halos are captured.
-                            if d <= 1.5 || rMag <= maxInnerRes * 0.96 {
+                            // and smooth shading ramps stop immediately while PSF / bokeh halos are captured.
+                            if d <= 1.5 || rMag <= maxInnerRes * decayRatio + decayNoiseSlack {
                                 accept = true
                             }
                         } else if allowUSMRing && d <= 2.5 {
@@ -336,8 +372,11 @@ public enum HaloRefiner: Sendable {
             }
         }
 
-        // Smooth raised-cosine featherAlpha outside the refined core mask
-        var featherAlpha = MaskProcessor.computeFeatherAlpha(coreMask: coreBitMask, featherRadius: fRad, mode: .cosine)
+        // Smooth raised-cosine featherAlpha outside the refined core mask (expanded proportionally for defocus blur)
+        let effectiveFRad: Float = fRad > 0.01
+            ? fRad + min(6.0, 0.75 * excessBlur) + (coreSign > 0.0 ? 0.35 * darkGroundFactor : 0.0)
+            : 0.0
+        var featherAlpha = MaskProcessor.computeFeatherAlpha(coreMask: coreBitMask, featherRadius: effectiveFRad, mode: .cosine)
 
         // Strictly prevent added feathering from bleeding across structural edges or text shields
         for i in 0..<count where !coreBool[i] && featherAlpha[i] > 0.0 {
@@ -347,7 +386,7 @@ public enum HaloRefiner: Sendable {
         }
 
         var binaryMask = coreBitMask
-        if fRad > 0 {
+        if effectiveFRad > 0 {
             for y in 0..<h {
                 let row = y * w
                 for x in 0..<w where featherAlpha[row + x] > 0.0 {
@@ -384,17 +423,18 @@ public enum HaloRefiner: Sendable {
         otherMask: [Bool],
         edgeShield: [Float],
         textShield: [Float],
+        innerRadius: Float,
         outerRadius: Float
     ) -> AnnulusPlaneFit {
         let w = roi.rect.width
         let h = roi.rect.height
         let count = w * h
 
-        // Prefer annulus starting at d >= 2.5 so PSF/USM halo doesn't bias B(x,y) or sigma_bg
+        // Prefer annulus starting at innerRadius (>= 2.5, wider for defocused blobs) so PSF/USM halo doesn't bias B(x,y) or sigma_bg
         var samples: [Int] = []
         samples.reserveCapacity(min(count, 512))
         for i in 0..<count {
-            if !coreMask[i] && !otherMask[i] && dist[i] >= 2.5 && dist[i] <= outerRadius
+            if !coreMask[i] && !otherMask[i] && dist[i] >= innerRadius && dist[i] <= outerRadius
                 && edgeShield[i] <= 0.50 && textShield[i] <= 0.50 {
                 samples.append(i)
             }

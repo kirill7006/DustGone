@@ -1,13 +1,14 @@
 import Accelerate
 import Foundation
 
-/// 16-bit Float32 1D directional FDM layer-line inpainter.
+/// 16-bit Float32 all-angle (`0°…180°`) directional layer-line & brushed-streak inpainter.
 ///
-/// Estimates the dominant local FDM layer-line angle in the clean ROI annulus (or uses an
-/// explicit override), rotates the ROI by `-layerAngleDeg` via Catmull-Rom bicubic interpolation
-/// when `|angle| >= 0.5°`, interpolates each masked horizontal run `[s, e)` from up to 4 clean
-/// pixels on the left and 4 on the right plus matched `std * 0.45` directional micro-texture
-/// (seeded deterministically per defect ID), rotates back, and preserves all pixels outside
+/// Estimates the dominant local surface tangent angle across the full `0°…180°` (`(-90°, +90]`)
+/// range using perceptual `CIE L*` Scharr structure tensors in the clean ROI annulus (or uses an
+/// explicit override), rotates the ROI by `-layerAngleDeg` via strictly clean-donor Catmull-Rom
+/// bicubic / normalized bilinear resampling (`0` bleed from masked dust pixels, with exact
+/// zero-loss fast paths at `0°/180°` and `90°`), interpolates each masked run along the layer
+/// direction with matched micro-texture noise, rotates back, and preserves all pixels outside
 /// `mask` 100% bit-for-bit identical.
 public struct DirectionalLayerInpainter: Sendable {
     public init() {}
@@ -34,17 +35,18 @@ public struct DirectionalLayerInpainter: Sendable {
         guard hasMask else { return roi }
 
         let seed = deterministicSeed(roi: roi, defectID: defectID)
-        let angleDeg: Float
+        var angleDeg: Float
         if let explicit = layerAngleDeg {
             angleDeg = explicit
         } else {
             angleDeg = estimateLocalLayerAngleDegrees(roi: roi, mask: mask)
         }
+        angleDeg = wrapAngleToHalfCircle(angleDeg)
 
-        // Physical ROI channel bounds to handle both [0, 1] sRGB and extended linear light cleanly
-        let boundsR = knownChannelBounds(roi.red, mask: mask)
-        let boundsG = knownChannelBounds(roi.green, mask: mask)
-        let boundsB = knownChannelBounds(roi.blue, mask: mask)
+        // Physical ROI channel bounds and clean mean fallback (prevents any masked pixel bleed).
+        let boundsR = knownChannelStats(roi.red, mask: mask)
+        let boundsG = knownChannelStats(roi.green, mask: mask)
+        let boundsB = knownChannelStats(roi.blue, mask: mask)
 
         var outR: [Float]
         var outG: [Float]
@@ -63,20 +65,66 @@ public struct DirectionalLayerInpainter: Sendable {
                 valid: valid,
                 width: width,
                 height: height,
-                boundsR: boundsR,
-                boundsG: boundsG,
-                boundsB: boundsB,
+                boundsR: (boundsR.low, boundsR.high),
+                boundsG: (boundsG.low, boundsG.high),
+                boundsB: (boundsB.low, boundsB.high),
                 seed: seed
             )
             outR = r
             outG = g
             outB = b
+        } else if abs(abs(angleDeg) - 90.0) < 0.5 {
+            // Exact 90° vertical layer/streak fast path via lossless transpose (no bicubic blur).
+            var trR = [Float](repeating: 0, count: count)
+            var trG = [Float](repeating: 0, count: count)
+            var trB = [Float](repeating: 0, count: count)
+            var trMask = [Bool](repeating: false, count: count)
+            for y in 0..<height {
+                let row = y * width
+                for x in 0..<width {
+                    let sIdx = row + x
+                    let dIdx = x * height + y
+                    trR[dIdx] = roi.red[sIdx]
+                    trG[dIdx] = roi.green[sIdx]
+                    trB[dIdx] = roi.blue[sIdx]
+                    trMask[dIdx] = mask[sIdx]
+                }
+            }
+            let trValid = [Bool](repeating: true, count: count)
+            interpolateHorizontalRuns(
+                red: &trR,
+                green: &trG,
+                blue: &trB,
+                mask: trMask,
+                valid: trValid,
+                width: height,
+                height: width,
+                boundsR: (boundsR.low, boundsR.high),
+                boundsG: (boundsG.low, boundsG.high),
+                boundsB: (boundsB.low, boundsB.high),
+                seed: seed
+            )
+            outR = roi.red
+            outG = roi.green
+            outB = roi.blue
+            for y in 0..<height {
+                let row = y * width
+                for x in 0..<width {
+                    let idx = row + x
+                    if mask[idx] {
+                        let sIdx = x * height + y
+                        outR[idx] = trR[sIdx]
+                        outG[idx] = trG[sIdx]
+                        outB[idx] = trB[sIdx]
+                    }
+                }
+            }
         } else {
             let rad = angleDeg * Float.pi / 180.0
             let cosA = cosf(rad)
             let sinA = sinf(rad)
 
-            // Expanded rotated canvas dimensions so no clean annulus pixel clips
+            // Expanded rotated canvas dimensions so no clean annulus pixel clips at any 0°…180° angle
             let rotW = Int(ceilf(Float(width) * abs(cosA) + Float(height) * abs(sinA))) + 4
             let rotH = Int(ceilf(Float(width) * abs(sinA) + Float(height) * abs(cosA))) + 4
             let rotCount = rotW * rotH
@@ -92,17 +140,8 @@ public struct DirectionalLayerInpainter: Sendable {
             var rotMask = [Bool](repeating: false, count: rotCount)
             var rotValid = [Bool](repeating: false, count: rotCount)
 
-            // Forward transform of rotated canvas (rotated by -angleDeg):
-            // x_src = srcCx + dx * cos(-angle) + dy * sin(-angle) -> wait:
-            // Rotating image by -angleDeg means pixel at (dx, dy) in rotated frame comes from
-            // rotation by +angleDeg of (dx, dy) in source frame:
-            // sx = srcCx + dx * cosA - dy * sinA
-            // sy = srcCy + dx * sinA + dy * cosA
-            // Check: a horizontal line y = y0 rotated by -angle has direction (cosA, -sinA),
-            // Wait: if layer line in source has slope dy/dx = tan(+angle), i.e. direction (cosA, sinA),
-            // then moving along rotated horizontal +dx moves source by (cosA, sinA)!
-            // Yes: sx = srcCx + dx * cosA - dy * sinA, sy = srcCy + dx * sinA + dy * cosA!
-            // Let's verify: increasing dx by +1 changes (sx, sy) by (+cosA, +sinA), which is exact layer direction!
+            // Moving +1 along rotated horizontal dx steps (+cosA, +sinA) in source,
+            // aligning rotated scanlines directly with the local layer/streak tangent.
             roi.red.withUnsafeBufferPointer { rSrc in
                 roi.green.withUnsafeBufferPointer { gSrc in
                     roi.blue.withUnsafeBufferPointer { bSrc in
@@ -128,9 +167,18 @@ public struct DirectionalLayerInpainter: Sendable {
                                     rotMask[rIdx] = false
                                 }
 
-                                rotR[rIdx] = sampleCleanCatmullRomOrBilinear(rs, mask: mask, width: width, height: height, x: sx, y: sy, low: boundsR.low, high: boundsR.high)
-                                rotG[rIdx] = sampleCleanCatmullRomOrBilinear(gs, mask: mask, width: width, height: height, x: sx, y: sy, low: boundsG.low, high: boundsG.high)
-                                rotB[rIdx] = sampleCleanCatmullRomOrBilinear(bs, mask: mask, width: width, height: height, x: sx, y: sy, low: boundsB.low, high: boundsB.high)
+                                rotR[rIdx] = sampleCleanCatmullRomOrBilinear(
+                                    rs, mask: mask, width: width, height: height, x: sx, y: sy,
+                                    low: boundsR.low, high: boundsR.high, cleanFallback: boundsR.mean
+                                )
+                                rotG[rIdx] = sampleCleanCatmullRomOrBilinear(
+                                    gs, mask: mask, width: width, height: height, x: sx, y: sy,
+                                    low: boundsG.low, high: boundsG.high, cleanFallback: boundsG.mean
+                                )
+                                rotB[rIdx] = sampleCleanCatmullRomOrBilinear(
+                                    bs, mask: mask, width: width, height: height, x: sx, y: sy,
+                                    low: boundsB.low, high: boundsB.high, cleanFallback: boundsB.mean
+                                )
                             }
                         }
                     }
@@ -145,9 +193,9 @@ public struct DirectionalLayerInpainter: Sendable {
                 valid: rotValid,
                 width: rotW,
                 height: rotH,
-                boundsR: boundsR,
-                boundsG: boundsG,
-                boundsB: boundsB,
+                boundsR: (boundsR.low, boundsR.high),
+                boundsG: (boundsG.low, boundsG.high),
+                boundsB: (boundsB.low, boundsB.high),
                 seed: seed
             )
 
@@ -170,12 +218,20 @@ public struct DirectionalLayerInpainter: Sendable {
                                 let idx = row + x
                                 guard mask[idx] else { continue }
                                 let sx = Float(x) - srcCx
-                                // Inverse of (sx = dx*cosA - dy*sinA, sy = dx*sinA + dy*cosA)
                                 let rx = dstCx + sx * cosA + sy * sinA
                                 let ry = dstCy - sx * sinA + sy * cosA
-                                outR[idx] = sampleCatmullRomClamped(rr, width: rotW, height: rotH, x: rx, y: ry, low: boundsR.low, high: boundsR.high)
-                                outG[idx] = sampleCatmullRomClamped(rg, width: rotW, height: rotH, x: rx, y: ry, low: boundsG.low, high: boundsG.high)
-                                outB[idx] = sampleCatmullRomClamped(rb, width: rotW, height: rotH, x: rx, y: ry, low: boundsB.low, high: boundsB.high)
+                                outR[idx] = sampleValidCatmullRomOrBilinear(
+                                    rr, valid: rotValid, width: rotW, height: rotH, x: rx, y: ry,
+                                    low: boundsR.low, high: boundsR.high, fallback: boundsR.mean
+                                )
+                                outG[idx] = sampleValidCatmullRomOrBilinear(
+                                    rg, valid: rotValid, width: rotW, height: rotH, x: rx, y: ry,
+                                    low: boundsG.low, high: boundsG.high, fallback: boundsG.mean
+                                )
+                                outB[idx] = sampleValidCatmullRomOrBilinear(
+                                    rb, valid: rotValid, width: rotW, height: rotH, x: rx, y: ry,
+                                    low: boundsB.low, high: boundsB.high, fallback: boundsB.mean
+                                )
                             }
                         }
                     }
@@ -193,10 +249,11 @@ public struct DirectionalLayerInpainter: Sendable {
         return PlanarFloatROI(rect: roi.rect, red: outR, green: outG, blue: outB)
     }
 
-    // MARK: - Local Layer Angle Estimation
+    // MARK: - Local Layer Angle Estimation (0°…180° via CIE L* Structure Tensor)
 
-    /// Estimates the dominant surface layer-line angle in degrees `(-90, +90]` around the defect
-    /// from clean Scharr gradient tensors in the surrounding annulus.
+    /// Estimates the dominant surface layer-line / streak tangent angle in degrees `(-90, +90]`
+    /// covering the full `0°…180°` orientation circle from clean `CIE L*` Scharr gradient tensors
+    /// weighted toward the defect annulus.
     public static func estimateLocalLayerAngleDegrees(
         roi: PlanarFloatROI,
         mask: [Bool]
@@ -206,6 +263,14 @@ public struct DirectionalLayerInpainter: Sendable {
         guard w >= 5, h >= 5 else { return 0.0 }
 
         let luma = ROIOps.luminance(roi: roi)
+        var lStar = [Float](repeating: 0, count: luma.count)
+        for i in 0..<luma.count {
+            let y = max(0.0, luma[i])
+            let fy = y > 0.008856 ? cbrtf(y) : (7.787 * y + 16.0 / 116.0)
+            lStar[i] = min(max((116.0 * fy - 16.0) * 0.01, 0.0), 1.0)
+        }
+
+        let dist = ROIOps.distanceToDefect(mask: mask, width: w, height: h)
         var jxx: Double = 0
         var jxy: Double = 0
         var jyy: Double = 0
@@ -224,28 +289,31 @@ public struct DirectionalLayerInpainter: Sendable {
                 }
                 guard clean3x3 else { continue }
 
-                let p00 = luma[(y - 1) * w + (x - 1)]
-                let p01 = luma[(y - 1) * w + x]
-                let p02 = luma[(y - 1) * w + (x + 1)]
-                let p10 = luma[row + (x - 1)]
-                let p12 = luma[row + (x + 1)]
-                let p20 = luma[(y + 1) * w + (x - 1)]
-                let p21 = luma[(y + 1) * w + x]
-                let p22 = luma[(y + 1) * w + (x + 1)]
+                let p00 = lStar[(y - 1) * w + (x - 1)]
+                let p01 = lStar[(y - 1) * w + x]
+                let p02 = lStar[(y - 1) * w + (x + 1)]
+                let p10 = lStar[row + (x - 1)]
+                let p12 = lStar[row + (x + 1)]
+                let p20 = lStar[(y + 1) * w + (x - 1)]
+                let p21 = lStar[(y + 1) * w + x]
+                let p22 = lStar[(y + 1) * w + (x + 1)]
 
                 let gx = Double(3 * (p02 - p00) + 10 * (p12 - p10) + 3 * (p22 - p20)) / 32.0
                 let gy = Double(3 * (p20 - p00) + 10 * (p21 - p01) + 3 * (p22 - p02)) / 32.0
                 let mag2 = gx * gx + gy * gy
-                guard mag2 > 1e-7 && mag2 < 0.04 else { continue }
+                // Accept subtle dark-FDM / brushed-metal ridges in CIE L* while rejecting hard macro silhouettes
+                guard mag2 > 2e-6 && mag2 < 0.16 else { continue }
 
-                jxx += gx * gx
-                jxy += gx * gy
-                jyy += gy * gy
-                weightSum += 1.0
+                let d = Double(dist[row + x])
+                let wt = 1.0 / (1.0 + 0.06 * d)
+                jxx += wt * gx * gx
+                jxy += wt * gx * gy
+                jyy += wt * gy * gy
+                weightSum += wt
             }
         }
 
-        guard weightSum > 4.0 else { return 0.0 }
+        guard weightSum > 3.0 else { return 0.0 }
 
         let trace = jxx + jyy
         let diff = jxx - jyy
@@ -253,11 +321,17 @@ public struct DirectionalLayerInpainter: Sendable {
         let lPlus = 0.5 * (trace + disc)
         let lMinus = 0.5 * (trace - disc)
         let coh = trace > 1e-10 ? pow((lPlus - lMinus) / trace, 2.0) : 0.0
-        guard coh >= 0.18 else { return 0.0 }
+        guard coh >= 0.14 else { return 0.0 }
 
         // Dominant gradient angle phi -> isophote/layer tangent angle = phi + pi/2 wrapped to (-90, +90]
         let phi = 0.5 * atan2(2.0 * jxy, diff)
-        var deg = Float((phi + Double.pi * 0.5) * (180.0 / Double.pi))
+        let deg = Float((phi + Double.pi * 0.5) * (180.0 / Double.pi))
+        return wrapAngleToHalfCircle(deg)
+    }
+
+    @inline(__always)
+    private static func wrapAngleToHalfCircle(_ angleDeg: Float) -> Float {
+        var deg = angleDeg
         while deg <= -90.0 { deg += 180.0 }
         while deg > 90.0 { deg -= 180.0 }
         return deg
@@ -347,12 +421,12 @@ public struct DirectionalLayerInpainter: Sendable {
                 let effRightG = rG.isEmpty ? lG : rG
                 let effRightB = rB.isEmpty ? lB : rB
 
-                let leftMeanR = mean(effLeftR)
-                let leftMeanG = mean(effLeftG)
-                let leftMeanB = mean(effLeftB)
-                let rightMeanR = mean(effRightR)
-                let rightMeanG = mean(effRightG)
-                let rightMeanB = mean(effRightB)
+                let leftMeanR = weightedEndpointMean(effLeftR)
+                let leftMeanG = weightedEndpointMean(effLeftG)
+                let leftMeanB = weightedEndpointMean(effLeftB)
+                let rightMeanR = weightedEndpointMean(effRightR)
+                let rightMeanG = weightedEndpointMean(effRightG)
+                let rightMeanB = weightedEndpointMean(effRightB)
 
                 let allR = effLeftR + effRightR
                 let allG = effLeftG + effRightG
@@ -420,30 +494,84 @@ public struct DirectionalLayerInpainter: Sendable {
         x: Float,
         y: Float,
         low: Float,
-        high: Float
+        high: Float,
+        cleanFallback: Float
+    ) -> Float {
+        sampleGuardedCatmullRomOrBilinear(
+            ptr,
+            flags: mask,
+            allowTrue: false,
+            width: width,
+            height: height,
+            x: x,
+            y: y,
+            low: low,
+            high: high,
+            fallback: cleanFallback
+        )
+    }
+
+    @inline(__always)
+    private static func sampleValidCatmullRomOrBilinear(
+        _ ptr: UnsafePointer<Float>,
+        valid: [Bool],
+        width: Int,
+        height: Int,
+        x: Float,
+        y: Float,
+        low: Float,
+        high: Float,
+        fallback: Float
+    ) -> Float {
+        sampleGuardedCatmullRomOrBilinear(
+            ptr,
+            flags: valid,
+            allowTrue: true,
+            width: width,
+            height: height,
+            x: x,
+            y: y,
+            low: low,
+            high: high,
+            fallback: fallback
+        )
+    }
+
+    @inline(__always)
+    private static func sampleGuardedCatmullRomOrBilinear(
+        _ ptr: UnsafePointer<Float>,
+        flags: [Bool],
+        allowTrue: Bool,
+        width: Int,
+        height: Int,
+        x: Float,
+        y: Float,
+        low: Float,
+        high: Float,
+        fallback: Float
     ) -> Float {
         let cx = min(max(x, 0.0), Float(width - 1))
         let cy = min(max(y, 0.0), Float(height - 1))
         let ix = Int(floorf(cx))
         let iy = Int(floorf(cy))
 
-        // Check if entire 4x4 Catmull-Rom stencil is clean
-        var allClean4x4 = true
+        // Check if entire 4x4 Catmull-Rom stencil is strictly allowed
+        var allAllowed4x4 = true
         outer: for dy in -1...2 {
             let sy = min(max(iy + dy, 0), height - 1) * width
             for dx in -1...2 {
                 let sx = min(max(ix + dx, 0), width - 1)
-                if mask[sy + sx] {
-                    allClean4x4 = false
+                if flags[sy + sx] != allowTrue {
+                    allAllowed4x4 = false
                     break outer
                 }
             }
         }
-        if allClean4x4 {
+        if allAllowed4x4 {
             return sampleCatmullRomClamped(ptr, width: width, height: height, x: cx, y: cy, low: low, high: high)
         }
 
-        // Otherwise normalized bilinear strictly over clean (!mask) 2x2 neighbors
+        // Otherwise normalized bilinear strictly over allowed 2x2 neighbors (0 bleed from disallowed pixels)
         let x1 = min(ix + 1, width - 1)
         let y1 = min(iy + 1, height - 1)
         let fx = cx - Float(ix)
@@ -458,7 +586,7 @@ public struct DirectionalLayerInpainter: Sendable {
         var wSum: Float = 0
         for (px, py, w) in weights {
             let idx = py * width + px
-            if !mask[idx] {
+            if flags[idx] == allowTrue {
                 sum += w * ptr[idx]
                 wSum += w
             }
@@ -466,7 +594,7 @@ public struct DirectionalLayerInpainter: Sendable {
         if wSum > 1e-6 {
             return min(max(sum / wSum, low), high)
         }
-        return min(max(ptr[iy * width + ix], low), high)
+        return min(max(fallback, low), high)
     }
 
     @inline(__always)
@@ -518,18 +646,34 @@ public struct DirectionalLayerInpainter: Sendable {
         return min(max(v, low), high)
     }
 
-    private static func knownChannelBounds(_ channel: [Float], mask: [Bool]) -> (low: Float, high: Float) {
+    private static func knownChannelStats(_ channel: [Float], mask: [Bool]) -> (low: Float, high: Float, mean: Float) {
         var minV = Float.greatestFiniteMagnitude
         var maxV = -Float.greatestFiniteMagnitude
-        var hasKnown = false
+        var sum: Double = 0
+        var count = 0
         for i in 0..<channel.count where !mask[i] {
             let v = channel[i]
             if v < minV { minV = v }
             if v > maxV { maxV = v }
-            hasKnown = true
+            sum += Double(v)
+            count += 1
         }
-        guard hasKnown else { return (0.0, 1.0) }
-        return (min(0.0, minV), max(1.0, maxV))
+        guard count > 0 else { return (0.0, 1.0, 0.5) }
+        return (min(0.0, minV), max(1.0, maxV), Float(sum / Double(count)))
+    }
+
+    @inline(__always)
+    private static func weightedEndpointMean(_ values: [Float]) -> Float {
+        guard !values.isEmpty else { return 0 }
+        let weights: [Float] = [0.42, 0.28, 0.18, 0.12]
+        var num: Float = 0
+        var den: Float = 0
+        for (i, v) in values.enumerated() {
+            let w = i < weights.count ? weights[i] : 0.10
+            num += w * v
+            den += w
+        }
+        return num / max(den, 1e-6)
     }
 
     @inline(__always)

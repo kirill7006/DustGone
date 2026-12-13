@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import CoreML
+import CryptoKit
 import DustGoneCore
 import Foundation
 import ImageIO
@@ -12,6 +13,7 @@ public enum WorkspaceTool: String, CaseIterable, Identifiable, Sendable {
     case autoMaskBrush
     case protectBrush
     case sam2Click
+    case sampleDust
     case maskBrush
     case maskEraser
     case spotHeal
@@ -25,6 +27,7 @@ public enum WorkspaceTool: String, CaseIterable, Identifiable, Sendable {
         case .autoMaskBrush: return "lasso"
         case .protectBrush: return "shield.lefthalf.filled"
         case .sam2Click: return "scope"
+        case .sampleDust: return "eyedropper.halffull"
         case .maskBrush: return "paintbrush.pointed"
         case .maskEraser: return "eraser"
         case .spotHeal: return "wand.and.stars"
@@ -48,6 +51,7 @@ public enum WorkspaceTool: String, CaseIterable, Identifiable, Sendable {
         case .autoMaskBrush: return L("tool.auto_mask_brush")
         case .protectBrush: return L("tool.protect_brush")
         case .sam2Click: return L("tool.sam2_click")
+        case .sampleDust: return L("tool.sample_dust")
         case .maskBrush: return L("tool.brush")
         case .maskEraser: return L("tool.eraser")
         case .spotHeal: return L("tool.spot_heal")
@@ -61,6 +65,7 @@ public enum WorkspaceTool: String, CaseIterable, Identifiable, Sendable {
         case .autoMaskBrush: return "A"
         case .protectBrush: return "P"
         case .sam2Click: return "S"
+        case .sampleDust: return "K"
         case .maskBrush: return "B"
         case .maskEraser: return "E"
         case .spotHeal: return "J"
@@ -101,8 +106,8 @@ public struct ANETelemetrySummary: Equatable, Sendable {
 }
 
 public enum CanvasViewMode: String, CaseIterable, Identifiable, Sendable {
-    case result
     case original
+    case result
     case splitBeforeAfter
     case maskOverlay
 
@@ -111,12 +116,79 @@ public enum CanvasViewMode: String, CaseIterable, Identifiable, Sendable {
     @MainActor
     public var localizedTitle: String {
         switch self {
-        case .result: return L("view.result")
         case .original: return L("view.original")
+        case .result: return L("view.result")
         case .splitBeforeAfter: return L("view.split")
         case .maskOverlay: return L("view.mask")
         }
     }
+}
+
+public enum GalleryFilter: String, CaseIterable, Identifiable, Sendable {
+    case all
+    case selected
+    case edited
+
+    public var id: String { rawValue }
+
+    @MainActor
+    public var localizedTitle: String {
+        switch self {
+        case .all: return L("sidebar.filter.all")
+        case .selected: return L("sidebar.filter.selected")
+        case .edited: return L("sidebar.filter.edited")
+        }
+    }
+}
+
+public enum ExportQueueScope: String, CaseIterable, Identifiable, Sendable {
+    case selected
+    case edited
+    case all
+
+    public var id: String { rawValue }
+}
+
+public enum CopyApplyScope: String, CaseIterable, Identifiable, Sendable {
+    case settings
+    case zones
+    case both
+
+    public var id: String { rawValue }
+
+    @MainActor
+    public var localizedTitle: String {
+        switch self {
+        case .settings: return L("copy_apply.scope.settings")
+        case .zones: return L("copy_apply.scope.zones")
+        case .both: return L("copy_apply.scope.both")
+        }
+    }
+}
+
+public enum CopyApplyTarget: String, CaseIterable, Identifiable, Sendable {
+    case selected
+    case all
+
+    public var id: String { rawValue }
+
+    @MainActor
+    public var localizedTitle: String {
+        switch self {
+        case .selected: return L("copy_apply.target.selected")
+        case .all: return L("copy_apply.target.all")
+        }
+    }
+}
+
+public struct CopiedEditClipboard: Codable, Equatable, Sendable {
+    public var profile: MaterialProfile
+    public var mode: ProcessingMode
+    public var settings: RetouchSettings
+    public var zones: [RetouchZone]
+    public var maskExpansion: Int
+    public var restorationIntensity: Float
+    public var allowML: Bool
 }
 
 public enum ZoomMode: Equatable, Sendable {
@@ -171,6 +243,8 @@ public struct GalleryItem: Identifiable, Equatable, @unchecked Sendable {
     public var detectedCount: Int?
     public var appliedCount: Int?
     public var isSelectedForBatch: Bool
+    public var hasEdits: Bool
+    public var exportStatus: BatchItemStatus?
 
     public init(
         id: UUID = UUID(),
@@ -182,7 +256,9 @@ public struct GalleryItem: Identifiable, Equatable, @unchecked Sendable {
         colorSpaceName: String? = nil,
         detectedCount: Int? = nil,
         appliedCount: Int? = nil,
-        isSelectedForBatch: Bool = true
+        isSelectedForBatch: Bool = true,
+        hasEdits: Bool = false,
+        exportStatus: BatchItemStatus? = nil
     ) {
         self.id = id
         self.url = url
@@ -195,6 +271,8 @@ public struct GalleryItem: Identifiable, Equatable, @unchecked Sendable {
         self.detectedCount = detectedCount
         self.appliedCount = appliedCount
         self.isSelectedForBatch = isSelectedForBatch
+        self.hasEdits = hasEdits
+        self.exportStatus = exportStatus
     }
 
     public static func == (lhs: GalleryItem, rhs: GalleryItem) -> Bool {
@@ -206,6 +284,8 @@ public struct GalleryItem: Identifiable, Equatable, @unchecked Sendable {
         lhs.detectedCount == rhs.detectedCount &&
         lhs.appliedCount == rhs.appliedCount &&
         lhs.isSelectedForBatch == rhs.isSelectedForBatch &&
+        lhs.hasEdits == rhs.hasEdits &&
+        lhs.exportStatus == rhs.exportStatus &&
         (lhs.thumbnail != nil) == (rhs.thumbnail != nil)
     }
 }
@@ -215,34 +295,40 @@ public struct BatchUIItem: Identifiable, Sendable {
     public let galleryItemID: UUID
     public let inputURL: URL
     public let fileName: String
+    public var outputURL: URL?
     public var isIncluded: Bool
     public var status: BatchItemStatus
     public var detectedCount: Int
     public var appliedCount: Int
     public var elapsedSeconds: Double
     public var errorMessage: String?
+    public var skipped: Bool
 
     public init(
         id: UUID = UUID(),
         galleryItemID: UUID,
         inputURL: URL,
+        outputURL: URL? = nil,
         isIncluded: Bool = true,
         status: BatchItemStatus = .pending,
         detectedCount: Int = 0,
         appliedCount: Int = 0,
         elapsedSeconds: Double = 0,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        skipped: Bool = false
     ) {
         self.id = id
         self.galleryItemID = galleryItemID
         self.inputURL = inputURL
         self.fileName = inputURL.lastPathComponent
+        self.outputURL = outputURL
         self.isIncluded = isIncluded
         self.status = status
         self.detectedCount = detectedCount
         self.appliedCount = appliedCount
         self.elapsedSeconds = elapsedSeconds
         self.errorMessage = errorMessage
+        self.skipped = skipped
     }
 }
 
@@ -262,6 +348,8 @@ public final class AppViewModel {
     // MARK: - Workspace & Gallery
     public var galleryItems: [GalleryItem] = []
     public var activeItemID: UUID?
+    public var selectedGalleryIDs: Set<UUID> = []
+    public var galleryFilter: GalleryFilter = .all
 
     // MARK: - Session & Preview State
     public private(set) var session: RetouchSession?
@@ -274,14 +362,16 @@ public final class AppViewModel {
     public private(set) var manualEraserMask: BitMask?
     public private(set) var previewResultCGImage: CGImage?
     public private(set) var previewOriginalCGImage: CGImage?
+    public private(set) var previewSpotCheckResultCGImage: CGImage?
+    public private(set) var previewSpotCheckOriginalCGImage: CGImage?
     public private(set) var lastElapsedSeconds: Double = 0.0
     public private(set) var lastDetectionDiagnostics: DetectionDiagnostics?
     public private(set) var imageColorSpaceDescription: String = ""
 
     // MARK: - Processing Configuration
     public var mode: ProcessingMode = .automatic
-    public var profile: MaterialProfile = .mattePlastic
-    public var settings: RetouchSettings = MaterialProfile.mattePlastic.defaultSettings
+    public var profile: MaterialProfile = .autoMaterial
+    public var settings: RetouchSettings = MaterialProfile.autoMaterial.defaultSettings
 
     // Candidate type filters (applied cleanly in ViewModel + RetouchSession)
     public var detectBrightDust: Bool = true
@@ -299,9 +389,12 @@ public final class AppViewModel {
     public private(set) var isSAM2Available: Bool = SAM2ZoneSegmenter.isAvailable()
     public private(set) var aneTelemetry: ANETelemetrySummary = ANETelemetrySummary()
 
-    // MARK: - Tool, Zone & Canvas State
+    // MARK: - Tool, Zone, Inspector & Canvas State
+    public var isInspectorPresented: Bool = true
     public var activeTool: WorkspaceTool = .panInspect
     public var viewMode: CanvasViewMode = .result
+    public var isSpotCheckEnabled: Bool = false
+    public var isHoldingBeforePreview: Bool = false
     public var splitPosition: Double = 0.5
     public var brushRadius: Float = 8.0
     public var autoBrushRadius: Float = 24.0
@@ -317,6 +410,10 @@ public final class AppViewModel {
     public var selectedCandidateID: UUID?
     public var focusRequestID: UUID?
 
+    // MARK: - Copy / Apply Clipboard
+    public var copiedEditClipboard: CopiedEditClipboard?
+    public var isCopyApplySheetPresented: Bool = false
+
     // MARK: - Localization Refresh Token
     public var localeRefreshToken: Int = 0
 
@@ -327,8 +424,14 @@ public final class AppViewModel {
     public var statusMessage: String = ""
     public var lastErrorMessage: String?
 
-    // MARK: - Batch Sheet State
-    public var isBatchSheetPresented: Bool = false
+    // MARK: - Export Recipes & Non-Blocking Queue State
+    public var savedExportRecipes: [ExportRecipe] = []
+    public var activeExportRecipe: ExportRecipe = .tiff16LZW
+    public var isExportQueuePresented: Bool = false
+    public var isBatchSheetPresented: Bool {
+        get { isExportQueuePresented }
+        set { isExportQueuePresented = newValue }
+    }
     public var batchItems: [BatchUIItem] = []
     public var batchOutputFolder: URL?
     public var batchFormatOption: BatchExportFormatOption = .tiffLZW16
@@ -338,6 +441,7 @@ public final class AppViewModel {
     public var batchTotalCount: Int = 0
     public var batchFailedCount: Int = 0
     public var batchActiveWorkers: Int = 0
+    public var batchETASeconds: Double?
     public var batchSummary: BatchSummary?
 
     // MARK: - Internal Coordination
@@ -346,10 +450,18 @@ public final class AppViewModel {
     private var activeTask: Task<Void, Never>?
     private var settingsDebounceTask: Task<Void, Never>?
     private var batchTask: Task<Void, Never>?
+    private var prefetchTask: Task<Void, Never>?
+    private var prefetchedSession: (url: URL, session: RetouchSession, origPreview: CGImage)?
+    private var editStatesByURL: [String: ImageEditState] = [:]
+    private var cancelledQueueItemIDs: Set<UUID> = []
+    private var batchStartTime: CFAbsoluteTime?
     private var sessionGeneration: UInt64 = 0
     private var manualCandidateOverrides: [UUID: Bool] = [:]
     private var recordedManualActions: [RecordedManualAction] = []
     private var cachedNeedsRedetect: Bool = false
+
+    private static let recipesDefaultsKey = "DustGone.SavedExportRecipes.v1"
+    private static let activeRecipeIDDefaultsKey = "DustGone.ActiveExportRecipeID.v1"
 
     public init() {
         self.statusMessage = L("status.ready")
@@ -357,6 +469,7 @@ public final class AppViewModel {
         self.isClassifierCoreMLAvailable = DustPatchClassifier.isCoreMLAvailable()
         self.isDustSegANEAvailable = DustSegANEDetector.isModelAvailable()
         self.isSAM2Available = SAM2ZoneSegmenter.isAvailable()
+        loadExportRecipes()
         Task { [weak self] in
             await self?.refreshANETelemetry()
         }
@@ -367,6 +480,27 @@ public final class AppViewModel {
     public var activeItem: GalleryItem? {
         guard let activeItemID else { return nil }
         return galleryItems.first(where: { $0.id == activeItemID })
+    }
+
+    public var filteredGalleryItems: [GalleryItem] {
+        switch galleryFilter {
+        case .all:
+            return galleryItems
+        case .selected:
+            return galleryItems.filter { selectedGalleryIDs.contains($0.id) }
+        case .edited:
+            return galleryItems.filter { $0.hasEdits }
+        }
+    }
+
+    public var navigationTitleText: String {
+        activeItem?.fileName ?? L("app.name")
+    }
+
+    public var navigationSubtitleText: String {
+        guard let snap = snapshot else { return L("app.tagline") }
+        let cs = imageColorSpaceDescription.isEmpty ? "ICC RGB" : imageColorSpaceDescription
+        return "\(snap.width) × \(snap.height) • \(snap.sourceBitDepth)-bit • \(cs)"
     }
 
     public var zoneCoverageFraction: Float {
@@ -449,7 +583,11 @@ public final class AppViewModel {
             let std = url.standardizedFileURL
             if !existingSet.contains(std) {
                 existingSet.insert(std)
-                let item = GalleryItem(url: std)
+                let saved = loadEditStateFromDisk(for: std)
+                if let saved {
+                    editStatesByURL[std.path] = saved
+                }
+                let item = GalleryItem(url: std, hasEdits: saved != nil)
                 galleryItems.append(item)
                 newlyAdded.append(item)
             }
@@ -461,9 +599,11 @@ public final class AppViewModel {
 
         if let firstNew = newlyAdded.first {
             if autoSelectFirst || activeItemID == nil {
+                selectedGalleryIDs = [firstNew.id]
                 selectGalleryItem(id: firstNew.id)
             }
         } else if activeItemID == nil, let firstExisting = galleryItems.first(where: { $0.url.standardizedFileURL == expanded[0].standardizedFileURL }) {
+            selectedGalleryIDs = [firstExisting.id]
             selectGalleryItem(id: firstExisting.id)
         }
 
@@ -471,6 +611,7 @@ public final class AppViewModel {
     }
 
     public func removeGalleryItem(id: UUID) {
+        selectedGalleryIDs.remove(id)
         galleryItems.removeAll(where: { $0.id == id })
         if activeItemID == id {
             if let next = galleryItems.first {
@@ -482,16 +623,69 @@ public final class AppViewModel {
         syncBatchItemsWithGallery()
     }
 
-    public func selectGalleryItem(id: UUID) {
+    public func selectAllGalleryItems() {
+        selectedGalleryIDs = Set(galleryItems.map(\.id))
+        syncBatchSelectionFlags()
+    }
+
+    public func syncBatchSelectionFlags() {
+        for idx in galleryItems.indices {
+            galleryItems[idx].isSelectedForBatch = selectedGalleryIDs.contains(galleryItems[idx].id)
+        }
+        for idx in batchItems.indices {
+            batchItems[idx].isIncluded = selectedGalleryIDs.contains(batchItems[idx].galleryItemID)
+        }
+    }
+
+    public func selectAdjacentGalleryItem(step: Int) {
+        let items = filteredGalleryItems
+        guard !items.isEmpty else { return }
+        if let activeItemID, let idx = items.firstIndex(where: { $0.id == activeItemID }) {
+            let nextIdx = max(0, min(items.count - 1, idx + step))
+            guard nextIdx != idx else { return }
+            let targetID = items[nextIdx].id
+            selectedGalleryIDs = [targetID]
+            selectGalleryItem(id: targetID, prefetchDirection: step >= 0 ? 1 : -1)
+        } else {
+            let targetID = items[0].id
+            selectedGalleryIDs = [targetID]
+            selectGalleryItem(id: targetID, prefetchDirection: 1)
+        }
+    }
+
+    public func selectGalleryItem(id: UUID, prefetchDirection: Int = 1) {
         guard let item = galleryItems.first(where: { $0.id == id }) else { return }
         if activeItemID == id && session != nil { return }
+
+        // Save departing session's ImageEditState synchronously in memory + disk before switching
+        let departingSession = session
+        let departingURL = activeItem?.url
+        let departingItemID = activeItemID
+        let departingMaskExpansion = maskExpansion
+        let departingIntensity = restorationIntensity
+        let departingAllowML = allowML
+
+        if !selectedGalleryIDs.contains(id) {
+            selectedGalleryIDs = [id]
+        }
         activeItemID = id
-        loadAndProcessItem(item)
+        loadAndProcessItem(
+            item,
+            departingSession: departingSession,
+            departingURL: departingURL,
+            departingItemID: departingItemID,
+            departingMaskExpansion: departingMaskExpansion,
+            departingIntensity: departingIntensity,
+            departingAllowML: departingAllowML,
+            prefetchDirection: prefetchDirection
+        )
     }
 
     private func clearActiveSession() {
         activeTask?.cancel()
         settingsDebounceTask?.cancel()
+        prefetchTask?.cancel()
+        prefetchedSession = nil
         sessionGeneration &+= 1
         activeItemID = nil
         session = nil
@@ -506,6 +700,8 @@ public final class AppViewModel {
         manualEraserMask = nil
         previewResultCGImage = nil
         previewOriginalCGImage = nil
+        previewSpotCheckResultCGImage = nil
+        previewSpotCheckOriginalCGImage = nil
         selectedCandidateID = nil
         manualCandidateOverrides.removeAll()
         recordedManualActions.removeAll()
@@ -514,9 +710,19 @@ public final class AppViewModel {
 
     // MARK: - Loading & Auto Pipeline
 
-    private func loadAndProcessItem(_ item: GalleryItem) {
+    private func loadAndProcessItem(
+        _ item: GalleryItem,
+        departingSession: RetouchSession? = nil,
+        departingURL: URL? = nil,
+        departingItemID: UUID? = nil,
+        departingMaskExpansion: Int = 1,
+        departingIntensity: Float = 1.0,
+        departingAllowML: Bool = false,
+        prefetchDirection: Int = 1
+    ) {
         activeTask?.cancel()
         settingsDebounceTask?.cancel()
+        prefetchTask?.cancel()
         sessionGeneration &+= 1
         let gen = sessionGeneration
 
@@ -528,6 +734,8 @@ public final class AppViewModel {
         manualCandidateOverrides.removeAll()
         recordedManualActions.removeAll()
         selectedCandidateID = nil
+        previewSpotCheckResultCGImage = nil
+        previewSpotCheckOriginalCGImage = nil
         zoomMode = .fit
         panOffset = .zero
 
@@ -535,25 +743,51 @@ public final class AppViewModel {
         let currentMode = mode
         let currentSettings = settings
         let cache = previewCache
+        let savedEditState = editState(for: item.url)
+
+        // Take ownership of prefetched session if it matches
+        var matchedPrefetch: (session: RetouchSession, origPreview: CGImage)?
+        if let pf = prefetchedSession, pf.url.standardizedFileURL == item.url.standardizedFileURL {
+            matchedPrefetch = (pf.session, pf.origPreview)
+        }
+        prefetchedSession = nil
 
         activeTask = Task { [weak self] in
             guard let self else { return }
-            do {
-                let loadedSession = try await RetouchSession.load(
-                    url: item.url,
-                    profile: currentProfile,
-                    mode: currentMode,
-                    settings: currentSettings,
-                    previewCache: cache
+            if let departingSession, let departingURL {
+                let state = await departingSession.exportEditState(
+                    maskExpansion: departingMaskExpansion,
+                    restorationIntensity: departingIntensity,
+                    allowML: departingAllowML
                 )
+                self.storeEditState(state, for: departingURL, itemID: departingItemID)
+            }
+
+            do {
+                let loadedSession: RetouchSession
+                let origPreview: CGImage
+                if let matched = matchedPrefetch {
+                    loadedSession = matched.session
+                    origPreview = matched.origPreview
+                } else {
+                    loadedSession = try await RetouchSession.load(
+                        url: item.url,
+                        profile: savedEditState?.profile ?? currentProfile,
+                        mode: savedEditState?.mode ?? currentMode,
+                        settings: savedEditState?.settings ?? currentSettings,
+                        zones: savedEditState?.zones ?? [],
+                        previewCache: cache
+                    )
+                    try Task.checkCancellation()
+                    origPreview = try await loadedSession.renderPreview(
+                        maxDimension: Self.previewDimension(for: loadedSession),
+                        showOriginal: true
+                    )
+                }
                 try Task.checkCancellation()
                 guard self.sessionGeneration == gen else { return }
 
                 self.session = loadedSession
-                let origPreview = try await loadedSession.renderPreview(
-                    maxDimension: Self.previewDimension(for: loadedSession),
-                    showOriginal: true
-                )
                 let snap = await loadedSession.snapshot()
                 let csName = await Self.colorSpaceDisplayName(loadedSession.originalBuffer.colorSpace)
 
@@ -565,7 +799,28 @@ public final class AppViewModel {
                 self.updateGalleryMetadata(id: item.id, snapshot: snap, colorSpace: csName)
 
                 self.isLoading = false
-                if currentMode == .manual {
+                if let savedEditState {
+                    self.isProcessing = true
+                    self.statusMessage = L("status.restoring")
+                    self.profile = savedEditState.profile
+                    self.mode = savedEditState.mode
+                    self.settings = savedEditState.settings
+                    self.maskExpansion = savedEditState.maskExpansion
+                    self.restorationIntensity = savedEditState.restorationIntensity
+                    self.allowML = savedEditState.allowML
+                    self.detectBrightDust = savedEditState.settings.dustLightDetection
+                    self.detectDarkDust = savedEditState.settings.dustDarkDetection
+
+                    try await loadedSession.applyEditState(savedEditState, replayDetectionAndEdits: true)
+                    guard self.sessionGeneration == gen else { return }
+                    await self.refreshSessionOutputs(session: loadedSession, generation: gen)
+                    if let snapAfter = self.snapshot {
+                        self.updateGalleryCounts(id: item.id, snapshot: snapAfter)
+                    }
+                    self.isProcessing = false
+                    self.processingProgress = 1.0
+                    self.statusMessage = LF("status.done", self.snapshot?.enabledCount ?? 0)
+                } else if currentMode == .manual {
                     self.statusMessage = L("status.ready")
                     await self.refreshSessionOutputs(session: loadedSession, generation: gen)
                 } else {
@@ -573,9 +828,12 @@ public final class AppViewModel {
                         on: loadedSession,
                         itemID: item.id,
                         generation: gen,
-                        redetect: true
+                        redetect: true,
+                        isInitialOpen: true
                     )
                 }
+
+                self.scheduleAdjacentPrefetch(from: item.id, direction: prefetchDirection)
             } catch is CancellationError {
                 if self.sessionGeneration == gen {
                     self.isLoading = false
@@ -589,6 +847,50 @@ public final class AppViewModel {
                     self.lastErrorMessage = error.localizedDescription
                     self.statusMessage = L("error.title")
                 }
+            }
+        }
+    }
+
+    private func scheduleAdjacentPrefetch(from itemID: UUID, direction: Int) {
+        prefetchTask?.cancel()
+        prefetchedSession = nil
+
+        let items = filteredGalleryItems
+        guard let idx = items.firstIndex(where: { $0.id == itemID }) else { return }
+        let targetIdx = idx + (direction >= 0 ? 1 : -1)
+        guard targetIdx >= 0, targetIdx < items.count else { return }
+        let neighbor = items[targetIdx]
+
+        // Bound memory: skip prefetch if ResourceGovernor advises minimal concurrency
+        guard ResourceGovernor.shared.recommendedBatchConcurrency() > 1 else { return }
+
+        let targetProfile = profile
+        let targetMode = mode
+        let targetSettings = settings
+        let cache = previewCache
+
+        prefetchTask = Task.detached(priority: .utility) { [weak self] in
+            guard !Task.isCancelled else { return }
+            do {
+                let s = try await RetouchSession.load(
+                    url: neighbor.url,
+                    profile: targetProfile,
+                    mode: targetMode,
+                    settings: targetSettings,
+                    previewCache: cache
+                )
+                try Task.checkCancellation()
+                let preview = try await s.renderPreview(
+                    maxDimension: await Self.previewDimension(for: s),
+                    showOriginal: true
+                )
+                try Task.checkCancellation()
+                await MainActor.run { [weak self] in
+                    guard let self, self.activeItemID == itemID else { return }
+                    self.prefetchedSession = (url: neighbor.url, session: s, origPreview: preview)
+                }
+            } catch {
+                // Bounded prefetch is best-effort
             }
         }
     }
@@ -634,7 +936,8 @@ public final class AppViewModel {
         on session: RetouchSession,
         itemID: UUID,
         generation: UInt64,
-        redetect: Bool
+        redetect: Bool,
+        isInitialOpen: Bool = false
     ) async throws {
         try Task.checkCancellation()
         guard sessionGeneration == generation else { return }
@@ -647,6 +950,13 @@ public final class AppViewModel {
         await session.updateProfile(profile, resetSettingsToDefault: false)
         await session.updateMode(mode)
         await session.updateSettings(settings)
+
+        if isInitialOpen && settings.autoIsolateOnOpen && settings.autoIsolateSubject {
+            let existingZones = await session.zones
+            if !existingZones.contains(where: { $0.kind == .subjectAuto }) {
+                _ = try? await session.selectSubjectAuto()
+            }
+        }
 
         if redetect {
             manualCandidateOverrides.removeAll()
@@ -695,6 +1005,7 @@ public final class AppViewModel {
         if let snap = self.snapshot {
             updateGalleryCounts(id: itemID, snapshot: snap)
         }
+        await saveCurrentEditState()
 
         processingProgress = 1.0
         isProcessing = false
@@ -739,6 +1050,12 @@ public final class AppViewModel {
         do {
             let maxDim = await Self.previewDimension(for: session)
             let resPreview = try await session.renderPreview(maxDimension: maxDim, showOriginal: false)
+            var spotRes: CGImage?
+            var spotOrig: CGImage?
+            if isSpotCheckEnabled {
+                spotRes = try? await session.makeSpotCheckPreview(maxDimension: maxDim, strength: 1.0, showOriginal: false)
+                spotOrig = try? await session.makeSpotCheckPreview(maxDimension: maxDim, strength: 1.0, showOriginal: true)
+            }
             let snap = await session.snapshot()
             let currentZones = await session.zones
             let allCandidates = await session.candidates
@@ -752,6 +1069,10 @@ public final class AppViewModel {
 
             guard sessionGeneration == generation else { return }
             self.previewResultCGImage = resPreview
+            if isSpotCheckEnabled {
+                self.previewSpotCheckResultCGImage = spotRes
+                self.previewSpotCheckOriginalCGImage = spotOrig
+            }
             self.snapshot = snap
             self.zones = currentZones
             self.candidates = allCandidates
@@ -915,6 +1236,28 @@ public final class AppViewModel {
         scheduleSettingsReapply(redetect: false, immediate: immediate)
     }
 
+    public func setDefocusDustSensitivity(_ value: Float, immediate: Bool = false) {
+        let clamped = min(max(value, 0.0), 1.0)
+        guard abs(settings.defocusDustSensitivity - clamped) > 0.001 else { return }
+        settings.defocusDustSensitivity = clamped
+        scheduleSettingsReapply(redetect: true, immediate: immediate)
+    }
+
+    public func setEnableHairTipTracking(_ value: Bool, immediate: Bool = true) {
+        guard settings.enableHairTipTracking != value else { return }
+        settings.enableHairTipTracking = value
+        scheduleSettingsReapply(redetect: true, immediate: immediate)
+    }
+
+    public func setAutoIsolateOnOpen(_ value: Bool) {
+        guard settings.autoIsolateOnOpen != value else { return }
+        settings.autoIsolateOnOpen = value
+        Task { [weak self] in
+            await self?.session?.updateSettings(self?.settings ?? MaterialProfile.autoMaterial.defaultSettings)
+            await self?.saveCurrentEditState()
+        }
+    }
+
     private func scheduleSettingsReapply(redetect: Bool, immediate: Bool) {
         cachedNeedsRedetect = cachedNeedsRedetect || redetect
         settingsDebounceTask?.cancel()
@@ -1033,7 +1376,91 @@ public final class AppViewModel {
         focusRequestID = selectedCandidateID
     }
 
-    // MARK: - Capture One-Style Auto-Zone & Segmentation Actions
+    public func triageSelectedUncertainAndAdvance(approved: Bool) {
+        let list = uncertainCandidates
+        guard !list.isEmpty else { return }
+        let target: DefectCandidate
+        let currentIdx: Int
+        if let selID = selectedCandidateID,
+           let idx = list.firstIndex(where: { $0.id == selID }) {
+            target = list[idx]
+            currentIdx = idx
+        } else {
+            target = list[0]
+            currentIdx = 0
+        }
+        manualCandidateOverrides[target.id] = approved
+        if list.count > 1 {
+            let nextIdx = (currentIdx + 1) % list.count
+            selectedCandidateID = list[nextIdx].id
+            focusRequestID = selectedCandidateID
+        } else {
+            selectedCandidateID = target.id
+        }
+        scheduleSettingsReapply(redetect: false, immediate: true)
+    }
+
+    public func toggleSpotCheck() {
+        isSpotCheckEnabled.toggle()
+        if isSpotCheckEnabled {
+            refreshSpotCheckPreviewsAsync()
+        }
+    }
+
+    public func refreshSpotCheckPreviewsAsync() {
+        guard let session else { return }
+        let gen = sessionGeneration
+        Task { [weak self] in
+            guard let self else { return }
+            let maxDim = await Self.previewDimension(for: session)
+            let res = try? await session.makeSpotCheckPreview(maxDimension: maxDim, strength: 1.0, showOriginal: false)
+            let orig = try? await session.makeSpotCheckPreview(maxDimension: maxDim, strength: 1.0, showOriginal: true)
+            guard self.sessionGeneration == gen else { return }
+            self.previewSpotCheckResultCGImage = res
+            self.previewSpotCheckOriginalCGImage = orig
+        }
+    }
+
+    public func sampleDust(at point: MaskPoint) {
+        guard session != nil, !isBusy else { return }
+        Task { [weak self] in
+            _ = await self?.performSampleDust(at: point)
+        }
+    }
+
+    @discardableResult
+    public func performSampleDust(at point: MaskPoint) async -> SampleDustCalibrationResult? {
+        guard let session, let itemID = activeItemID else { return nil }
+        let gen = sessionGeneration
+        isProcessing = true
+        statusMessage = L("status.sampling_dust")
+        do {
+            let cal = await session.sampleDustAtPoint(point)
+            let updated = await session.settings
+            guard sessionGeneration == gen else {
+                isProcessing = false
+                return nil
+            }
+            self.settings = updated
+            try await runDetectionAndRestorationPipeline(
+                on: session,
+                itemID: itemID,
+                generation: gen,
+                redetect: true
+            )
+            let boostPct = Int((cal.recommendedSensitivityBoost * 100.0).rounded())
+            statusMessage = LF("status.sample_dust_boost", boostPct, cal.localTangentZ)
+            return cal
+        } catch {
+            if sessionGeneration == gen {
+                isProcessing = false
+                lastErrorMessage = error.localizedDescription
+            }
+            return nil
+        }
+    }
+
+    // MARK: - Auto-Zone & Segmentation Actions
 
     public func selectSubjectAuto() {
         guard session != nil, !isBusy else { return }
@@ -1060,6 +1487,7 @@ public final class AppViewModel {
                 statusMessage = L("status.subject_not_found")
             }
             await refreshSessionOutputs(session: session, generation: gen)
+            await saveCurrentEditState()
             return zone
         } catch {
             if sessionGeneration == gen {
@@ -1092,6 +1520,7 @@ public final class AppViewModel {
                 selectedZoneID = first.id
             }
             await refreshSessionOutputs(session: session, generation: gen)
+            await saveCurrentEditState()
             statusMessage = LF("status.zones_detected", detected.count)
             return detected
         } catch {
@@ -1153,6 +1582,7 @@ public final class AppViewModel {
                 selectedZoneID = zone.id
             }
             await refreshSessionOutputs(session: session, generation: gen)
+            await saveCurrentEditState()
             return zone
         } catch {
             if sessionGeneration == gen {
@@ -1191,6 +1621,7 @@ public final class AppViewModel {
                 statusMessage = L("status.sam2_done")
             }
             await refreshSessionOutputs(session: session, generation: gen)
+            await saveCurrentEditState()
             return zone
         } catch {
             if sessionGeneration == gen {
@@ -1207,6 +1638,7 @@ public final class AppViewModel {
         Task { [weak self] in
             await session.setZoneEnabled(id: id, enabled: enabled)
             await self?.refreshSessionOutputs(session: session, generation: gen)
+            await self?.saveCurrentEditState()
         }
     }
 
@@ -1216,6 +1648,7 @@ public final class AppViewModel {
         Task { [weak self] in
             await session.setZoneInverted(id: id, inverted: inverted)
             await self?.refreshSessionOutputs(session: session, generation: gen)
+            await self?.saveCurrentEditState()
         }
     }
 
@@ -1225,6 +1658,7 @@ public final class AppViewModel {
         Task { [weak self] in
             await session.updateZoneMaterial(id: id, material: material)
             await self?.refreshSessionOutputs(session: session, generation: gen)
+            await self?.saveCurrentEditState()
         }
     }
 
@@ -1235,6 +1669,7 @@ public final class AppViewModel {
         Task { [weak self] in
             await session.deleteZone(id: id)
             await self?.refreshSessionOutputs(session: session, generation: gen)
+            await self?.saveCurrentEditState()
         }
     }
 
@@ -1245,6 +1680,7 @@ public final class AppViewModel {
         Task { [weak self] in
             await session.clearZones()
             await self?.refreshSessionOutputs(session: session, generation: gen)
+            await self?.saveCurrentEditState()
         }
     }
 
@@ -1317,6 +1753,7 @@ public final class AppViewModel {
                 if let itemID = self.activeItemID, let snap = self.snapshot {
                     self.updateGalleryCounts(id: itemID, snapshot: snap)
                 }
+                await self.saveCurrentEditState()
             } catch {
                 self.lastErrorMessage = error.localizedDescription
             }
@@ -1341,6 +1778,7 @@ public final class AppViewModel {
                 if let itemID = self.activeItemID, let snap = self.snapshot {
                     self.updateGalleryCounts(id: itemID, snapshot: snap)
                 }
+                await self.saveCurrentEditState()
             } catch {
                 self.lastErrorMessage = error.localizedDescription
             }
@@ -1368,6 +1806,7 @@ public final class AppViewModel {
                 if let itemID = self.activeItemID, let snap = self.snapshot {
                     self.updateGalleryCounts(id: itemID, snapshot: snap)
                 }
+                await self.saveCurrentEditState()
             } catch {
                 self.lastErrorMessage = error.localizedDescription
             }
@@ -1395,6 +1834,7 @@ public final class AppViewModel {
                 if let itemID = self.activeItemID, let snap = self.snapshot {
                     self.updateGalleryCounts(id: itemID, snapshot: snap)
                 }
+                await self.saveCurrentEditState()
             } catch {
                 self.lastErrorMessage = error.localizedDescription
             }
@@ -1411,6 +1851,7 @@ public final class AppViewModel {
             let ok = await session.undo()
             if ok {
                 await self.refreshSessionOutputs(session: session, generation: gen)
+                await self.saveCurrentEditState()
             }
         }
     }
@@ -1423,6 +1864,7 @@ public final class AppViewModel {
             let ok = await session.redo()
             if ok {
                 await self.refreshSessionOutputs(session: session, generation: gen)
+                await self.saveCurrentEditState()
             }
         }
     }
@@ -1434,9 +1876,14 @@ public final class AppViewModel {
         recordedManualActions.removeAll()
         manualCandidateOverrides.removeAll()
         let gen = sessionGeneration
+        let url = activeItem?.url
+        let itemID = activeItemID
         Task { [weak self] in
             guard let self else { return }
             await session.resetToOriginal()
+            if let url {
+                self.clearSavedEditState(for: url, itemID: itemID)
+            }
             await self.refreshSessionOutputs(session: session, generation: gen)
             self.statusMessage = L("status.ready")
         }
@@ -1480,27 +1927,193 @@ public final class AppViewModel {
         }
     }
 
+    // MARK: - Per-Image Edit State Persistence & Copy/Apply
+
+    public func saveCurrentEditState() async {
+        guard let session, let url = activeItem?.url else { return }
+        let state = await session.exportEditState(
+            maskExpansion: maskExpansion,
+            restorationIntensity: restorationIntensity,
+            allowML: allowML
+        )
+        storeEditState(state, for: url, itemID: activeItemID)
+    }
+
+    public func editState(for url: URL) -> ImageEditState? {
+        let key = url.standardizedFileURL.path
+        if let cached = editStatesByURL[key] {
+            return cached
+        }
+        if let loaded = loadEditStateFromDisk(for: url) {
+            editStatesByURL[key] = loaded
+            return loaded
+        }
+        return nil
+    }
+
+    public func storeEditState(_ state: ImageEditState, for url: URL, itemID: UUID?) {
+        let stdURL = url.standardizedFileURL
+        editStatesByURL[stdURL.path] = state
+        if let itemID, let idx = galleryItems.firstIndex(where: { $0.id == itemID }) {
+            galleryItems[idx].hasEdits = true
+        } else if let idx = galleryItems.firstIndex(where: { $0.url.standardizedFileURL == stdURL }) {
+            galleryItems[idx].hasEdits = true
+        }
+        persistEditStateToDisk(state, for: stdURL)
+    }
+
+    public func clearSavedEditState(for url: URL, itemID: UUID?) {
+        let stdURL = url.standardizedFileURL
+        editStatesByURL.removeValue(forKey: stdURL.path)
+        if let itemID, let idx = galleryItems.firstIndex(where: { $0.id == itemID }) {
+            galleryItems[idx].hasEdits = false
+        }
+        if let cacheFile = sessionCacheURL(for: stdURL) {
+            try? FileManager.default.removeItem(at: cacheFile)
+        }
+    }
+
+    private func sessionsDirectoryURL() -> URL? {
+        guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        return appSupport
+            .appendingPathComponent("DustGone", isDirectory: true)
+            .appendingPathComponent("Sessions", isDirectory: true)
+    }
+
+    private func sessionCacheURL(for imageURL: URL) -> URL? {
+        guard let dir = sessionsDirectoryURL() else { return nil }
+        let digest = SHA256.hash(data: Data(imageURL.standardizedFileURL.path.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return dir.appendingPathComponent("\(hex).json", isDirectory: false)
+    }
+
+    private func persistEditStateToDisk(_ state: ImageEditState, for imageURL: URL) {
+        guard let targetURL = sessionCacheURL(for: imageURL) else { return }
+        Task.detached(priority: .utility) {
+            do {
+                let dir = targetURL.deletingLastPathComponent()
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys]
+                let data = try encoder.encode(state)
+                try data.write(to: targetURL, options: .atomic)
+            } catch {
+                // Best-effort session cache persistence
+            }
+        }
+    }
+
+    private func loadEditStateFromDisk(for imageURL: URL) -> ImageEditState? {
+        guard let targetURL = sessionCacheURL(for: imageURL),
+              FileManager.default.fileExists(atPath: targetURL.path),
+              let data = try? Data(contentsOf: targetURL) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(ImageEditState.self, from: data)
+    }
+
+    public func copyCurrentEditSettings() {
+        copiedEditClipboard = CopiedEditClipboard(
+            profile: profile,
+            mode: mode,
+            settings: settings,
+            zones: zones,
+            maskExpansion: maskExpansion,
+            restorationIntensity: restorationIntensity,
+            allowML: allowML
+        )
+        statusMessage = L("status.copied_settings")
+    }
+
+    public func presentCopyApplySheet() {
+        guard copiedEditClipboard != nil else {
+            copyCurrentEditSettings()
+            return
+        }
+        isCopyApplySheetPresented = true
+    }
+
+    public func applyCopiedEditSettings(scope: CopyApplyScope, target: CopyApplyTarget) {
+        guard let clipboard = copiedEditClipboard else { return }
+        let targets: [GalleryItem]
+        switch target {
+        case .selected:
+            let chosen = galleryItems.filter { selectedGalleryIDs.contains($0.id) }
+            targets = chosen.isEmpty ? (activeItem.map { [$0] } ?? []) : chosen
+        case .all:
+            targets = galleryItems
+        }
+        guard !targets.isEmpty else { return }
+
+        for item in targets {
+            var baseState = editState(for: item.url) ?? ImageEditState(
+                profile: clipboard.profile,
+                mode: clipboard.mode,
+                settings: clipboard.settings,
+                zones: []
+            )
+            if scope == .settings || scope == .both {
+                baseState.profile = clipboard.profile
+                baseState.mode = clipboard.mode
+                baseState.settings = clipboard.settings
+                baseState.maskExpansion = clipboard.maskExpansion
+                baseState.restorationIntensity = clipboard.restorationIntensity
+                baseState.allowML = clipboard.allowML
+            }
+            if scope == .zones || scope == .both {
+                baseState.zones = clipboard.zones
+            }
+            storeEditState(baseState, for: item.url, itemID: item.id)
+
+            if item.id == activeItemID, let session {
+                if scope == .settings || scope == .both {
+                    self.profile = clipboard.profile
+                    self.mode = clipboard.mode
+                    self.settings = clipboard.settings
+                    self.maskExpansion = clipboard.maskExpansion
+                    self.restorationIntensity = clipboard.restorationIntensity
+                    self.allowML = clipboard.allowML
+                    self.detectBrightDust = clipboard.settings.dustLightDetection
+                    self.detectDarkDust = clipboard.settings.dustDarkDetection
+                }
+                let gen = sessionGeneration
+                Task { [weak self] in
+                    guard let self else { return }
+                    try? await session.applyEditState(baseState, replayDetectionAndEdits: true)
+                    await self.refreshSessionOutputs(session: session, generation: gen)
+                }
+            }
+        }
+        statusMessage = LF("status.applied_settings", targets.count)
+    }
+
     // MARK: - Single Export
 
     public func exportPanel() {
         guard let session, let item = activeItem else { return }
         let panel = NSSavePanel()
         let baseName = item.url.deletingPathExtension().lastPathComponent + "_cleaned"
-        panel.nameFieldStringValue = baseName + "." + batchFormatOption.imageFormat.fileExtension
-        panel.allowedContentTypes = [batchFormatOption.imageFormat.utType]
+        let fmt = activeExportRecipe.effectiveFormat
+        let depth = activeExportRecipe.effectiveBitDepth
+        panel.nameFieldStringValue = baseName + "." + fmt.fileExtension
+        panel.allowedContentTypes = [fmt.utType]
         panel.canCreateDirectories = true
 
         if panel.runModal() == .OK, let destURL = panel.url {
-            let fmt = batchFormatOption.imageFormat
-            let depth = batchFormatOption.bitDepth
             isProcessing = true
             statusMessage = L("status.exporting")
+            let postAction = activeExportRecipe.postExportAction
             Task { [weak self] in
                 guard let self else { return }
                 do {
                     try await session.export(to: destURL, format: fmt, bitDepth: depth)
                     self.isProcessing = false
                     self.statusMessage = L("status.ready")
+                    if postAction == .revealInFinder {
+                        NSWorkspace.shared.activateFileViewerSelecting([destURL])
+                    }
                 } catch {
                     self.isProcessing = false
                     self.lastErrorMessage = error.localizedDescription
@@ -1509,7 +2122,90 @@ public final class AppViewModel {
         }
     }
 
-    // MARK: - Batch Queue Sheet
+    // MARK: - Export Recipes & Non-Blocking Export Queue
+
+    public func loadExportRecipes() {
+        let defaults = UserDefaults.standard
+        var custom: [ExportRecipe] = []
+        if let data = defaults.data(forKey: Self.recipesDefaultsKey),
+           let decoded = try? JSONDecoder().decode([ExportRecipe].self, from: data) {
+            custom = decoded.filter { !$0.isBuiltIn }
+        }
+        savedExportRecipes = ExportRecipe.builtInPresets + custom
+
+        if let activeIDStr = defaults.string(forKey: Self.activeRecipeIDDefaultsKey),
+           let activeID = UUID(uuidString: activeIDStr),
+           let matched = savedExportRecipes.first(where: { $0.id == activeID }) {
+            activeExportRecipe = matched
+        } else {
+            activeExportRecipe = ExportRecipe.tiff16LZW
+        }
+    }
+
+    public func persistExportRecipes() {
+        let defaults = UserDefaults.standard
+        let custom = savedExportRecipes.filter { !$0.isBuiltIn }
+        if let data = try? JSONEncoder().encode(custom) {
+            defaults.set(data, forKey: Self.recipesDefaultsKey)
+        }
+        defaults.set(activeExportRecipe.id.uuidString, forKey: Self.activeRecipeIDDefaultsKey)
+    }
+
+    public func selectExportRecipe(_ recipe: ExportRecipe) {
+        activeExportRecipe = recipe
+        persistExportRecipes()
+    }
+
+    public func saveActiveRecipeAsNewPreset(name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var copy = activeExportRecipe
+        copy = ExportRecipe(
+            id: UUID(),
+            name: trimmed,
+            format: copy.format,
+            bitDepth: copy.bitDepth,
+            jpegQuality: copy.jpegQuality,
+            convertToSRGB: copy.convertToSRGB,
+            destinationMode: copy.destinationMode,
+            namingTemplate: copy.namingTemplate,
+            collisionPolicy: copy.collisionPolicy,
+            postExportAction: copy.postExportAction,
+            isBuiltIn: false
+        )
+        savedExportRecipes.append(copy)
+        activeExportRecipe = copy
+        persistExportRecipes()
+    }
+
+    public func updateCustomRecipe(_ recipe: ExportRecipe) {
+        guard !recipe.isBuiltIn,
+              let idx = savedExportRecipes.firstIndex(where: { $0.id == recipe.id }) else {
+            activeExportRecipe = recipe
+            return
+        }
+        savedExportRecipes[idx] = recipe
+        activeExportRecipe = recipe
+        persistExportRecipes()
+    }
+
+    public func deleteExportRecipe(id: UUID) {
+        guard let idx = savedExportRecipes.firstIndex(where: { $0.id == id }),
+              !savedExportRecipes[idx].isBuiltIn else { return }
+        savedExportRecipes.remove(at: idx)
+        if activeExportRecipe.id == id {
+            activeExportRecipe = savedExportRecipes.first ?? .tiff16LZW
+        }
+        persistExportRecipes()
+    }
+
+    public func toggleExportQueue() {
+        if !isExportQueuePresented {
+            presentBatchSheet()
+        } else {
+            isExportQueuePresented = false
+        }
+    }
 
     public func presentBatchSheet() {
         syncBatchItemsWithGallery()
@@ -1520,7 +2216,7 @@ public final class AppViewModel {
                 batchOutputFolder = pics.appendingPathComponent("DustGone_Output", isDirectory: true)
             }
         }
-        isBatchSheetPresented = true
+        isExportQueuePresented = true
     }
 
     public func chooseBatchOutputFolder() {
@@ -1534,17 +2230,177 @@ public final class AppViewModel {
         }
     }
 
+    public func chooseRecipeCustomFolder() -> URL? {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
     public func syncBatchItemsWithGallery() {
         let existingByGalleryID = Dictionary(uniqueKeysWithValues: batchItems.map { ($0.galleryItemID, $0) })
         batchItems = galleryItems.map { item in
-            if let prev = existingByGalleryID[item.id] {
+            if var prev = existingByGalleryID[item.id] {
+                prev.isIncluded = selectedGalleryIDs.contains(item.id) || item.isSelectedForBatch
                 return prev
             }
             return BatchUIItem(
                 galleryItemID: item.id,
                 inputURL: item.url,
-                isIncluded: item.isSelectedForBatch
+                isIncluded: selectedGalleryIDs.contains(item.id) || item.isSelectedForBatch
             )
+        }
+    }
+
+    public func startRecipeBatch(scope: ExportQueueScope) {
+        guard !isBatchRunning else { return }
+        syncBatchItemsWithGallery()
+
+        let chosenUIItems: [BatchUIItem]
+        switch scope {
+        case .selected:
+            chosenUIItems = batchItems.filter { item in
+                selectedGalleryIDs.contains(item.galleryItemID) || item.isIncluded
+            }
+        case .edited:
+            let editedIDs = Set(galleryItems.filter(\.hasEdits).map(\.id))
+            chosenUIItems = batchItems.filter { editedIDs.contains($0.galleryItemID) }
+        case .all:
+            chosenUIItems = batchItems
+        }
+        guard !chosenUIItems.isEmpty else { return }
+
+        let recipeSnapshot = activeExportRecipe
+        let currentProfile = profile
+        let currentMode = mode
+        let currentSettings = settings
+        let currentOptions = currentRestorationOptions()
+        let includeUncertain = batchIncludeUncertain
+        let manager = batchManager
+
+        cancelledQueueItemIDs.removeAll()
+        isBatchRunning = true
+        batchCompletedCount = 0
+        batchTotalCount = chosenUIItems.count
+        batchFailedCount = 0
+        batchActiveWorkers = 0
+        batchETASeconds = nil
+        batchSummary = nil
+        let startTime = CFAbsoluteTimeGetCurrent()
+        batchStartTime = startTime
+
+        for ui in chosenUIItems {
+            if let idx = batchItems.firstIndex(where: { $0.id == ui.id }) {
+                batchItems[idx].status = .pending
+                batchItems[idx].errorMessage = nil
+            }
+            if let gIdx = galleryItems.firstIndex(where: { $0.id == ui.galleryItemID }) {
+                galleryItems[gIdx].exportStatus = .pending
+            }
+        }
+
+        batchTask = Task { [weak self] in
+            guard let self else { return }
+            await self.saveCurrentEditState()
+
+            // Resolve per-item specs with active ExportRecipe & saved ImageEditState
+            var specs: [BatchItemSpec] = []
+            var reservedPaths = Set<String>()
+            var specIDToUIID: [UUID: UUID] = [:]
+
+            for (index, ui) in chosenUIItems.enumerated() {
+                let state = self.editState(for: ui.inputURL)
+                let itemProfile = state?.profile ?? currentProfile
+                do {
+                    let res = try recipeSnapshot.resolveOutputURL(
+                        for: ui.inputURL,
+                        profile: itemProfile,
+                        counter: index + 1,
+                        reservedPaths: reservedPaths
+                    )
+                    reservedPaths.insert(res.outputURL.resolvingSymlinksInPath().standardizedFileURL.path)
+                    let spec = BatchItemSpec(
+                        id: ui.id,
+                        inputURL: ui.inputURL,
+                        outputURL: res.outputURL,
+                        format: recipeSnapshot.effectiveFormat,
+                        bitDepth: recipeSnapshot.effectiveBitDepth,
+                        editState: state,
+                        convertToSRGB: recipeSnapshot.convertToSRGB,
+                        shouldSkip: res.shouldSkip
+                    )
+                    specs.append(spec)
+                    specIDToUIID[spec.id] = ui.id
+                } catch {
+                    if let idx = self.batchItems.firstIndex(where: { $0.id == ui.id }) {
+                        self.batchItems[idx].status = .failed
+                        self.batchItems[idx].errorMessage = error.localizedDescription
+                    }
+                    self.batchFailedCount += 1
+                    self.batchCompletedCount += 1
+                }
+            }
+
+            let summary = await manager.processBatch(
+                items: specs,
+                profile: currentProfile,
+                mode: currentMode,
+                settings: currentSettings,
+                restorationOptions: currentOptions,
+                requestedMaxConcurrency: nil,
+                includeUncertainInBatch: includeUncertain,
+                onStatus: { [weak self] itemID, status, result in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        if let idx = self.batchItems.firstIndex(where: { $0.id == itemID }) {
+                            self.batchItems[idx].status = status
+                            let gID = self.batchItems[idx].galleryItemID
+                            if let gIdx = self.galleryItems.firstIndex(where: { $0.id == gID }) {
+                                self.galleryItems[gIdx].exportStatus = status
+                            }
+                            if let result {
+                                self.batchItems[idx].outputURL = URL(fileURLWithPath: result.outputPath)
+                                self.batchItems[idx].detectedCount = result.detectedCount
+                                self.batchItems[idx].appliedCount = result.appliedCount
+                                self.batchItems[idx].elapsedSeconds = result.elapsedSeconds
+                                self.batchItems[idx].errorMessage = result.errorMessage
+                                self.batchItems[idx].skipped = result.skipped
+                            }
+                        }
+                    }
+                },
+                onProgress: { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.batchCompletedCount = progress.completedCount
+                        self.batchTotalCount = progress.totalCount
+                        self.batchFailedCount = progress.failedCount
+                        self.batchActiveWorkers = progress.activeWorkers
+                        if progress.completedCount > 0, let st = self.batchStartTime {
+                            let elapsed = CFAbsoluteTimeGetCurrent() - st
+                            let remaining = max(0, progress.totalCount - progress.completedCount)
+                            self.batchETASeconds = (elapsed / Double(progress.completedCount)) * Double(remaining)
+                        }
+                    }
+                }
+            )
+
+            self.batchSummary = summary
+            self.isBatchRunning = false
+            self.batchETASeconds = nil
+            self.persistExportRecipes()
+
+            if recipeSnapshot.postExportAction == .revealInFinder {
+                let exportedURLs = summary.items
+                    .filter { $0.status == .completed && !$0.skipped }
+                    .map { URL(fileURLWithPath: $0.outputPath) }
+                    .filter { FileManager.default.fileExists(atPath: $0.path) }
+                if !exportedURLs.isEmpty {
+                    NSWorkspace.shared.activateFileViewerSelecting(exportedURLs)
+                }
+            }
         }
     }
 
@@ -1570,7 +2426,8 @@ public final class AppViewModel {
                 inputURL: item.inputURL,
                 outputURL: outURL,
                 format: formatOpt.imageFormat,
-                bitDepth: formatOpt.bitDepth
+                bitDepth: formatOpt.bitDepth,
+                editState: editState(for: item.inputURL)
             )
         }
 
@@ -1579,7 +2436,9 @@ public final class AppViewModel {
         batchTotalCount = specs.count
         batchFailedCount = 0
         batchActiveWorkers = 0
+        batchETASeconds = nil
         batchSummary = nil
+        batchStartTime = CFAbsoluteTimeGetCurrent()
 
         let currentProfile = profile
         let currentMode = mode
@@ -1603,11 +2462,17 @@ public final class AppViewModel {
                         guard let self else { return }
                         if let idx = self.batchItems.firstIndex(where: { $0.id == itemID }) {
                             self.batchItems[idx].status = status
+                            let gID = self.batchItems[idx].galleryItemID
+                            if let gIdx = self.galleryItems.firstIndex(where: { $0.id == gID }) {
+                                self.galleryItems[gIdx].exportStatus = status
+                            }
                             if let result {
+                                self.batchItems[idx].outputURL = URL(fileURLWithPath: result.outputPath)
                                 self.batchItems[idx].detectedCount = result.detectedCount
                                 self.batchItems[idx].appliedCount = result.appliedCount
                                 self.batchItems[idx].elapsedSeconds = result.elapsedSeconds
                                 self.batchItems[idx].errorMessage = result.errorMessage
+                                self.batchItems[idx].skipped = result.skipped
                             }
                         }
                     }
@@ -1619,17 +2484,92 @@ public final class AppViewModel {
                         self.batchTotalCount = progress.totalCount
                         self.batchFailedCount = progress.failedCount
                         self.batchActiveWorkers = progress.activeWorkers
+                        if progress.completedCount > 0, let st = self.batchStartTime {
+                            let elapsed = CFAbsoluteTimeGetCurrent() - st
+                            let remaining = max(0, progress.totalCount - progress.completedCount)
+                            self.batchETASeconds = (elapsed / Double(progress.completedCount)) * Double(remaining)
+                        }
                     }
                 }
             )
             self.batchSummary = summary
             self.isBatchRunning = false
+            self.batchETASeconds = nil
         }
     }
 
     public func cancelBatch() {
         batchManager.requestCancellation()
         batchTask?.cancel()
+    }
+
+    public func cancelQueueItem(id: UUID) {
+        guard let idx = batchItems.firstIndex(where: { $0.id == id }) else { return }
+        if batchItems[idx].status == .pending || batchItems[idx].status == .processing {
+            cancelledQueueItemIDs.insert(id)
+            batchItems[idx].status = .cancelled
+            batchItems[idx].errorMessage = "Cancelled"
+            let gID = batchItems[idx].galleryItemID
+            if let gIdx = galleryItems.firstIndex(where: { $0.id == gID }) {
+                galleryItems[gIdx].exportStatus = .cancelled
+            }
+            if isBatchRunning && batchItems.allSatisfy({ $0.status != .pending }) {
+                cancelBatch()
+            }
+        }
+    }
+
+    public func retryQueueItem(id: UUID) {
+        guard !isBatchRunning,
+              let idx = batchItems.firstIndex(where: { $0.id == id }) else { return }
+        let ui = batchItems[idx]
+        let recipeSnapshot = activeExportRecipe
+        let currentProfile = profile
+        let currentMode = mode
+        let currentSettings = settings
+        let currentOptions = currentRestorationOptions()
+        let includeUncertain = batchIncludeUncertain
+        let manager = batchManager
+        let state = editState(for: ui.inputURL)
+
+        batchItems[idx].status = .processing
+        batchItems[idx].errorMessage = nil
+        isBatchRunning = true
+        batchTotalCount = 1
+        batchCompletedCount = 0
+        batchFailedCount = 0
+
+        batchTask = Task { [weak self] in
+            guard let self else { return }
+            let summary = await manager.processBatch(
+                items: [(inputURL: ui.inputURL, editState: state)],
+                recipe: recipeSnapshot,
+                profile: state?.profile ?? currentProfile,
+                mode: state?.mode ?? currentMode,
+                settings: state?.settings ?? currentSettings,
+                restorationOptions: currentOptions,
+                includeUncertainInBatch: includeUncertain,
+                onStatus: { [weak self] _, status, result in
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              let rowIdx = self.batchItems.firstIndex(where: { $0.id == id }) else { return }
+                        self.batchItems[rowIdx].status = status
+                        if let result {
+                            self.batchItems[rowIdx].outputURL = URL(fileURLWithPath: result.outputPath)
+                            self.batchItems[rowIdx].detectedCount = result.detectedCount
+                            self.batchItems[rowIdx].appliedCount = result.appliedCount
+                            self.batchItems[rowIdx].elapsedSeconds = result.elapsedSeconds
+                            self.batchItems[rowIdx].errorMessage = result.errorMessage
+                            self.batchItems[rowIdx].skipped = result.skipped
+                        }
+                    }
+                }
+            )
+            self.batchSummary = summary
+            self.batchCompletedCount = 1
+            self.batchFailedCount = summary.failedCount
+            self.isBatchRunning = false
+        }
     }
 
     // MARK: - High-Res Viewport Tile Helper (for >=100% / 800% zoom on huge 12-60MP images)

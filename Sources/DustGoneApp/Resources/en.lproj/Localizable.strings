@@ -29,6 +29,15 @@
 "sidebar.items_count" = "%d items";
 "sidebar.bit_depth_badge" = "%d-bit";
 "sidebar.defects_badge" = "%d fixed";
+"sidebar.filter.all" = "All";
+"sidebar.filter.selected" = "Selected";
+"sidebar.filter.edited" = "Edited";
+"sidebar.open_item" = "Open Photo";
+"sidebar.remove_item" = "Remove";
+"sidebar.badge.edited" = "Edited";
+"sidebar.badge.queued" = "Queued";
+"sidebar.badge.exporting" = "Exporting";
+"sidebar.badge.done" = "Done ✓";
 
 /* Empty Canvas */
 "canvas.empty.title" = "Drop Product Photos to Clean";
@@ -42,6 +51,9 @@
 "tool.protect_brush" = "Protect Brush";
 "tool.sam2_click" = "SAM 2 Click Select";
 "tool.sam2_not_installed_tip" = "SAM 2 Click Select (S) — Install optional SAM 2.1 Tiny via scripts/install_v3_models.sh";
+"tool.sample_dust" = "Sample Dust";
+"tool.spot_check" = "Spot Check";
+"spot_check.banner" = "Spot Inspection Mode (H)";
 "tool.brush" = "Mask Brush";
 "tool.eraser" = "Mask Eraser";
 "tool.spot_heal" = "Spot Heal";
@@ -71,6 +83,7 @@
 
 /* Material Profiles */
 "profile.label" = "Material Profile";
+"profile.autoMaterial" = "Auto Material by Zone";
 "profile.mattePlastic" = "Matte Plastic";
 "profile.glossyPlastic" = "Glossy Plastic";
 "profile.metal" = "Anodized / Smooth Metal";
@@ -94,6 +107,8 @@
 "zones.auto_material" = "Auto Zones";
 "zones.use_masking" = "Zone Masking";
 "zones.show_overlay" = "Show Overlay";
+"zones.auto_isolate_on_open" = "Auto-Isolate Subject on Open";
+"a11y.auto_isolate_on_open.hint" = "Automatically runs subject isolation on image open so background wood or tables are not spotted.";
 "zones.clear_all" = "Clear All";
 "zones.empty" = "No zones yet. Use Select Subject, Auto Zones, or Auto Brush (A) to isolate your product.";
 "zones.coverage_badge" = "%.1f%% of frame";
@@ -124,6 +139,7 @@
 
 /* Inspector Sections */
 "inspector.title" = "Retouch Inspector";
+"inspector.toggle" = "Inspector";
 "inspector.section.workflow" = "Workflow & Material";
 "inspector.section.primary" = "Detection & Blend";
 "inspector.section.defect_types" = "Defect Types";
@@ -134,6 +150,8 @@
 
 /* Primary Controls */
 "control.sensitivity" = "Sensitivity";
+"control.defocus_dust" = "Out-of-Focus Dust";
+"a11y.defocus_dust.hint" = "Adjusts detection sensitivity for soft out-of-focus bokeh dust and blurred hairs.";
 "control.restoration_intensity" = "Restoration Intensity";
 "control.bright_dust" = "Bright Dust";
 "control.dark_dust" = "Dark Dust";
@@ -151,6 +169,8 @@
 "control.text_protection" = "Text & Digit Protection";
 "control.inpaint_radius" = "Inpaint Radius";
 "control.hair_sensitivity" = "Hair Sensitivity";
+"control.hair_tip_tracking" = "Geodesic Hair-Tip Tracking";
+"a11y.hair_tip_tracking.hint" = "Traces faint fading hair and lint tips along local geodesic direction.";
 "control.smudge_sensitivity" = "Smudge Sensitivity";
 "control.mask_expansion" = "Mask Expansion";
 "control.feather_radius" = "Feather Radius";
@@ -211,8 +231,11 @@
 "action.clean" = "Clean Image";
 "action.cancel" = "Cancel";
 "action.export" = "Export…";
+"action.export_queue" = "Export Queue";
 "action.batch" = "Batch…";
 "action.reset" = "Reset";
+"action.copy_settings" = "Copy Settings";
+"action.apply_settings" = "Apply Settings…";
 "status.ready" = "Ready";
 "status.loading" = "Loading 16-bit image…";
 "status.detecting" = "Detecting dust and hairs…";
@@ -228,6 +251,10 @@
 "status.sam2_not_installed" = "SAM 2.1 Tiny not installed (run scripts/install_v3_models.sh)";
 "status.sam2_segmenting" = "Segmenting object with SAM 2.1 Tiny…";
 "status.sam2_done" = "Added SAM 2.1 zone";
+"status.sampling_dust" = "Calibrating dust sensitivity…";
+"status.sample_dust_boost" = "Sampled speck: +%d%% sensitivity (Z=%.1f)";
+"status.copied_settings" = "Copied settings & zones to clipboard";
+"status.applied_settings" = "Applied settings to %d images";
 "error.title" = "Operation Failed";
 
 /* Batch Sheet */
@@ -238,8 +265,10 @@
 "batch.format" = "Export Format";
 "batch.format.tiff_lzw" = "16-bit TIFF (LZW Lossless)";
 "batch.format.tiff_uncompressed" = "16-bit TIFF (Uncompressed)";
+"batch.format.tiff_packbits" = "16-bit TIFF (PackBits)";
 "batch.format.png16" = "16-bit PNG";
 "batch.format.jpeg95" = "JPEG (95% Quality)";
+"batch.format.jpeg" = "JPEG";
 "batch.include_uncertain" = "Include uncertain defects automatically";
 "batch.col.file" = "File";
 "batch.col.status" = "Status";
@@ -248,9 +277,50 @@
 "batch.status.pending" = "Pending";
 "batch.status.processing" = "Processing";
 "batch.status.completed" = "Completed";
+"batch.status.skipped" = "Skipped";
 "batch.status.failed" = "Failed";
 "batch.status.cancelled" = "Cancelled";
 "batch.export_selected" = "Export Selected";
+"batch.export_edited_count" = "Export Edited (%d)";
 "batch.export_all" = "Export All";
 "batch.close" = "Close";
+"batch.retry" = "Retry";
+"batch.workers_active" = "%d workers";
+"batch.eta_seconds" = "ETA ~%ds";
 "batch.progress_summary" = "%d of %d finished (%d failed)";
+
+/* Export Recipes & Copy/Apply */
+"recipe.preset" = "Export Recipe";
+"recipe.save_as" = "Save Recipe As…";
+"recipe.preset_name_placeholder" = "Recipe Name";
+"recipe.save_confirm" = "Save";
+"recipe.delete" = "Delete Custom Recipe";
+"recipe.destination" = "Destination";
+"recipe.dest.subfolder" = "Subfolder";
+"recipe.dest.custom" = "Custom Folder";
+"recipe.dest.mirror" = "Mirror Tree";
+"recipe.subfolder_name" = "Subfolder:";
+"recipe.mirror_base" = "Base Root";
+"recipe.mirror_output" = "Output";
+"recipe.naming_template" = "Naming Template";
+"recipe.preview_path" = "Preview: %@";
+"recipe.jpeg_quality" = "JPEG Quality";
+"recipe.convert_srgb" = "Convert to sRGB";
+"recipe.collision" = "If File Exists";
+"recipe.collision.suffix" = "Append Numeric Suffix";
+"recipe.collision.skip" = "Skip Existing";
+"recipe.collision.overwrite" = "Overwrite Previous";
+"recipe.post_action" = "After Export";
+"recipe.post_action.none" = "None";
+"recipe.post_action.reveal_in_finder" = "Reveal in Finder";
+
+"copy_apply.title" = "Apply Settings & Zones";
+"copy_apply.subtitle" = "Apply the copied studio profile, detection parameters, and/or masks to other photos.";
+"copy_apply.scope_label" = "What to Apply";
+"copy_apply.scope.settings" = "Settings & Profile";
+"copy_apply.scope.zones" = "Zones";
+"copy_apply.scope.both" = "Both";
+"copy_apply.target_label" = "Target Photos";
+"copy_apply.target.selected" = "Selected";
+"copy_apply.target.all" = "All Gallery";
+"copy_apply.apply_button" = "Apply";

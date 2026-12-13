@@ -80,6 +80,10 @@ if [[ -d "$BIN_DIR/DustGone_DustGoneCore.bundle" ]]; then
     ln -s ../Resources/DustGone_DustGoneCore.bundle "$HELPERS_DIR/DustGone_DustGoneCore.bundle"
 fi
 
+# Explicitly ensure MicroInpaintANE.mlmodelc stays unbundled (Wave 2 A/B showed PatchMatch v2 outperforms it)
+rm -rf "$RESOURCES_DIR"/MicroInpaintANE* "$RESOURCES_DIR"/DustGone_DustGoneCore.bundle/Contents/Resources/MicroInpaintANE*
+echo "    Bundled ANE models: DustSegANE.mlmodelc + DustClassifierANE.mlmodelc (MicroInpaintANE excluded)."
+
 echo "[4/6] Generating AppIcon.icns via CoreGraphics + sips + iconutil..."
 ICON_TMP="$(mktemp -d)"
 trap 'rm -rf "$ICON_TMP"' EXIT

@@ -1,12 +1,13 @@
 import Accelerate
 import Foundation
 
-/// Frequency-separated patch synthesis inpainter in Float32.
+/// Frequency-separated multi-scale patch synthesis inpainter in Float32 (v2).
 /// Decomposes the clean ROI annulus into a smooth low-frequency base (restored via
-/// Directional or Telea+Harmonic for seam-free 16-bit shading) and high-frequency
-/// micro-texture (`I - G_sigma * I`, synthesized via `vDSP_distancesq` best-SSD patch
-/// matching, Screened Poisson gradient-domain blending via `PoissonBlender`, and
-/// Poisson-Gaussian deficit noise synthesis via `SensorNoiseModel`).
+/// Directional or multi-scale coarse-guided Harmonic PDE for seam-free 16-bit shading)
+/// and high-frequency micro-texture (`I - G_sigma * I`, synthesized via gradient- and
+/// phase-aligned `vDSP_distancesq` patch matching, Screened Poisson gradient-domain
+/// blending via `PoissonBlender`, and Poisson-Gaussian deficit noise synthesis via
+/// `SensorNoiseModel`).
 public struct PatchTextureInpainter: Sendable {
     public init() {}
 
@@ -20,7 +21,6 @@ public struct PatchTextureInpainter: Sendable {
         precondition(mask.count == roi.rect.area, "mask count must equal roi.rect.area")
         let width = roi.rect.width
         let height = roi.rect.height
-        let count = width * height
         guard width >= 5, height >= 5 else {
             return TeleaInpainter.inpaint(roi: roi, mask: mask)
         }
@@ -43,24 +43,15 @@ public struct PatchTextureInpainter: Sendable {
         let maskW = maxX - minX + 1
         let maskH = maxY - minY + 1
 
-        // Multi-scale coarse guidance for large defects (>= 48 px in either dimension).
-        var workingROI = roi
-        if multiScale && (maskW >= 48 || maskH >= 48) && width >= 32 && height >= 32 {
-            let coarseGuidance = computeCoarseGuidance(roi: roi, mask: mask, patchRadius: max(2, patchRadius - 1))
-            var seededR = roi.red
-            var seededG = roi.green
-            var seededB = roi.blue
-            for i in 0..<count where mask[i] {
-                seededR[i] = coarseGuidance.red[i]
-                seededG[i] = coarseGuidance.green[i]
-                seededB[i] = coarseGuidance.blue[i]
-            }
-            workingROI = PlanarFloatROI(rect: roi.rect, red: seededR, green: seededG, blue: seededB)
+        // Multi-scale coarse guidance for medium-to-large defects (>= 24 px in either dimension).
+        var coarseGuidance: PlanarFloatROI?
+        if multiScale && (maskW >= 24 || maskH >= 24) && width >= 28 && height >= 28 {
+            coarseGuidance = computeCoarseGuidance(roi: roi, mask: mask, patchRadius: max(2, patchRadius - 1))
         }
 
         return inpaintSingleScale(
-            roi: workingROI,
-            originalCleanROI: roi,
+            roi: roi,
+            coarseGuidance: coarseGuidance,
             mask: mask,
             patchRadius: patchRadius,
             lowFreqSigma: lowFreqSigma
@@ -150,7 +141,7 @@ public struct PatchTextureInpainter: Sendable {
 
     private static func inpaintSingleScale(
         roi: PlanarFloatROI,
-        originalCleanROI: PlanarFloatROI,
+        coarseGuidance: PlanarFloatROI?,
         mask: [Bool],
         patchRadius: Int,
         lowFreqSigma: Float
@@ -160,22 +151,22 @@ public struct PatchTextureInpainter: Sendable {
         let count = w * h
 
         // 1. Decompose clean pixels into smooth low-frequency base and zero-mean HF texture.
-        let lowR = ROIOps.normalizedGaussianBlur(originalCleanROI.red, mask: mask, width: w, height: h, sigma: lowFreqSigma)
-        let lowG = ROIOps.normalizedGaussianBlur(originalCleanROI.green, mask: mask, width: w, height: h, sigma: lowFreqSigma)
-        let lowB = ROIOps.normalizedGaussianBlur(originalCleanROI.blue, mask: mask, width: w, height: h, sigma: lowFreqSigma)
+        let lowR = ROIOps.normalizedGaussianBlur(roi.red, mask: mask, width: w, height: h, sigma: lowFreqSigma)
+        let lowG = ROIOps.normalizedGaussianBlur(roi.green, mask: mask, width: w, height: h, sigma: lowFreqSigma)
+        let lowB = ROIOps.normalizedGaussianBlur(roi.blue, mask: mask, width: w, height: h, sigma: lowFreqSigma)
 
         var hfR = [Float](repeating: 0, count: count)
         var hfG = [Float](repeating: 0, count: count)
         var hfB = [Float](repeating: 0, count: count)
         for i in 0..<count where !mask[i] {
-            hfR[i] = originalCleanROI.red[i] - lowR[i]
-            hfG[i] = originalCleanROI.green[i] - lowG[i]
-            hfB[i] = originalCleanROI.blue[i] - lowB[i]
+            hfR[i] = roi.red[i] - lowR[i]
+            hfG[i] = roi.green[i] - lowG[i]
+            hfB[i] = roi.blue[i] - lowB[i]
         }
 
-        // 2. Restore low-frequency base in Float32 without uint8 quantization.
+        // 2. Restore low-frequency base in Float32 (warm-started from coarse pyramid when available).
         let lowInput = PlanarFloatROI(rect: roi.rect, red: lowR, green: lowG, blue: lowB)
-        let annulusStats = ROIOps.analyzeAnnulus(roi: originalCleanROI, mask: mask, annulusRadius: 12)
+        let annulusStats = ROIOps.analyzeAnnulus(roi: roi, mask: mask, annulusRadius: 12)
 
         let lowRestored: PlanarFloatROI
         if annulusStats.coherence > 0.42 {
@@ -186,7 +177,7 @@ public struct PatchTextureInpainter: Sendable {
                 anisotropicSmoothingPasses: 2
             )
         } else {
-            let teleaBase = TeleaInpainter.inpaint(roi: lowInput, mask: mask, radius: 4)
+            let teleaBase = coarseGuidance ?? TeleaInpainter.inpaint(roi: lowInput, mask: mask, radius: 4)
             var harmInput = teleaBase
             for i in 0..<count where !mask[i] {
                 harmInput.red[i] = lowR[i]
@@ -196,7 +187,7 @@ public struct PatchTextureInpainter: Sendable {
             lowRestored = HarmonicInpainter.inpaint(
                 roi: harmInput,
                 mask: mask,
-                maxIterations: 160,
+                maxIterations: 180,
                 tolerance: 5e-6,
                 useBiharmonicRefinement: true
             )
@@ -221,19 +212,43 @@ public struct PatchTextureInpainter: Sendable {
             var outG = lowRestored.green
             var outB = lowRestored.blue
             for i in 0..<count where !mask[i] {
-                outR[i] = originalCleanROI.red[i]
-                outG[i] = originalCleanROI.green[i]
-                outB[i] = originalCleanROI.blue[i]
+                outR[i] = roi.red[i]
+                outG[i] = roi.green[i]
+                outB[i] = roi.blue[i]
             }
             return PlanarFloatROI(rect: roi.rect, red: outR, green: outG, blue: outB)
         }
 
-        // 3. Synthesize high-frequency texture via vDSP_distancesq best-SSD patch matching.
+        // Extract optional coarse high-frequency phase hint inside mask for multi-scale continuity.
+        var coarseHFR: [Float]?
+        var coarseHFG: [Float]?
+        var coarseHFB: [Float]?
+        if let coarse = coarseGuidance {
+            let cLowR = ROIOps.gaussianBlur(coarse.red, width: w, height: h, sigma: lowFreqSigma)
+            let cLowG = ROIOps.gaussianBlur(coarse.green, width: w, height: h, sigma: lowFreqSigma)
+            let cLowB = ROIOps.gaussianBlur(coarse.blue, width: w, height: h, sigma: lowFreqSigma)
+            var cr = [Float](repeating: 0, count: count)
+            var cg = [Float](repeating: 0, count: count)
+            var cb = [Float](repeating: 0, count: count)
+            for i in 0..<count where mask[i] {
+                cr[i] = coarse.red[i] - cLowR[i]
+                cg[i] = coarse.green[i] - cLowG[i]
+                cb[i] = coarse.blue[i] - cLowB[i]
+            }
+            coarseHFR = cr
+            coarseHFG = cg
+            coarseHFB = cb
+        }
+
+        // 3. Synthesize high-frequency texture via gradient- & phase-aligned vDSP_distancesq patch matching.
         let effectiveRadius = min(patchRadius, max(2, min(w, h) / 6))
         let (synthHFR, synthHFG, synthHFB) = synthesizeHighFrequencyPatches(
             hfR: hfR,
             hfG: hfG,
             hfB: hfB,
+            coarseHFR: coarseHFR,
+            coarseHFG: coarseHFG,
+            coarseHFB: coarseHFB,
             mask: mask,
             width: w,
             height: h,
@@ -246,13 +261,13 @@ public struct PatchTextureInpainter: Sendable {
         let blended = PoissonBlender.blendSeparated(
             smoothBase: smoothBaseROI,
             hfDetail: hfROI,
-            boundaryROI: originalCleanROI,
+            boundaryROI: roi,
             coreMask: mask,
             lambda: 0.012
         )
 
         // 5. Match any remaining Poisson-Gaussian shot/read HF variance deficit inside core.
-        let noiseParams = SensorNoiseModel.fit(roi: originalCleanROI, mask: mask, annulusRadius: 14)
+        let noiseParams = SensorNoiseModel.fit(roi: roi, mask: mask, annulusRadius: 14)
         var finalROI = SensorNoiseModel.synthesizeDeficitNoise(
             restored: blended,
             mask: mask,
@@ -261,9 +276,9 @@ public struct PatchTextureInpainter: Sendable {
         )
 
         for i in 0..<count where !mask[i] {
-            finalROI.red[i] = originalCleanROI.red[i]
-            finalROI.green[i] = originalCleanROI.green[i]
-            finalROI.blue[i] = originalCleanROI.blue[i]
+            finalROI.red[i] = roi.red[i]
+            finalROI.green[i] = roi.green[i]
+            finalROI.blue[i] = roi.blue[i]
         }
         return finalROI
     }
@@ -325,7 +340,7 @@ public struct PatchTextureInpainter: Sendable {
         )
         let coarseInpainted = inpaintSingleScale(
             roi: coarseROI,
-            originalCleanROI: coarseROI,
+            coarseGuidance: nil,
             mask: cMask,
             patchRadius: patchRadius,
             lowFreqSigma: 2.0
@@ -357,18 +372,22 @@ public struct PatchTextureInpainter: Sendable {
         return PlanarFloatROI(rect: roi.rect, red: upR, green: upG, blue: upB)
     }
 
-    // MARK: - vDSP_distancesq High-Frequency Patch Synthesis
+    // MARK: - vDSP_distancesq Gradient & Phase-Aligned High-Frequency Patch Synthesis
 
     private struct DonorPatch {
         let x: Int
         let y: Int
-        let values: [Float] // length = patchSide * patchSide * 3
+        let rgbValues: [Float]     // length = patchSide * patchSide * 3
+        let featureValues: [Float] // length = patchSide * patchSide * 5 ([R, G, B, wGrad*gx, wGrad*gy])
     }
 
     private static func synthesizeHighFrequencyPatches(
         hfR: [Float],
         hfG: [Float],
         hfB: [Float],
+        coarseHFR: [Float]? = nil,
+        coarseHFG: [Float]? = nil,
+        coarseHFB: [Float]? = nil,
         mask: [Bool],
         width: Int,
         height: Int,
@@ -378,9 +397,20 @@ public struct PatchTextureInpainter: Sendable {
         let count = width * height
         let side = r * 2 + 1
         let patchPixels = side * side
-        let patchDim = patchPixels * 3
+        let featureDim = patchPixels * 5
+        let gradWeight: Float = 0.55
+
+        // Precompute clean HF luminance gradients for phase/slope alignment
+        var hfLuma = [Float](repeating: 0, count: count)
+        for i in 0..<count where !mask[i] {
+            hfLuma[i] = 0.2126 * hfR[i] + 0.7152 * hfG[i] + 0.0722 * hfB[i]
+        }
+        var gxMap = [Float](repeating: 0, count: count)
+        var gyMap = [Float](repeating: 0, count: count)
+        computeCleanCentralGradients(hfLuma, valid: mask.map { !$0 }, width: width, height: height, gxOut: &gxMap, gyOut: &gyMap)
 
         // 1. Collect completely clean donor patches inside [r ..< width - r, r ..< height - r].
+        var cleanPatchMask = [Bool](repeating: false, count: count)
         var donorCoords: [(x: Int, y: Int)] = []
         donorCoords.reserveCapacity(count / 4)
         for y in r..<(height - r) {
@@ -396,6 +426,7 @@ public struct PatchTextureInpainter: Sendable {
                     }
                 }
                 if allClean {
+                    cleanPatchMask[y * width + x] = true
                     donorCoords.append((x, y))
                 }
             }
@@ -414,7 +445,7 @@ public struct PatchTextureInpainter: Sendable {
         }
 
         // Subsample donor pool deterministically to bound worst-case latency.
-        let maxDonors = 450
+        let maxDonors = 560
         if donorCoords.count > maxDonors {
             var sampled: [(x: Int, y: Int)] = []
             sampled.reserveCapacity(maxDonors)
@@ -430,19 +461,18 @@ public struct PatchTextureInpainter: Sendable {
         var donors: [DonorPatch] = []
         donors.reserveCapacity(donorCoords.count)
         for coord in donorCoords {
-            var vec = [Float](repeating: 0, count: patchDim)
-            var p = 0
-            for dy in -r...r {
-                let row = (coord.y + dy) * width
-                for dx in -r...r {
-                    let idx = row + coord.x + dx
-                    vec[p] = hfR[idx]
-                    vec[p + 1] = hfG[idx]
-                    vec[p + 2] = hfB[idx]
-                    p += 3
-                }
-            }
-            donors.append(DonorPatch(x: coord.x, y: coord.y, values: vec))
+            donors.append(makeDonorPatch(
+                x: coord.x,
+                y: coord.y,
+                r: r,
+                width: width,
+                hfR: hfR,
+                hfG: hfG,
+                hfB: hfB,
+                gxMap: gxMap,
+                gyMap: gyMap,
+                gradWeight: gradWeight
+            ))
         }
 
         // 2. Smooth 2D raised-cosine spatial blending kernel over the patch.
@@ -474,25 +504,35 @@ public struct PatchTextureInpainter: Sendable {
         var synthG = hfG
         var synthB = hfB
         var known = mask.map { !$0 }
+        var synthLuma = hfLuma
+        var synthGx = gxMap
+        var synthGy = gyMap
 
         var accumR = [Float](repeating: 0, count: count)
         var accumG = [Float](repeating: 0, count: count)
         var accumB = [Float](repeating: 0, count: count)
         var accumW = [Float](repeating: 0, count: count)
 
-        var targetVec = [Float](repeating: 0, count: patchDim)
-        var validFloatMask = [Float](repeating: 0, count: patchDim)
-        var maskedDonorScratch = [Float](repeating: 0, count: patchDim)
+        var targetVec = [Float](repeating: 0, count: featureDim)
+        var validFloatMask = [Float](repeating: 0, count: featureDim)
+        var maskedDonorScratch = [Float](repeating: 0, count: featureDim)
+        let hasCoarse = (coarseHFR != nil && coarseHFG != nil && coarseHFB != nil)
 
         // Process in distance-ring batches so outer synthesized rings inform inner rings.
         var ringThreshold: Float = 2.0
         for target in targetCenters {
             if target.dist > ringThreshold {
+                var updatedAny = false
                 for i in 0..<count where mask[i] && accumW[i] > 1e-6 {
                     synthR[i] = accumR[i] / accumW[i]
                     synthG[i] = accumG[i] / accumW[i]
                     synthB[i] = accumB[i] / accumW[i]
+                    synthLuma[i] = 0.2126 * synthR[i] + 0.7152 * synthG[i] + 0.0722 * synthB[i]
                     known[i] = true
+                    updatedAny = true
+                }
+                if updatedAny {
+                    computeCleanCentralGradients(synthLuma, valid: known, width: width, height: height, gxOut: &synthGx, gyOut: &synthGy)
                 }
                 ringThreshold += Float(max(1, r - 1))
             }
@@ -503,34 +543,68 @@ public struct PatchTextureInpainter: Sendable {
                 let py = target.y + dy
                 for dx in -r...r {
                     let px = target.x + dx
-                    if px >= 0, px < width, py >= 0, py < height, known[py * width + px] {
+                    if px >= 0, px < width, py >= 0, py < height {
                         let idx = py * width + px
-                        targetVec[p] = synthR[idx]
-                        targetVec[p + 1] = synthG[idx]
-                        targetVec[p + 2] = synthB[idx]
-                        validFloatMask[p] = 1.0
-                        validFloatMask[p + 1] = 1.0
-                        validFloatMask[p + 2] = 1.0
-                        validCount += 3
+                        if known[idx] {
+                            targetVec[p] = synthR[idx]
+                            targetVec[p + 1] = synthG[idx]
+                            targetVec[p + 2] = synthB[idx]
+                            targetVec[p + 3] = gradWeight * synthGx[idx]
+                            targetVec[p + 4] = gradWeight * synthGy[idx]
+                            validFloatMask[p] = 1.0
+                            validFloatMask[p + 1] = 1.0
+                            validFloatMask[p + 2] = 1.0
+                            validFloatMask[p + 3] = 1.0
+                            validFloatMask[p + 4] = 1.0
+                            validCount += 5
+                        } else if hasCoarse {
+                            // Soft multi-scale coarse HF phase hint inside unfilled mask
+                            targetVec[p] = coarseHFR![idx] * 0.35
+                            targetVec[p + 1] = coarseHFG![idx] * 0.35
+                            targetVec[p + 2] = coarseHFB![idx] * 0.35
+                            targetVec[p + 3] = 0
+                            targetVec[p + 4] = 0
+                            validFloatMask[p] = 0.35
+                            validFloatMask[p + 1] = 0.35
+                            validFloatMask[p + 2] = 0.35
+                            validFloatMask[p + 3] = 0
+                            validFloatMask[p + 4] = 0
+                            validCount += 1
+                        } else {
+                            targetVec[p] = 0
+                            targetVec[p + 1] = 0
+                            targetVec[p + 2] = 0
+                            targetVec[p + 3] = 0
+                            targetVec[p + 4] = 0
+                            validFloatMask[p] = 0
+                            validFloatMask[p + 1] = 0
+                            validFloatMask[p + 2] = 0
+                            validFloatMask[p + 3] = 0
+                            validFloatMask[p + 4] = 0
+                        }
                     } else {
                         targetVec[p] = 0
                         targetVec[p + 1] = 0
                         targetVec[p + 2] = 0
+                        targetVec[p + 3] = 0
+                        targetVec[p + 4] = 0
                         validFloatMask[p] = 0
                         validFloatMask[p + 1] = 0
                         validFloatMask[p + 2] = 0
+                        validFloatMask[p + 3] = 0
+                        validFloatMask[p + 4] = 0
                     }
-                    p += 3
+                    p += 5
                 }
             }
 
-            let bestDonor: DonorPatch
+            var bestDonor: DonorPatch
             if validCount == 0 {
                 bestDonor = donors[0]
             } else {
                 var bestScore = Float.greatestFiniteMagnitude
                 var bestIdx = 0
-                let len = vDSP_Length(patchDim)
+                let len = vDSP_Length(featureDim)
 
                 targetVec.withUnsafeBufferPointer { tBuf in
                     validFloatMask.withUnsafeBufferPointer { mBuf in
@@ -540,7 +614,7 @@ public struct PatchTextureInpainter: Sendable {
                             let sPtr = sBuf.baseAddress!
 
                             for (dIdx, donor) in donors.enumerated() {
-                                donor.values.withUnsafeBufferPointer { dBuf in
+                                donor.featureValues.withUnsafeBufferPointer { dBuf in
                                     vDSP_vmul(dBuf.baseAddress!, 1, mPtr, 1, sPtr, 1, len)
                                 }
                                 var ssd: Float = 0
@@ -557,6 +631,52 @@ public struct PatchTextureInpainter: Sendable {
                     }
                 }
                 bestDonor = donors[bestIdx]
+
+                // Local +-1 px phase-alignment refinement around the winning donor (when subsampled pool skipped an adjacent clean offset)
+                let baseDx = bestDonor.x
+                let baseDy = bestDonor.y
+                var bestPhaseDonor: DonorPatch?
+                for oy in -1...1 {
+                    let cy = baseDy + oy
+                    guard cy >= r, cy < height - r else { continue }
+                    for ox in -1...1 where !(ox == 0 && oy == 0) {
+                        let cx = baseDx + ox
+                        guard cx >= r, cx < width - r, cleanPatchMask[cy * width + cx] else { continue }
+                        let candidate = makeDonorPatch(
+                            x: cx,
+                            y: cy,
+                            r: r,
+                            width: width,
+                            hfR: hfR,
+                            hfG: hfG,
+                            hfB: hfB,
+                            gxMap: gxMap,
+                            gyMap: gyMap,
+                            gradWeight: gradWeight
+                        )
+                        var ssd: Float = 0
+                        let len5 = vDSP_Length(featureDim)
+                        targetVec.withUnsafeBufferPointer { tBuf in
+                            validFloatMask.withUnsafeBufferPointer { mBuf in
+                                candidate.featureValues.withUnsafeBufferPointer { dBuf in
+                                    maskedDonorScratch.withUnsafeMutableBufferPointer { sBuf in
+                                        vDSP_vmul(dBuf.baseAddress!, 1, mBuf.baseAddress!, 1, sBuf.baseAddress!, 1, len5)
+                                        vDSP_distancesq(tBuf.baseAddress!, 1, sBuf.baseAddress!, 1, &ssd, len5)
+                                    }
+                                }
+                            }
+                        }
+                        let spatialDistSq = Float((target.x - cx) * (target.x - cx) + (target.y - cy) * (target.y - cy))
+                        let score = ssd + 1e-7 * spatialDistSq
+                        if score < bestScore {
+                            bestScore = score
+                            bestPhaseDonor = candidate
+                        }
+                    }
+                }
+                if let refined = bestPhaseDonor {
+                    bestDonor = refined
+                }
             }
 
             var k = 0
@@ -574,9 +694,9 @@ public struct PatchTextureInpainter: Sendable {
                         if mask[idx] {
                             let w = blendWindow[k]
                             let p3 = k * 3
-                            accumR[idx] += w * bestDonor.values[p3]
-                            accumG[idx] += w * bestDonor.values[p3 + 1]
-                            accumB[idx] += w * bestDonor.values[p3 + 2]
+                            accumR[idx] += w * bestDonor.rgbValues[p3]
+                            accumG[idx] += w * bestDonor.rgbValues[p3 + 1]
+                            accumB[idx] += w * bestDonor.rgbValues[p3 + 2]
                             accumW[idx] += w
                         }
                     }
@@ -611,6 +731,77 @@ public struct PatchTextureInpainter: Sendable {
         )
 
         return (synthR, synthG, synthB)
+    }
+
+    private static func makeDonorPatch(
+        x: Int,
+        y: Int,
+        r: Int,
+        width: Int,
+        hfR: [Float],
+        hfG: [Float],
+        hfB: [Float],
+        gxMap: [Float],
+        gyMap: [Float],
+        gradWeight: Float
+    ) -> DonorPatch {
+        let side = r * 2 + 1
+        let patchPixels = side * side
+        var rgb = [Float](repeating: 0, count: patchPixels * 3)
+        var feat = [Float](repeating: 0, count: patchPixels * 5)
+        var p3 = 0
+        var p5 = 0
+        for dy in -r...r {
+            let row = (y + dy) * width
+            for dx in -r...r {
+                let idx = row + x + dx
+                let rv = hfR[idx]
+                let gv = hfG[idx]
+                let bv = hfB[idx]
+                rgb[p3] = rv
+                rgb[p3 + 1] = gv
+                rgb[p3 + 2] = bv
+                feat[p5] = rv
+                feat[p5 + 1] = gv
+                feat[p5 + 2] = bv
+                feat[p5 + 3] = gradWeight * gxMap[idx]
+                feat[p5 + 4] = gradWeight * gyMap[idx]
+                p3 += 3
+                p5 += 5
+            }
+        }
+        return DonorPatch(x: x, y: y, rgbValues: rgb, featureValues: feat)
+    }
+
+    private static func computeCleanCentralGradients(
+        _ luma: [Float],
+        valid: [Bool],
+        width: Int,
+        height: Int,
+        gxOut: inout [Float],
+        gyOut: inout [Float]
+    ) {
+        for y in 0..<height {
+            let ym = max(0, y - 1)
+            let yp = min(height - 1, y + 1)
+            let row = y * width
+            let rowM = ym * width
+            let rowP = yp * width
+            for x in 0..<width {
+                let idx = row + x
+                guard valid[idx] else {
+                    gxOut[idx] = 0
+                    gyOut[idx] = 0
+                    continue
+                }
+                let xm = max(0, x - 1)
+                let xp = min(width - 1, x + 1)
+                let gx = (valid[row + xm] && valid[row + xp]) ? 0.5 * (luma[row + xp] - luma[row + xm]) : 0.0
+                let gy = (valid[rowM + x] && valid[rowP + x]) ? 0.5 * (luma[rowP + x] - luma[rowM + x]) : 0.0
+                gxOut[idx] = gx
+                gyOut[idx] = gy
+            }
+        }
     }
 
     private static func synthesizeMatchedMicroGrain(

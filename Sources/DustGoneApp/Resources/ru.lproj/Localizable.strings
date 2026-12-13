@@ -29,6 +29,15 @@
 "sidebar.items_count" = "Файлов: %d";
 "sidebar.bit_depth_badge" = "%d бит";
 "sidebar.defects_badge" = "убрано: %d";
+"sidebar.filter.all" = "Все";
+"sidebar.filter.selected" = "Выбрано";
+"sidebar.filter.edited" = "Изменено";
+"sidebar.open_item" = "Открыть фото";
+"sidebar.remove_item" = "Удалить";
+"sidebar.badge.edited" = "Изменено";
+"sidebar.badge.queued" = "В очереди";
+"sidebar.badge.exporting" = "Экспорт";
+"sidebar.badge.done" = "Готово ✓";
 
 /* Empty Canvas */
 "canvas.empty.title" = "Перетащите фото товара для очистки";
@@ -42,6 +51,9 @@
 "tool.protect_brush" = "Защитная кисть";
 "tool.sam2_click" = "SAM 2 выделение кликом";
 "tool.sam2_not_installed_tip" = "SAM 2 выделение (S) — установите опциональную модель SAM 2.1 Tiny через scripts/install_v3_models.sh";
+"tool.sample_dust" = "Пипетка пыли";
+"tool.spot_check" = "Поиск пятен";
+"spot_check.banner" = "Режим поиска пятен (H)";
 "tool.brush" = "Кисть маски";
 "tool.eraser" = "Ластик";
 "tool.spot_heal" = "Точечная коррекция";
@@ -71,6 +83,7 @@
 
 /* Material Profiles */
 "profile.label" = "Профиль материала";
+"profile.autoMaterial" = "Авто-материал по зонам";
 "profile.mattePlastic" = "Матовый пластик";
 "profile.glossyPlastic" = "Глянцевый пластик";
 "profile.metal" = "Анодированный металл";
@@ -94,6 +107,8 @@
 "zones.auto_material" = "Авто-зоны";
 "zones.use_masking" = "Маскирование зон";
 "zones.show_overlay" = "Показать зоны";
+"zones.auto_isolate_on_open" = "Автовыделение объекта при открытии";
+"a11y.auto_isolate_on_open.hint" = "Автоматически выделяет объект при открытии снимка, чтобы стол или дерево не обрабатывались.";
 "zones.clear_all" = "Очистить все";
 "zones.empty" = "Зоны не заданы. Нажмите «Выделить объект», «Авто-зоны» или используйте Автокисть (A).";
 "zones.coverage_badge" = "%.1f%% кадра";
@@ -124,6 +139,7 @@
 
 /* Inspector Sections */
 "inspector.title" = "Параметры ретуши";
+"inspector.toggle" = "Инспектор";
 "inspector.section.workflow" = "Режим и материал";
 "inspector.section.primary" = "Детекция и смешивание";
 "inspector.section.defect_types" = "Типы дефектов";
@@ -134,6 +150,8 @@
 
 /* Primary Controls */
 "control.sensitivity" = "Чувствительность";
+"control.defocus_dust" = "Пыль в расфокусе";
+"a11y.defocus_dust.hint" = "Регулирует чувствительность к мягкой расфокусированной пыли и размытым ворсинкам.";
 "control.restoration_intensity" = "Интенсивность";
 "control.bright_dust" = "Светлая пыль";
 "control.dark_dust" = "Тёмная пыль";
@@ -151,6 +169,8 @@
 "control.text_protection" = "Защита текста и цифр";
 "control.inpaint_radius" = "Радиус восстановления";
 "control.hair_sensitivity" = "Чувствительность ворсинок";
+"control.hair_tip_tracking" = "Геодезический поиск кончиков ворса";
+"a11y.hair_tip_tracking.hint" = "Продлевает отслеживание тонких затухающих кончиков ворсинок по локальному направлению.";
 "control.smudge_sensitivity" = "Чувствительность пятен";
 "control.mask_expansion" = "Расширение маски";
 "control.feather_radius" = "Радиус растушёвки";
@@ -211,8 +231,11 @@
 "action.clean" = "Очистить";
 "action.cancel" = "Отмена";
 "action.export" = "Экспорт…";
+"action.export_queue" = "Очередь экспорта";
 "action.batch" = "Пакет…";
 "action.reset" = "Сброс";
+"action.copy_settings" = "Копировать настройки";
+"action.apply_settings" = "Применить настройки…";
 "status.ready" = "Готово";
 "status.loading" = "Загрузка 16-битного фото…";
 "status.detecting" = "Поиск пыли и ворсинок…";
@@ -228,6 +251,10 @@
 "status.sam2_not_installed" = "SAM 2.1 Tiny не установлена (запустите scripts/install_v3_models.sh)";
 "status.sam2_segmenting" = "Сегментация объекта через SAM 2.1 Tiny…";
 "status.sam2_done" = "Добавлена зона SAM 2.1";
+"status.sampling_dust" = "Калибровка чувствительности к пыли…";
+"status.sample_dust_boost" = "Образец пыли: +%d%% чувствительность (Z=%.1f)";
+"status.copied_settings" = "Настройки и зоны скопированы";
+"status.applied_settings" = "Настройки применены к %d фото";
 "error.title" = "Ошибка операции";
 
 /* Batch Sheet */
@@ -238,8 +265,10 @@
 "batch.format" = "Формат экспорта";
 "batch.format.tiff_lzw" = "16-бит TIFF (LZW без потерь)";
 "batch.format.tiff_uncompressed" = "16-бит TIFF (без сжатия)";
+"batch.format.tiff_packbits" = "16-бит TIFF (PackBits)";
 "batch.format.png16" = "16-бит PNG";
 "batch.format.jpeg95" = "JPEG (качество 95%)";
+"batch.format.jpeg" = "JPEG";
 "batch.include_uncertain" = "Автоматически включать спорные дефекты";
 "batch.col.file" = "Файл";
 "batch.col.status" = "Статус";
@@ -248,9 +277,50 @@
 "batch.status.pending" = "В очереди";
 "batch.status.processing" = "Обработка";
 "batch.status.completed" = "Готово";
+"batch.status.skipped" = "Пропущено";
 "batch.status.failed" = "Ошибка";
 "batch.status.cancelled" = "Отменено";
 "batch.export_selected" = "Экспорт выбранных";
+"batch.export_edited_count" = "Экспорт изменённых (%d)";
 "batch.export_all" = "Экспорт всех";
 "batch.close" = "Закрыть";
+"batch.retry" = "Повторить";
+"batch.workers_active" = "потоков: %d";
+"batch.eta_seconds" = "осталось ~%d с";
 "batch.progress_summary" = "Завершено: %d из %d (ошибок: %d)";
+
+/* Export Recipes & Copy/Apply */
+"recipe.preset" = "Рецепт экспорта";
+"recipe.save_as" = "Сохранить рецепт как…";
+"recipe.preset_name_placeholder" = "Название рецепта";
+"recipe.save_confirm" = "Сохранить";
+"recipe.delete" = "Удалить рецепт";
+"recipe.destination" = "Папка назначения";
+"recipe.dest.subfolder" = "Подпапка";
+"recipe.dest.custom" = "Выбранная папка";
+"recipe.dest.mirror" = "Зеркало дерева";
+"recipe.subfolder_name" = "Подпапка:";
+"recipe.mirror_base" = "База";
+"recipe.mirror_output" = "Выход";
+"recipe.naming_template" = "Шаблон имени";
+"recipe.preview_path" = "Предпросмотр: %@";
+"recipe.jpeg_quality" = "Качество JPEG";
+"recipe.convert_srgb" = "Конвертировать в sRGB";
+"recipe.collision" = "Если файл существует";
+"recipe.collision.suffix" = "Добавить суффикс";
+"recipe.collision.skip" = "Пропустить";
+"recipe.collision.overwrite" = "Перезаписать";
+"recipe.post_action" = "После экспорта";
+"recipe.post_action.none" = "Ничего";
+"recipe.post_action.reveal_in_finder" = "Показать в Finder";
+
+"copy_apply.title" = "Применить настройки и зоны";
+"copy_apply.subtitle" = "Примените скопированный профиль, параметры детекции и/или маски к другим снимкам.";
+"copy_apply.scope_label" = "Что применить";
+"copy_apply.scope.settings" = "Настройки и профиль";
+"copy_apply.scope.zones" = "Зоны";
+"copy_apply.scope.both" = "Всё";
+"copy_apply.target_label" = "Целевые снимки";
+"copy_apply.target.selected" = "Выбранные";
+"copy_apply.target.all" = "Вся галерея";
+"copy_apply.apply_button" = "Применить";
