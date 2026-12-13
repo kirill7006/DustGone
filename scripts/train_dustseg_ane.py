@@ -781,13 +781,7 @@ def _synthesize_16bit_tile(
 # Real-Dev Hard-Negative & Small-Speck Fine-Tune Tile Builder (Read-Only Inputs)
 # ---------------------------------------------------------------------------
 
-DEFAULT_REAL_DEV_FILES = [
-    "_Q1A6708.tif",
-    "_Q1A6717.tif",
-    "_Q1A6718.tif",
-    "_Q1A6721.tif",
-    "_Q1A6726.tif",
-]
+DEFAULT_REAL_DEV_FILES: list[str] = []
 
 
 def _load_image_01(path: Path) -> np.ndarray:
@@ -860,11 +854,15 @@ def prepare_real_dev_finetune_tiles(
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Strictly filter to allowlisted dev filenames (never touch holdout files)
-    allowed_set = set(real_dev_files)
-    src_paths = sorted([real_dev_dir / fn for fn in allowed_set if (real_dev_dir / fn).is_file()])
+    # Filter to allowlisted dev filenames when provided, otherwise load images from real_dev_dir
+    if real_dev_files:
+        allowed_set = set(real_dev_files)
+        src_paths = sorted([real_dev_dir / fn for fn in allowed_set if (real_dev_dir / fn).is_file()])
+    else:
+        exts = {".tif", ".tiff", ".png", ".jpg", ".jpeg"}
+        src_paths = sorted([p for p in real_dev_dir.iterdir() if p.is_file() and p.suffix.lower() in exts])
     if not src_paths:
-        raise RuntimeError(f"No matching real_dev files found in {real_dev_dir} from {real_dev_files}")
+        raise RuntimeError(f"No matching real_dev files found in {real_dev_dir}")
 
     print(f"Loading {len(src_paths)} read-only real_fdm_dev images for fine-tune tile synthesis...", flush=True)
     loaded_imgs: list[tuple[str, np.ndarray]] = []
@@ -1409,7 +1407,7 @@ def main() -> None:
     parser.add_argument("--all", action="store_true")
     parser.add_argument("--corpus-dir", type=Path, default=DEFAULT_CORPUS_DIR)
     parser.add_argument("--real-dev-dir", type=Path, default=None, help="Optional read-only dev macro dir for --finetune")
-    parser.add_argument("--real-dev-files", default=",".join(DEFAULT_REAL_DEV_FILES), help="Comma-separated dev filenames")
+    parser.add_argument("--real-dev-files", default="", help="Optional comma-separated dev filenames allowlist")
     parser.add_argument("--real-dev-tiles", type=int, default=140)
     parser.add_argument("--models-dir", type=Path, default=DEFAULT_MODELS_DIR)
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_BUILD_MODELS_DIR / "dustseg_ane_best.pt")

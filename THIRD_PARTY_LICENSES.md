@@ -18,35 +18,40 @@ No public open-source license is assigned to DustGone. Unauthorized copying, red
 - `Accelerate` (`vImage`, `vDSP`)
 - `Metal`
 - `CoreML`
+- `Vision` (`VNGenerateForegroundInstanceMaskRequest`)
 - `UniformTypeIdentifiers`
 - `AppKit`
 - `SwiftUI`
 
 ---
 
-## 3. Optional ML Models & Research / Benchmark References
+## 3. Bundled & Optional ML Models and Research / Benchmark References
 
 **No source code from any third-party open-source repository below was vendored into `DustGoneCore`.**
 
-DustGone's classical 16-bit/Float32 detection, matting, and restoration engines (`MorphologyEngine`, `HairDetector`, `ProtectionMaps`, `DefectDetector`, `MaskProcessor`, `HaloRefiner`, `HarmonicInpainter`, `DirectionalInpainter`, `TeleaInpainter`, `NavierStokesInpainter`, `PatchTextureInpainter`, `PoissonBlender`, `SensorNoiseModel`, `RestorationRouter`) and the bundled `DustClassifierANE.mlpackage` (`DualScaleDefectNet`, trained purely on synthetic/CC0 `real_dev` data via `scripts/train_v2_models.py`) are original project implementations.
+DustGone's classical 16-bit/Float32 detection, segmentation, matting, and restoration engines (`MorphologyEngine`, `HairDetector`, `ProtectionMaps`, `SpecializedDetectors`, `DefectDetector`, `SubjectIsolator`, `MaterialZoneClassifier`, `AutoBrushSelector`, `MaskProcessor`, `HaloRefiner`, `DirectionalLayerInpainter`, `DirectionalInpainter`, `HarmonicInpainter`, `TeleaInpainter`, `NavierStokesInpainter`, `PatchTextureInpainter`, `PoissonBlender`, `SensorNoiseModel`, `RestorationRouter`, `ANEDiagnostics`) and both bundled Core ML models:
 
-The following external projects and libraries were used strictly for head-to-head research benchmarking (`scripts/lama_experiment.py`, `scripts/compare_open_source.py`) and/or optional user-installed Core ML inference weights:
+- **`DustClassifierANE.mlpackage` / `.mlmodelc`** (`DualScaleDefectNet`, trained purely on synthetic + CC0 `real_dev` data via `scripts/train_v2_models.py`), and
+- **`DustSegANE.mlmodelc`** (fixed-shape `[1,6,512,512] -> [1,4,512,512]` FP16 U-Net trained via `scripts/train_dustseg_ane.py` solely on an open-licensed web macro corpus of **CC0 / Public Domain / CC-BY / CC-BY-SA** photographs from PolyHaven and Wikimedia Commons, with per-image license metadata audited in `SOURCES_AND_LICENSES.json` at corpus build time)
 
-| Project / Library | License | Role in DustGone | Vendored into `DustGoneCore`? |
+are original DustGone project implementations and weights.
+
+The following external projects, models, and libraries were used strictly for optional user-installed Core ML inference weights and/or offline training/benchmarking scripts:
+
+| Project / Model / Library | License | Role in DustGone | Vendored into `DustGoneCore`? |
 | :--- | :--- | :--- | :--- |
+| **`apple/coreml-sam2.1-tiny`** (`https://huggingface.co/apple/coreml-sam2.1-tiny`, origin `facebook/sam2.1-hiera-tiny`) | **Apache License 2.0** | Optional Core ML SAM 2.1 Tiny encoder/prompt/decoder bundles (`SAM2_1TinyImageEncoderFLOAT16`, `SAM2_1TinyPromptEncoderFLOAT16`, `SAM2_1TinyMaskDecoderFLOAT16`) powering `SAM2ZoneSegmenter` (`S` click selection). | **No.** Downloaded and compiled separately on user request via [`scripts/install_v3_models.sh`](scripts/install_v3_models.sh). |
 | **`saic-mdal/lama`** (`https://github.com/saic-mdal/lama`) & Big-LaMa weights (`big-lama.pt` from `Sanster/models` release `add_big_lama`) | **Apache License 2.0** | Architecture & weights for the optional `LaMaFP32.mlmodelc` Core ML restoration backend (`512x512` Float32 tensor I/O) and `compare_open_source.py` benchmarks. | **No.** Weights are downloaded and compiled separately on user request via [`scripts/install_optional_lama_coreml.sh`](scripts/install_optional_lama_coreml.sh). |
 | **`tqch/IOPaint_MPS`** (`https://github.com/tqch/IOPaint_MPS`) | **Apache License 2.0** | Research reference in `scripts/lama_experiment.py` and `scripts/compare_open_source.py` for PyTorch MPS `uint8` crop quantization behavior. | **No.** |
 | **`mallman/CoreMLaMa`** (`https://github.com/mallman/CoreMLaMa`) | **Apache License 2.0** | Research reference in `scripts/lama_experiment.py` for 8-bpp `ct.ImageType` Core ML quantization analysis. | **No.** |
 | **`ishaanpilar/pristine`** (`https://github.com/ishaanpilar/pristine`) | **MIT License** | Head-to-head open-source dust detector/cleaner baseline (`pristine_bright`, `pristine_both`) in `scripts/compare_open_source.py` and `scripts/lama_experiment.py`. | **No.** |
-| **OpenCV (`opencv-python` / `cv2`)** (`https://opencv.org`) | **Apache License 2.0** | Head-to-head restoration baselines (`INPAINT_TELEA`, `INPAINT_NS`) in `scripts/compare_open_source.py`. | **No.** |
+| **OpenCV (`opencv-python` / `cv2`)** (`https://opencv.org`) | **Apache License 2.0** *(OpenCV >= 4.5)* / **3-Clause BSD** *(OpenCV < 4.5)* | Offline Python training/eval scripts (`scripts/train_dustseg_ane.py`, `scripts/benchmark_v3_real.py`, `scripts/compare_open_source.py`) for data prep, metrics, and `TELEA`/`NS` comparison baselines. | **No.** (`DustGoneCore` uses zero OpenCV code.) |
 | **`scikit-image` (`skimage.restoration.inpaint_biharmonic`)** (`https://scikit-image.org`) | **BSD-3-Clause License** | Head-to-head Float32 biharmonic restoration baseline in `scripts/compare_open_source.py`. | **No.** |
 
-### Optional Big-LaMa Core ML Model Notice
+### Optional SAM 2.1 Tiny & Big-LaMa Core ML Notices
 
-When a user explicitly runs [`scripts/install_optional_lama_coreml.sh`](scripts/install_optional_lama_coreml.sh):
-
-- It fetches `big-lama.pt` (pinned MD5 `e3aa4aaa15225a33ec84f9f4bc47e500`, SHA-256 `344c77bbcb158f17dd143070d1e789f38a66c04202311ae3a258ef66667a9ea9`) and compiles `LaMaFP32.mlmodelc` into `~/Library/Application Support/DustGone/Models/`.
-- It writes `APACHE-2.0-LAMA-NOTICE.txt` and `LaMaFP32.mlmodelc.sha256` alongside the installed model bundle, documenting that the Big-LaMa architecture and weights remain licensed under the **Apache License, Version 2.0** (`https://www.apache.org/licenses/LICENSE-2.0`).
+- Running [`scripts/install_v3_models.sh`](scripts/install_v3_models.sh) downloads `apple/coreml-sam2.1-tiny`, compiles the three `.mlmodelc` bundles into `~/Library/Application Support/DustGone/Models/SAM2_1Tiny/`, writes `APACHE-2.0-SAM2-NOTICE.txt`, `UPSTREAM_README.md`, and `SAM2_1Tiny.mlmodelc.sha256`, and verifies load + `MLComputePlan` execution.
+- Running [`scripts/install_optional_lama_coreml.sh`](scripts/install_optional_lama_coreml.sh) fetches `big-lama.pt` (pinned MD5 `e3aa4aaa15225a33ec84f9f4bc47e500`, SHA-256 `344c77bbcb158f17dd143070d1e789f38a66c04202311ae3a258ef66667a9ea9`), compiles `LaMaFP32.mlmodelc` into `~/Library/Application Support/DustGone/Models/`, and writes `APACHE-2.0-LAMA-NOTICE.txt` alongside `LaMaFP32.mlmodelc.sha256`.
 
 ---
 

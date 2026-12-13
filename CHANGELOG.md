@@ -4,6 +4,37 @@ All notable changes to **DustGone** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-13
+
+Major Capture One-style Auto-Zone segmentation, 94.5% ANE dense segmentation (`DustSegANE`), material-specialized 16-bit physics, and directional FDM layer restoration release.
+
+### Added
+
+- **Capture One-Style `Segmentation/` Subsystem (`ZoneTypes`, `SubjectIsolator`, `MaterialZoneClassifier`, `AutoBrushSelector`, `SAM2ZoneSegmenter`)**
+  - `SubjectIsolator`: Apple Vision ANE (`VNGenerateForegroundInstanceMaskRequest`) foreground subject isolation creating compact local-rect `.subjectAuto` zones to exclude table/wood/backdrop regions.
+  - `MaterialZoneClassifier`: Automatic classification of `.materialFDM`, `.materialPlastic`, `.materialGlass` inclusion zones plus `.protect` (`Display Digits Protect`) masks shielding LCD numerals and silkscreened labels.
+  - `AutoBrushSelector`: Interactive CIE L\*a\*b\* + Sobel geodesic edge-snapping Auto Mask (`A`) and Protect (`P`) brushes with `⌥`-subtract mode.
+  - `SAM2ZoneSegmenter`: Optional Core ML `apple/coreml-sam2.1-tiny` actor (`S` click-to-segment) with embedding caching and automatic idle unload (`scripts/install_v3_models.sh`).
+- **94.5% ANE Dense Segmentation (`DustSegANEDetector`) & `DetectorBackend` Modes**
+  - Bundled `DustSegANE.mlmodelc` (`[1,6,512,512] -> [1,4,512,512]` FP16 U-Net) verified at **`69/73` ops (`94.5%`) ANE** via `MLComputePlan`, outputting `brightDust`, `darkDust`, `hair`, and `protect` probability maps with Hann-window tiling and zone tile skipping.
+  - Selectable `DetectorBackend` (`.hybrid` default, `.classicalPhysics`, `.denseANE`) in GUI, CLI (`--backend`), and MCP tools.
+- **16-Bit `SpecializedDetectors`, `DirectionalLayerInpainter` & 3 New Material Profiles**
+  - `SpecializedDetectors`: Native 16-bit Float32 FDM 1D row-median & layer-angle (`dominantAngleDeg`), smooth molded plastic, and glass/display detectors.
+  - `DirectionalLayerInpainter`: Catmull-Rom rotated 1D directional layer-line interpolation with matched directional micro-texture and bit-exact outside-mask preservation.
+  - Added `fdmDark`, `fdmLight`, and `glassDisplay` material profiles (`10` total profiles) plus `dustLightDetection`, `dustDarkDetection`, `textProtectionStrength`, and `inpaintRadius` controls.
+- **`ANEDiagnostics` (`MLComputePlan`), GUI Zones UI, CLI/MCP & Release Bundling**
+  - Live `ANE %` telemetry pill and `MLComputePlan` popover in `DustGoneApp`, Zones & Masks inspector card, EN/RU localization updates, and `V030ZoneAndANETests`.
+  - Updated `dustgone doctor`, `analyze`/`mask`/`clean`/`batch` flags (`--backend`, `--auto-subject`, `--auto-zones`, `--zone-masking`, `--light-dust`, `--dark-dust`, `--text-protection`, `--inpaint-radius`), `MCPServer`, `scripts/build_app.sh` (`DustSegANE.mlmodelc` bundling), `scripts/train_dustseg_ane.py`, and `scripts/benchmark_v3_real.py`.
+
+### Improved
+
+- **Real-World Macro Precision & Speed (`real_fdm_dev` & `real_fdm_holdout`):**
+  - Default `hybrid` + Auto-Zones eliminated `100%` of wood-grain false positives on `real_fdm_dev` (`7,509,366 → 0 px`) and `99.94%` on unseen `real_fdm_holdout` (`5,878,572 → 3,267 px`), cut LCD digit false positives by **`99.86–99.87%`** (`270,457 → 344 px` dev; `214,381 → 307 px` holdout), and accelerated end-to-end processing by **`7.4×–9.2×`** (`32.15s → 4.36s` dev; `35.62s → 3.87s` holdout) with `0` outside-mask pixel diffs.
+- **Paired Web Macro (`web_test`, 100 tiles):** `denseANE` boosted object precision `12.5×` (`0.0273 → 0.3409`), Pixel F1 `12.5×` (`0.0284 → 0.3550`), cut wood FPs `99.8%` (`606,569 → 1,424 px`), and ran `9.9×` faster (`1.827s → 0.184s/tile`).
+- **Release Stability:** `12 MP: 5.02s`, `24 MP: 10.06s`, `45 MP: 16.29s`, `60 MP: 24.50s`; 50-image batch in `22.91s` (`0.458 s/img`, flat `743.6 MB` process peak); `0` memory leaks (`/usr/bin/leaks --atExit` on 24 MP).
+
+---
+
 ## [0.2.0] - 2026-12-12
 
 Major accuracy, matting, linear-light color, and performance release introducing the bundled Two-Stage ANE Cascade classifier, PSF + USM `HaloRefiner`, Scene-Linear Screened `PoissonBlender`, RK2 streamline `DirectionalInpainter`, and `SensorNoiseModel`, plus head-to-head open-source comparative benchmarks.

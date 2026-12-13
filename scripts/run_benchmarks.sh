@@ -51,7 +51,10 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-CLI_BIN=".build/release/dustgone"
+CLI_BIN="${DUSTGONE_CLI:-build/Release/DustGone.app/Contents/Helpers/dustgone}"
+if [[ ! -x "${CLI_BIN}" ]]; then
+    CLI_BIN=".build/release/dustgone"
+fi
 TESTGEN_BIN=".build/release/dustgone-testgen"
 APP_BIN="build/Release/DustGone.app/Contents/MacOS/DustGone"
 PERF_DIR="testdata/generated/perf"
@@ -123,20 +126,20 @@ for spec in "${SCALING_SPECS[@]}"; do
     echo "--- ${label} (${profile}): ${img_path} ---"
 
     # Analyze run (load + detect)
-    /usr/bin/time -l "${CLI_BIN}" analyze "${img_path}" --profile "${profile}" --json \
+    /usr/bin/time -l "${CLI_BIN}" analyze "${img_path}" --profile "${profile}" --backend hybrid --auto-subject --auto-zones --json \
         > "${WORK_TMP}/${label}_analyze.json" 2> "${WORK_TMP}/${label}_analyze.time"
 
     # Cold clean run
     out_tiff="${WORK_TMP}/${label}_out.tiff"
     rm -f "${out_tiff}"
-    /usr/bin/time -l "${CLI_BIN}" clean "${img_path}" --out "${out_tiff}" --profile "${profile}" --json \
+    /usr/bin/time -l "${CLI_BIN}" clean "${img_path}" --out "${out_tiff}" --profile "${profile}" --backend hybrid --auto-subject --auto-zones --json \
         > "${WORK_TMP}/${label}_cold.json" 2> "${WORK_TMP}/${label}_cold.time"
     rm -f "${out_tiff}"
 
     # Warm clean runs
     for w in $(seq 1 "${WARM_RUNS}"); do
         rm -f "${out_tiff}"
-        /usr/bin/time -l "${CLI_BIN}" clean "${img_path}" --out "${out_tiff}" --profile "${profile}" --json \
+        /usr/bin/time -l "${CLI_BIN}" clean "${img_path}" --out "${out_tiff}" --profile "${profile}" --backend hybrid --auto-subject --auto-zones --json \
             > "${WORK_TMP}/${label}_warm_${w}.json" 2> "${WORK_TMP}/${label}_warm_${w}.time"
         rm -f "${out_tiff}"
     done
@@ -214,6 +217,9 @@ if [[ "${INCLUDE_BATCH}" -eq 1 ]]; then
     echo "=== 3. Batch Throughput Benchmarks (10 / 20 / 50 images) ==="
     BATCH_SRC="testdata/generated/cal/cal_01_mattePlastic_sRGB/dirty_input.tiff"
     if [[ ! -f "${BATCH_SRC}" ]]; then
+        BATCH_SRC="testdata/generated/evaluation/eval_01_mattePlastic_sRGB/dirty_input.tiff"
+    fi
+    if [[ ! -f "${BATCH_SRC}" ]]; then
         BATCH_SRC="${PERF_DIR}/perf_12MP_4242x2828/dirty_input.tiff"
     fi
     for n in 10 20 50; do
@@ -223,7 +229,7 @@ if [[ "${INCLUDE_BATCH}" -eq 1 ]]; then
         for i in $(seq -w 1 "${n}"); do
             cp "${BATCH_SRC}" "${b_in}/img_${i}.tiff"
         done
-        /usr/bin/time -l "${CLI_BIN}" batch "${b_in}" --out-dir "${b_out}" --profile mattePlastic --mode automatic --format tiff-lzw --json \
+        /usr/bin/time -l "${CLI_BIN}" batch "${b_in}" --out-dir "${b_out}" --profile mattePlastic --mode automatic --backend hybrid --auto-subject --auto-zones --format tiff-lzw --json \
             > "${WORK_TMP}/batch_${n}.json" 2> "${WORK_TMP}/batch_${n}.time"
         python3 - "${n}" "${WORK_TMP}" >> "${BATCH_RECORDS}" <<'PY'
 import json, os, re, sys
