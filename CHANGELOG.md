@@ -4,6 +4,33 @@ All notable changes to **DustGone** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-13
+
+Pretrained `ResNet34-UNet + Full-Res 512x512 Detail Stem` `DustSegANE v3` (`98.6%` ANE), ANE-primary `.hybrid` fusion, scale-gated dual-scale context, passive LCD digit protection, sub-millisecond incremental dirty-rect preview, and macOS `27.2.1` non-blocking `.inspector` & canvas stability fixes.
+
+### Added
+
+- **`DustSegANE v3` (`DustSegResNet34UNet + Full-Res 512x512 Detail Stem`, `98.6%` ANE)**
+  - Upgraded `DustSegANE` from a custom shallow U-Net (`v0.4.0`, `94.5%` ANE) to an ImageNet-pretrained `ResNet34` encoder (`3 -> 6` channel `conv1` expansion) paired with a parallel full-resolution `512x512` dilated Detail Stem (`scripts/train_dustseg_v3.py`), verified at **`140 / 142` ops (`98.6%`) on the Apple Neural Engine** (`MLComputePlan`, `2` GPU, `0` CPU).
+  - Built and curated the `v5` open-licensed multi-material macro corpus (`scripts/prepare_v5_corpus.py`: `485` PolyHaven CC0 + Wikimedia Commons works across 9 material/defocus/hard-negative buckets; `v5_val_bench` `160` tiles, `v5_test_bench` `200` tiles, `real_web_dirty` `65` photos), lifting `v5_val_bench` pixel F1 to `0.6516` (`0.000148` hard-negative FP rate).
+- **Scale-Gated Dual-Scale Context & Passive Reflective LCD Protection**
+  - `DustSegANEDetector.fuseDualScaleMaps`: raised context pass threshold to `>= 768 px` (leaving `512x512` tiles untouched), softened crisp native speck resistance (`cProtEff = cP * 0.55`), and gated context defect lifting (`liftB`/`liftD`/`liftH`) strictly to `ctxScale >= 0.35` so large-image downsampling never turns cutouts/vent holes into pseudo-dust while global `protect` stays active at all resolutions.
+  - `MaterialZoneClassifier.detectPassiveLCDDigitProtectZone`: automatically protects passive monochrome LCD numerals, decimal dots, `%` slashes, and degree marks (`bgMeanL >= 0.14`) under every profile while leaving dark black FDM/matte plastic housings unblocked (`autoDetectMaterialZones` defaults to `false` outside `.autoMaterial`, dark glass requires `localStd <= 0.024` and `coherence < 0.34`, `<= 42%` glass-area cap).
+  - `SubjectIsolator.fillInteriorHoles`: fills only small interior holes (`<= max(192, 4% fg area)`) and skips colored exterior cutouts.
+- **Incremental Dirty-Rect Preview, Diagnostic Suites & Comparative Harness**
+  - `RetouchSession.updateDisplayPreview(in:)` + `setCandidateEnabledAndRestore` / `setUncertainCandidatesEnabledAndRestore` update only affected preview rectangles (`0.21–0.58 ms` on `3840x2560`, bit-for-bit identical to full-buffer rebuilds).
+  - Added `V050AccuracyAndReliabilityTests` (`49/49` total Swift tests pass), `scripts/benchmark_v5.py`, and live `1440x900` `NSWindow` `hitTest` / `NSEvent` click / idle-rebuild verification in `GUIRunner.swift`.
+
+### Improved & Fixed
+
+- **Multi-Material & Real-World Accuracy (`v5_test_bench`, 200 Unseen Tiles, `outside_mask_diffs = 0`):**
+  - `v050_hybrid` achieved **`3.35×` higher object precision** (`0.2207 → 0.7390`), **`4.48×` higher object recall** (`0.1172 → 0.5253`), **`7.55×` higher Pixel F1** (`0.0392 → 0.2958`), **`55.2%` fewer object FPs** (`1,405 → 630`), **`96.9%` fewer bare wood FPs** (`194 → 6`), **`+8.96 dB` PSNR** (`17.93 → 26.89 dB`), and `v050_denseANE` pushed Pixel F1 to **`0.3679`** (`0.457 s/tile`).
+  - Real public dirty web slice (`real_web_dirty`, 20 photos): `v050_hybrid` and `v050_denseANE` cut wood-grain FPs **`97.1%–97.7%`** (`69,841 → 2,011 / 1,598 px`); studio LCD digit FPs dropped **`64.1%`** vs Round 4 (`3,759 → 1,350 px`) with real LCD numerals & decimal dots `100%` intact.
+- **macOS `27.2.1` GUI Responsiveness & Inspector Hit-Testing (`DustGoneApp`):**
+  - Eliminated idle `updateNSView` rebuild storms in `PhotoCanvasNSView` (`idleUpdateNSViewCount = 0` over 500 ms) via cached zoom metrics, diffed property writes, and active-gated `pulseTimer`.
+  - Scoped `.onDrop` strictly to `sidebarGallery` and `centerCanvasStage` (never wrapping `.inspector`), switched inspector/batch pickers to `.pickerStyle(.menu)`, moved row selection taps off parent containers (`zoneRow`/`candidateRow`), and fixed `scheduleSettingsReapply` debounce cancellation (`debounceCancelNotStuckVerified = true`), achieving `17/17` verified `NSView.hitTest(_:)` controls in `--gui-functional-test`.
+- **Release Diagnostics:** `12 MP: 7.14s`, `24 MP: 12.52s`, `45 MP: 21.25s`, `60 MP: 28.78s`; `50 × 12 MP` batch in `147.97s` (`2.959 s/img`, `0` failures, `0` lingering processes); `/usr/bin/leaks --atExit` on `24 MP` **`0 leaks for 0 total leaked bytes`**.
+
 ## [0.4.0] - 2026-12-13
 
 Universal multi-material retouching (`0°…180°` `LocalTangentField` + `DefocusMap`), `DustSegANE v2` (94.5% ANE), `autoMaterial` profile, macOS HIG overhaul, Export Recipes & non-blocking Queue, and studio triage shortcuts.

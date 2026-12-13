@@ -1,4 +1,4 @@
-# DustGone Architecture (`v0.4.0`)
+# DustGone Architecture (`v0.5.0`)
 
 ## 1. High-Level Modular Design
 
@@ -26,8 +26,9 @@ DustGone strictly separates core 16-bit image processing (`DustGoneCore`) from i
 │  │                       DefocusMap (multi-scale bokeh sigmaBlur),      │
 │  │                       MorphologyEngine, HairDetector, ProtectionMaps,│
 │  │                       SpecializedDetectors (FDM/Plastic/Glass 16b),  │
-│  │                       DefectDetector (Stage 1 & Hybrid Fusion),      │
-│  │                       DustSegANEDetector (v2 [1,6,512,512] U-Net),   │
+│  │                       DefectDetector (ANE-primary Hybrid Fusion),    │
+│  │                       DustSegANEDetector (v3 ResNet34-UNet +         │
+│  │                       512x512 Detail Stem, scale-gated context),     │
 │  │                       DustPatchClassifier (Stage 2 ANE Cascade)      │
 │  ├── MaskProcessing/     MaskProcessor (EDT dilation, tools),           │
 │  │                       HaloRefiner v2 (defocus-scaled PSF/USM hull)   │
@@ -39,14 +40,14 @@ DustGone strictly separates core 16-bit image processing (`DustGoneCore`) from i
 │  │                       (PatchMatch v2), SensorNoiseModel,             │
 │  │                       LaMaInpainter, MicroInpaintInpainter (opt-in)  │
 │  ├── Diagnostics/        ANEDiagnostics (macOS 15+ MLComputePlan audit) │
-│  ├── Pipeline/           RetouchSession (actor), ExportRecipe,          │
-│  │                       BatchQueueManager (per-item ImageEditState)    │
+│  ├── Pipeline/           RetouchSession (actor, dirty-rect preview),    │
+│  │                       ExportRecipe, BatchQueueManager                │
 │  ├── ResourceManagement/ ResourceGovernor, PreviewCache (<= 128 MB LRU) │
 │  └── QualityControl/     QualityEvaluator (eval metrics & integrity)    │
 └───────────────────────────────┬─────────────────────────────────────────┘
                                 │ bundled & optional Core ML resources
 ┌───────────────────────────────▼─────────────────────────────────────────┐
-│ Bundled:   DustSegANE.mlmodelc (v2, 94.5% ANE) + DustClassifierANE      │
+│ Bundled:   DustSegANE.mlmodelc (v3, 98.6% ANE) + DustClassifierANE      │
 │ Optional:  SAM2_1Tiny/*.mlmodelc, LaMaFP32.mlmodelc, MicroInpaintANE    │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
@@ -71,20 +72,16 @@ DustGone strictly separates core 16-bit image processing (`DustGoneCore`) from i
 
 ---
 
-## 3. `Segmentation/` Subsystem (Zones & Masks)
+## 3. `Segmentation/` Subsystem (Zones, Hole Filtering & Passive LCD Protection)
 
 All zones are stored as compact `RetouchZone` structs (`ZoneTypes.swift`) holding `BitMask` data strictly in local `rect` coordinates so multi-zone 24–60 MP sessions consume minimal RAM:
 
-1. **`SubjectIsolator` (Apple Vision ANE):**
-   - Runs `VNGenerateForegroundInstanceMaskRequest` on a downscaled frame (`defaultMaxDimension = 1536`), refines boundaries, fills interior holes, and emits a `.subjectAuto` inclusion zone excluding wooden tables, cloth backdrops, and studio sweeps.
-   - Controlled by `autoIsolateOnOpen` (enabled by default in `.autoMaterial` and standard profiles).
-2. **`MaterialZoneClassifier`:**
-   - Analyzes the image (or isolated subject ROI, `defaultMaxAnalysisDimension = 1024`) using luminance, chroma, local standard deviation, and structure-tensor periodicity/orientation to emit typed material inclusion zones:
-     - `.materialFDM` (`fdmDark` / `fdmLight` override + estimated `dominantAngleDeg`)
-     - `.materialPlastic` (`mattePlastic` / `glossyPlastic` override)
-     - `.materialGlass` (`glassDisplay` override)
-     - `.protect` (`Display Digits Protect` mask automatically shielding high-contrast LCD numerals, silkscreened text, and indicators inside glass/bezel zones).
-   - Powers the `autoMaterial` profile (`Auto Material by Zone`) which routes each zone to its matched material detector/restorer automatically.
+1. **`SubjectIsolator` (Apple Vision ANE + Filtered Hole Fill):**
+   - Runs `VNGenerateForegroundInstanceMaskRequest` on a downscaled frame (`defaultMaxDimension = 1536`), applies joint bilateral matte refinement, fills **only** small enclosed interior holes (`<= max(192, 4% of foreground area)`) via `fillInteriorHoles` while skipping colored exterior cutouts (`meanChroma > 0.16` matching exterior background L1 RGB `< 0.18`), and erodes exterior boundaries slightly on high-res frames to drop bright chamfer rims.
+2. **`MaterialZoneClassifier` (Automatic Zones + Passive Reflective LCD Protection):**
+   - `RetouchSettings.autoDetectMaterialZones` defaults to `false` on single-material profiles (`fdmPrint`, `mattePlastic`, etc.) and `true` strictly on `.autoMaterial`, preventing dark matte plastic or black FDM housings from being misclassified as glass.
+   - Dark glass detection requires smooth uniform low-coherence glass (`meanL <= 0.28`, `meanChroma <= 0.08`, `localStd <= 0.024`, `coherence < 0.34`) and caps digit protection at `<= 42%` of glass area (`minArea = 10` grid px).
+   - **Passive Reflective LCD Protection (`detectPassiveLCDDigitProtectZone`):** Exposed cleanly for `DefectDetector.detect` whenever `textProtectionStrength >= 0.40` and `max(width, height) >= 768` without emitting material overrides. Uses a `bgMeanL >= 0.14` luminance floor with opposing-background uniform stroke verification, morphological closing + hole fill (`lcdGrown`), and keeps major dark strokes (`area >= 8`) plus nearby small decimal dots, `%` slashes, and degree symbols (`area >= 2` within `24` grid px) so passive LCD readouts remain untouched under every profile.
 3. **`AutoBrushSelector` (CIE Lab + Sobel Geodesic Auto Brush):**
    - Interactive Auto Mask (`A`) and Protect (`P`) brushes executing edge-aware geodesic region growing in CIE L\*a\*b\* + Sobel gradient space inside a bounded stroke ROI (`maxWorkingGridDim = 640`), supporting additive and `⌥`-subtract strokes.
 4. **`SAM2ZoneSegmenter` (Optional `SAM 2.1 Tiny` Core ML):**
@@ -92,50 +89,42 @@ All zones are stored as compact `RetouchZone` structs (`ZoneTypes.swift`) holdin
 
 ---
 
-## 4. `v0.4.0` Universal Detection Subsystem (`LocalTangentField`, `DefocusMap`, `DustSegANE v2`)
+## 4. `v0.5.0` `DustSegANE v3` & ANE-Primary `.hybrid` Detection Pipeline
 
-DustGone supports three selectable `DetectorBackend` modes (`hybrid` default, `classicalPhysics`, `denseANE`), bounded strictly to active inclusion zones and clipped against `.protect` zones:
-
-1. **`LocalTangentField` (`0°…180°` Structure Tensor + Perceptual CIE `L*`):**
-   - Computes perceptual CIE `L*` normalized to `[0, 1]` via fast `4096`-entry sRGB-linear and `8192`-entry Lab transfer LUTs (`computeCIELStar`).
-   - Evaluates a full `0°…180°` structure tensor over `L*`, outputting per-pixel unit tangents `(tx, ty)`, orientation coherence `((lambda+ - lambda-) / (lambda+ + lambda-))^2`, `thetaDeg` in `[0, 180)`, Sobel gradient magnitude `sobelGradMag`, and 1D tangent-aligned median residuals (replacing axis-aligned horizontal-only row residuals so diagonal brushed metal, curved FDM layers, leather grain, and fabric weaves are modeled uniformly at any angle).
-2. **`DefocusMap` & Out-of-Focus Bokeh Pipeline:**
-   - Runs multi-scale gradient-energy probe ratios (`sigma = 1.5`, `3.2`) downsampled `2x` when larger than `384 px` (`estimateScale`) to estimate per-pixel optical blur `sigmaBlur` in `[0.5, 10.0]` and `isDefocusedMask` (`sigmaBlur >= defocusedThreshold`, eroded `14 px` away from sharp silhouettes).
-   - Drives `defocusDustSensitivity` multi-scale LoG/DoG soft-speck & blurred-hair proposals inside defocused interiors while passing `localDefocusSigma` into `HaloRefiner v2`.
-3. **`DustSegANEDetector` (`DustSegANE.mlmodelc` v2, 94.5% ANE):**
-   - Fixed-shape `[1, 6, 512, 512] -> [1, 4, 512, 512]` FP16 U-Net running on Apple Neural Engine (`69/73` ops ANE, `4` GPU, `0` CPU via `MLComputePlan`).
-   - **v2 `[v4-dustseg-spec]` Tensor Contract:**
-     - `ch0..2`: sRGB R, G, B in `[0, 1]`
-     - `ch3`: CIE `L*` 2D local residual `clamp((lStar - median15(lStar)) * 4.0 + 0.5, 0, 1)`
-     - `ch4`: CIE `L*` `0°…180°` `LocalTangentField` 1D tangent median residual `clamp((lStar - tangentMedian19(lStar, tx, ty)) * 4.0 + 0.5, 0, 1)`
-     - `ch5`: Sobel edge/gradient magnitude of CIE `L*`
-   - Outputs `brightDust`, `darkDust`, `hair`, and `protect` probability maps tiled with Hann-window blending (`tileStride = 448`) and early zone-mask tile skipping.
-4. **`SpecializedDetectors` & `DefectDetector` (`.hybrid` Fusion + `Sample Dust`):**
-   - `SpecializedDetectors` provides 16-bit Float32 tangent-aligned FDM/brushed detectors (`estimatedLayerAngleDeg`, `layerCoherence`), smooth plastic, and glass/display detectors, plus geodesic hair-tip tracking (`enableHairTipTracking`).
-   - `DefectDetector.sampleDustCalibration(at:)` powers the interactive Sample Dust eyedropper (`K`), probing local CIE `L*`, tangent Z-score, and ANE score to boost sensitivity and promote missed specks.
+1. **`DustSegANE v3` (`DustSegResNet34UNet + Full-Res 512x512 Detail Stem`, 98.6% ANE):**
+   - Fixed-shape `[1, 6, 512, 512] -> [1, 4, 512, 512]` FP16 `MLProgram` verified at **`140 / 142` ops (`98.6%`) on the Apple Neural Engine** (`2` GPU, `0` CPU via `MLComputePlan`).
+   - **Architecture (`scripts/train_dustseg_v3.py`):**
+     - **Encoder:** ImageNet-pretrained `ResNet34` backbone with `3 -> 6` channel `conv1` expansion (preserving RGB filters in `ch0..2` and luminance-projected edge filters in `ch3..5`).
+     - **Parallel Full-Resolution `512x512` Detail Stem:** `Conv3x3 -> BN -> ReLU -> ResBlock -> DilatedConv3x3(d=2) -> BN -> ReLU` preserving 1–2 px sub-resolution pinpoint specks directly into the final `512x512` merge (`concat([up1, detail512]) -> ResBlock(48) -> Conv1x1(4)`).
+   - **Tensor Contract (`[v4-dustseg-spec]`):** `ch0..2` sRGB R/G/B; `ch3` CIE `L*` 2D local residual; `ch4` CIE `L*` `0°…180°` `LocalTangentField` 1D tangent median residual; `ch5` Sobel gradient magnitude of CIE `L*`.
+   - **Scale-Gated Dual-Scale Context (`DustSegANEDetector.swift`):**
+     - Runs a bounded `0.5x` (`<= 960 px`) global context pass when `max(activeRect.width, activeRect.height) >= 768` (leaving single `512x512` tiles untouched).
+     - In `fuseDualScaleMaps`, computes `ctxScale = min(scaleX, scaleY)`. Context defect lifting (`liftB`, `liftD`, `liftH`) is **strictly gated to `ctxScale >= 0.35`** (true `~0.5x` multi-scale context for bokeh dust and long hairs), while setting `liftB = liftD = liftH = 0` at large-image downsampling (`ctxScale < 0.35`, e.g., `24 MP` `0.085x`) so structural cutouts and vent holes are never misinterpreted as pseudo-dust, while global context `protect` (`outP`, `natDamp`) remains active at all scales. Crisp native specks (`nDef >= 0.50 && nP < 0.25 && cP < 0.78`) resist mild context border spillover (`cProtEff = cP * 0.55`).
+     - Uses a smooth, continuous sensitivity-calibrated `confidence` curve (`adjCore = coreScore + (sens - 0.60) * 0.14`, mapping `>= 0.43 -> 0.78..0.98` and `< 0.43 -> 0.46..0.76`) with zero dead-zone cliff.
+2. **ANE-Primary `.hybrid` Fusion (`DefectDetector.swift`):**
+   - Runs a full 8-connected ANE hysteresis flood-fill over `coreRect` (`aneHystActive`) inside `detectInTile`, skipping legacy classical `dustQueue` growth and 1-px `rim` dilation so `DustSegANE` boundaries remain crisp (`PixF1` `0.296–0.368` on `v5_test_bench`), while preserving `isUltraCleanCompact` (`bgNoise < 0.002`, zero-shield high-contrast micro-specks) and a tight zero-shield high-contrast textured exception.
+   - `finalizeCandidates(useDenseANEFusion: true)` promotes `isConfidentANE` (with periodic-ridge wave rejection) and `isUltraCleanCompactSpeck`, dropping noisy classical leftovers while retaining `LocalTangentField` (`0°…180°`), `DefocusMap`, and `DustClassifierANE` (`130.8K` Stage 2 patch scores).
 
 ---
 
-## 5. `HaloRefiner v2`, `DirectionalLayerInpainter v2`, `PatchMatch v2` & `MicroInpaintInpainter` A/B Outcome
+## 5. Restoration & Incremental Preview (`RetouchSession`)
 
-1. **`HaloRefiner v2` (`MaskProcessing`):** Fits a local clean-annulus plane $B(x,y)$ and MAD $\sigma_{\text{bg}}$, radially expanding each core mask across Euclidean distance shells to capture soft optical PSF halos and 1–2 px USM rings while stopping strictly at `edgeShield` and `textShield`. Accepts `localDefocusSigma` from `DefocusMap` so soft out-of-focus bokeh defects expand and feather proportionally to optical blur `sigmaBlur`.
-2. **`DirectionalLayerInpainter v2` (`Restoration`):** Operates across the full `0°…180°` (`(-90°, +90]`) range using `CIE L*` Scharr structure tensors (with exact zero-loss fast paths at `0°/180°` and `90°` via lossless transpose), rotates the ROI by `-layerAngleDeg` using strictly clean-donor Catmull-Rom bicubic / normalized bilinear resampling (`0` bleed from masked dust), interpolates masked runs with matched directional micro-texture, rotates back, and leaves outside-mask pixels bit-identical.
-3. **`PatchTextureInpainter` (`PatchMatch v2`) vs `MicroInpaintInpainter` A/B Outcome:**
-   - `PatchTextureInpainter` (`PatchMatch v2`) synthesizes multi-scale frequency-separated texture patches (`vDSP_distancesq`) inside `PoissonBlender` and `SensorNoiseModel`.
-   - `MicroInpaintInpainter` (`MicroInpaintANE.mlmodelc`, `[1,4,128,128]` Float16, `100%` ANE) was benchmarked head-to-head against `PatchMatch v2` on `eval_v1` (18) and `test_v2` (24). `PatchMatch v2` outperformed `MicroInpaintANE` across PSNR (`11.533` vs `11.521` / `16.122` vs `15.991` dB), SSIM (`0.5319` vs `0.5229` / `0.7043` vs `0.6988`), $\Delta E_{00}$ (`16.624` vs `17.312` / `7.524` vs `7.731`), and seam jump ratio (`9.8105` vs `9.8466` / `1.2939` vs `1.3081`). `MicroInpaintANE` was therefore **excluded from the default `.app` bundle** and kept strictly opt-in (`--allow-micro-inpaint`).
-4. **`DirectionalInpainter` (RK2 Streamline + Cubic Hermite) & `PoissonBlender`:** Double-angle harmonic orientation diffusion $(\cos 2\theta, \sin 2\theta)$ + forward/backward RK2 streamline tracing + screened Red-Black SOR Poisson solver $(\Delta - \lambda) u = \operatorname{div}(\nabla\text{base} + \nabla\text{hfDetail}) - \lambda\,\text{base}$.
+- **`HaloRefiner v2` (`MaskProcessing`):** Fits a local clean-annulus plane $B(x,y)$ and MAD $\sigma_{\text{bg}}$, clamps `3×3` neighbor residuals (`<= 2.5 * residualMag[idx]`) so boundary smoothing remains monotonic across sensitivity steps, and scales radial PSF/USM capture proportionally to `localDefocusSigma`.
+- **`DirectionalLayerInpainter v2`, `PatchMatch v2`, `PoissonBlender`, `SensorNoiseModel`:** Clean-donor `0°…180°` rotated layer-line interpolation, multi-scale `vDSP_distancesq` patch synthesis, screened Red-Black SOR Poisson blending in scene-linear Float32, and signal-dependent Poisson-Gaussian grain matching. (`MicroInpaintANE` remains opt-in only via `--allow-micro-inpaint`.)
+- **Incremental Dirty-Rect Display Preview (`RetouchSession.updateDisplayPreview(in:)`):**
+  - Instead of re-downsampling the entire 10–60 MP `workingBuffer` after localized interactive edits (Spot Heal, Brush, Eraser, Hair Trace, candidate toggle `setCandidateEnabledAndRestore`, Undo/Redo), `RetouchSession` maps `dirtyRect` into the cached display buffer (`cachedDisplayPreview`), temporarily nils the tuple to avoid copy-on-write duplication, and blits only the dirty rectangle via `blitDownscaledRegion(...)`.
+  - Measured at **`0.21–0.58 ms`** on `3840x2560` (`< 30 ms` target) and verified **bit-for-bit identical** to a full-buffer rebuild.
 
 ---
 
-## 6. Studio Architecture: `ImageEditState`, `ExportRecipe`, Batch Replay & Apple HIG GUI
+## 6. Studio Architecture & Non-Blocking macOS 27.2.1 HIG GUI (`DustGoneApp`)
 
-- **`ImageEditState` & Per-Image Session Persistence (`Models/RetouchTypes.swift`, `Pipeline/RetouchSession.swift`, `AppViewModel.swift`):**
-  - Compact `Codable` recipe storing `profile`, `mode`, `settings`, `zones`, `CandidateSpatialOverride`s (matched by UUID first, then spatial IoU/centroid), `recordedManualActions` (brush/eraser/spot/hair-trace strokes), `maskExpansion`, `restorationIntensity`, `allowML`, and `sampleDustSensitivityBoost`.
-  - Saved synchronously in memory and on disk when switching gallery photos, allowing instant non-destructive switching and headless replay during batch export.
-- **`ExportRecipe` & `BatchQueueManager` (`Pipeline/ExportRecipe.swift`, `Pipeline/BatchQueueManager.swift`):**
-  - Non-destructive export presets supporting `16-bit TIFF` (`LZW`/`Uncompressed`/`PackBits`), `16-bit PNG`, and `JPEG`, optional `convertToSRGB`, three `ExportDestinationMode`s (`.subfolderNextToOriginal`, `.customFolder`, `.mirrorSubfolderTree`), `{name}` / `{profile}` / `{counter}` naming templates, `ExportCollisionPolicy` (`.appendNumericSuffix`, `.skipExisting`, `.overwritePreviousExport`), `ExportPostAction` (`.none`, `.revealInFinder`), and strict `ExportRecipeError.wouldOverwriteSource` refusal.
-  - `BatchQueueManager` replays each item's `ImageEditState` under `ResourceGovernor` adaptive concurrency (`min(4, max(2, cores/2))` + Mach `phys_footprint` & thermal throttling).
-- **Apple macOS HIG 2-Column `.splitView` + `.inspector` + `clipsToBounds` (`DustGoneApp`):**
-  - `MainWorkspaceView`: 2-column `NavigationSplitView` (Sidebar Gallery with `All | Selected | Edited` filters + Detail Canvas Stage) paired with native trailing `.inspector(isPresented:)` (`InspectorView`), `.navigationTitle` / `.navigationSubtitle`, native window `.toolbar` (`.principal` View Mode segmented picker + `Spot Check` toggle; `.primaryAction` Zoom, Export, Export Queue, Inspector toggle), docked non-blocking `ExportQueuePanelView` drawer, and guarded `WindowKeyMonitorView` (never steals keystrokes from `NSTextView` / `NSTextField` or sheets).
-  - `PhotoCanvasNSView`: Flipped AppKit `PhotoCanvasAppKitView` with `clipsToBounds = true`, `layer?.masksToBounds = true`, and `clampedPanOffset(_:scale:)` so zoomed-in frames (`Fit`–`800%`) never bleed into the toolbar, sidebar, or inspector; supports non-destructive `Spot Check` (`H`) high-contrast loupe preview, `Sample Dust` (`K`), fast triage (`N`/`Enter`/`Delete`), and hold-`\` Before view.
-  - **`DustGoneCLI` & `MCPServer`:** Single executable (`dustgone`) supporting `analyze`, `mask`, `clean`, `batch`, `profiles`, `benchmark`, `dump-proposals`, `doctor`, and `mcp` (stdio JSON-RPC 2.0 with `autoMaterial`, `defocusDustSensitivity`, `enableHairTipTracking`, zones, backend, and protection parameters).
+- **2-Column `NavigationSplitView` + Native `.inspector(isPresented:)` (`MainWorkspaceView`, `InspectorView`):**
+  - Drag-and-drop `.onDrop` modifiers are scoped strictly to `sidebarGallery` and `centerCanvasStage` (never wrapping `.inspector`), ensuring SwiftUI's trailing inspector controls never get occluded on macOS `27.2.1`.
+  - All inspector and batch dropdowns use `.pickerStyle(.menu)` (`NSPopUpButton` backed); `zoneRow` / `candidateRow` selection taps are bound to text/icon areas rather than parent containers so embedded visibility/invert/material controls receive direct AppKit hits (`17/17` verified via `NSView.hitTest(_:)`).
+  - Zone and candidate actions remain enabled during background processing; `scheduleSettingsReapply` avoids setting `isProcessing = true` before its debounce sleep and verifies task generation in `defer` guards so cancelled debounces never wedge `isBusy`.
+- **Zero-Storm `PhotoCanvasNSView` (`PhotoCanvasAppKitView`):**
+  - Caches zoom metrics inside `PhotoCanvasAppKitView` and its `Coordinator`, diffs every property in `updateNSView`, and gates `pulseTimer` strictly on active visible uncertain overlays, eliminating idle SwiftUI/AppKit rebuild storms (`idleUpdateNSViewCount == 0` over 500 ms).
+  - `clipsToBounds = true`, `layer?.masksToBounds = true`, and `clampedPanOffset(_:scale:)` clamp zoomed frames (`Fit`–`800%`) cleanly inside the canvas stage.
+- **`ImageEditState`, `ExportRecipe`, `BatchQueueManager`, `DustGoneCLI` & `MCPServer`:**
+  - Compact `Codable` per-image recipes, `{name}` / `{profile}` / `{counter}` export templates with `wouldOverwriteSource` refusal, adaptive `ResourceGovernor` concurrency, single-binary CLI (`analyze`, `mask`, `clean`, `batch`, `profiles`, `benchmark`, `dump-proposals`, `doctor`, `mcp`), and live `--gui-functional-test` + `--capture-ui-screenshots` automation.

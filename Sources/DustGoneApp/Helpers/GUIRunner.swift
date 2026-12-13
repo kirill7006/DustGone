@@ -837,12 +837,13 @@ enum GUIRunner {
         }
 
         // Switch to Semi-Auto + Mask Overlay so both confirmed and uncertain masks are clearly shown
+        vm.isInspectorPresented = true
         vm.selectMode(.semiAutomatic)
         _ = await waitUntil(timeout: 15.0) { !vm.isBusy }
         vm.viewMode = .maskOverlay
         await pumpRunLoop(seconds: 0.35)
 
-        // 1. Light EN (Mask Overlay)
+        // 1. Light EN (Mask Overlay + Open Right Inspector)
         app.appearance = light
         window.appearance = light
         vm.setLanguageOverride("en")
@@ -851,7 +852,7 @@ enum GUIRunner {
             return 1
         }
 
-        // 2. Dark EN (Mask Overlay)
+        // 2. Dark EN (Mask Overlay + Open Right Inspector)
         app.appearance = dark
         window.appearance = dark
         vm.setLanguageOverride("en")
@@ -860,7 +861,16 @@ enum GUIRunner {
             return 1
         }
 
-        // 3. Dark RU (Mask Overlay)
+        // 3. Light RU (Mask Overlay + Open Right Inspector)
+        app.appearance = light
+        window.appearance = light
+        vm.setLanguageOverride("ru")
+        await pumpRunLoop(seconds: 0.35)
+        if !saveWindowSnapshot(window, to: outDir.appendingPathComponent("dustgone_light_ru.png")) {
+            return 1
+        }
+
+        // 4. Dark RU (Mask Overlay + Open Right Inspector)
         app.appearance = dark
         window.appearance = dark
         vm.setLanguageOverride("ru")
@@ -869,7 +879,7 @@ enum GUIRunner {
             return 1
         }
 
-        // 4. Split Light EN
+        // 5. Split Light EN
         app.appearance = light
         window.appearance = light
         vm.setLanguageOverride("en")
@@ -882,8 +892,9 @@ enum GUIRunner {
             return 1
         }
 
-        // 5. 200% Zoom Light EN (verify zoomed canvas clips cleanly below toolbar)
-        vm.viewMode = .result
+        // 6. 200% Zoom Before/After Split Light EN (verify zoomed canvas clips cleanly below toolbar)
+        vm.viewMode = .splitBeforeAfter
+        vm.splitPosition = 0.50
         vm.setZoom(2.0)
         await pumpRunLoop(seconds: 0.35)
         if !saveWindowSnapshot(window, to: outDir.appendingPathComponent("dustgone_zoom200_light.png")) {
