@@ -1,9 +1,11 @@
 import CoreGraphics
+import CoreML
 import DustGoneCore
 import Foundation
 import ImageIO
 import Metal
 import UniformTypeIdentifiers
+import Vision
 
 // MARK: - Shared CLI / MCP Summary DTOs
 
@@ -33,6 +35,26 @@ struct CLICandidateSummary: Codable, Sendable {
     }
 }
 
+struct CLIZoneSummary: Codable, Sendable {
+    let id: UUID
+    let kind: String
+    let name: String
+    let enabled: Bool
+    let inverted: Bool
+    let materialOverride: String?
+    let rect: PixelRect
+
+    init(from z: RetouchZone) {
+        self.id = z.id
+        self.kind = z.kind.rawValue
+        self.name = z.name
+        self.enabled = z.enabled
+        self.inverted = z.inverted
+        self.materialOverride = z.materialOverride?.rawValue
+        self.rect = z.rect
+    }
+}
+
 struct CLIAnalyzeSummary: Codable, Sendable {
     let inputPath: String
     let width: Int
@@ -40,9 +62,15 @@ struct CLIAnalyzeSummary: Codable, Sendable {
     let sourceBitDepth: Int
     let profile: String
     let mode: String
+    let detectorBackend: String
     let useANECascade: Bool
     let haloRefinementStrength: Float
     let aneCoreMLAvailable: Bool
+    let dustSegANEAvailable: Bool
+    let zoneCount: Int
+    let zoneCoverageFraction: Float
+    let zones: [CLIZoneSummary]
+    let diagnostics: DetectionDiagnostics?
     let candidateCount: Int
     let confirmedCount: Int
     let uncertainCount: Int
@@ -51,21 +79,28 @@ struct CLIAnalyzeSummary: Codable, Sendable {
     let hairOrLintCount: Int
     let smudgeCount: Int
     let totalDetectedPixels: Int
+    let maskOutputPath: String?
     let candidates: [CLICandidateSummary]
 }
 
 struct CLICleanSummary: Codable, Sendable {
     let inputPath: String
     let outputPath: String?
+    let maskOutputPath: String?
     let dryRun: Bool
     let width: Int
     let height: Int
     let sourceBitDepth: Int
     let profile: String
     let mode: String
+    let detectorBackend: String
     let useANECascade: Bool
     let haloRefinementStrength: Float
     let linearLightRestoration: Bool
+    let zoneCount: Int
+    let zoneCoverageFraction: Float
+    let zones: [CLIZoneSummary]
+    let diagnostics: DetectionDiagnostics?
     let detectedCount: Int
     let appliedCount: Int
     let changedPixelCount: Int
@@ -89,12 +124,22 @@ struct CLIDoctorReport: Codable, Sendable {
     let recommendedBatchConcurrency: Int
     let metalAvailable: Bool
     let metalDeviceName: String?
+    let visionSubjectAvailable: Bool
     let lamaCoreMLAvailable: Bool
     let lamaModelPath: String?
     let lamaCandidatePaths: [String]
     let classifierCoreMLAvailable: Bool
     let classifierModelPath: String?
     let classifierCandidatePaths: [String]
+    let classifierANEAudit: ANEDiagnosticsReport?
+    let dustSegANEAvailable: Bool
+    let dustSegModelPath: String?
+    let dustSegCandidatePaths: [String]
+    let dustSegANEAudit: ANEDiagnosticsReport?
+    let sam2Available: Bool
+    let sam2DirectoryPath: String?
+    let sam2CandidateDirectories: [String]
+    let sam2ANEAudit: [String: ANEDiagnosticsReport]?
     let microInpaintCoreMLAvailable: Bool
     let microInpaintModelPath: String?
 }
@@ -110,8 +155,22 @@ func parseProfile(_ raw: String?) -> MaterialProfile? {
     case "metal", "anodizedmetal", "anodized": return .metal
     case "brushedmetal", "brushed": return .brushedMetal
     case "fdmprint", "fdm", "3dprint": return .fdmPrint
+    case "fdmdark", "fdmdarkprint": return .fdmDark
+    case "fdmlight", "fdmlightprint": return .fdmLight
+    case "glassdisplay", "glass", "lcd", "display", "glasslcd": return .glassDisplay
     case "complextexture", "complex", "texture": return .complexTexture
     case "custom": return .custom
+    default: return nil
+    }
+}
+
+func parseDetectorBackend(_ raw: String?) -> DetectorBackend? {
+    guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+    let norm = raw.lowercased().replacingOccurrences(of: "-", with: "").replacingOccurrences(of: "_", with: "")
+    switch norm {
+    case "hybrid": return .hybrid
+    case "classicalphysics", "classical", "physics": return .classicalPhysics
+    case "denseane", "dense", "ane": return .denseANE
     default: return nil
     }
 }
@@ -223,7 +282,7 @@ struct DustGoneCLI {
             case "dump-proposals":
                 try await runDumpProposals(args: rest)
             case "doctor":
-                try runDoctor(args: rest)
+                try await runDoctor(args: rest)
             case "mcp":
                 await MCPServer.run()
             default:
@@ -315,25 +374,81 @@ struct DustGoneCLI {
         } else if parsed.hasFlag("linear-light") {
             settings.linearLightRestoration = true
         }
+        if let rawBackend = parsed.option("backend") ?? parsed.option("detector"),
+           let backend = parseDetectorBackend(rawBackend) {
+            settings.detectorBackend = backend
+        }
+        if parsed.hasFlag("no-auto-subject") {
+            settings.autoIsolateSubject = false
+        } else if parsed.hasFlag("auto-subject") {
+            settings.autoIsolateSubject = true
+        }
+        if parsed.hasFlag("no-auto-zones") {
+            settings.autoDetectMaterialZones = false
+        } else if parsed.hasFlag("auto-zones") {
+            settings.autoDetectMaterialZones = true
+        }
+        if parsed.hasFlag("no-zone-masking") {
+            settings.useZoneMasking = false
+        } else if parsed.hasFlag("zone-masking") {
+            settings.useZoneMasking = true
+        }
+        if parsed.hasFlag("no-light-dust") {
+            settings.dustLightDetection = false
+        } else if parsed.hasFlag("light-dust") {
+            settings.dustLightDetection = true
+        }
+        if parsed.hasFlag("no-dark-dust") {
+            settings.dustDarkDetection = false
+        } else if parsed.hasFlag("dark-dust") {
+            settings.dustDarkDetection = true
+        }
+        if let rawTextProt = parsed.option("text-protection"), let tp = Float(rawTextProt) {
+            settings.textProtectionStrength = min(max(tp, 0.0), 1.0)
+        }
+        if let rawRadius = parsed.option("inpaint-radius"), let rad = Float(rawRadius) {
+            settings.inpaintRadius = min(max(rad, 1.0), 16.0)
+        }
+    }
+
+    private static func prepareZonesIfRequested(on session: RetouchSession, settings: RetouchSettings) async throws {
+        if settings.autoIsolateSubject {
+            _ = try await session.selectSubjectAuto()
+        }
+        if settings.autoDetectMaterialZones {
+            _ = try await session.autoDetectMaterialZones()
+        }
     }
 
     // MARK: - Subcommands
 
     private static func runAnalyze(args: [String]) async throws {
-        let parsed = try parse(args, valueOptions: ["profile", "mode", "halo-strength"])
+        let parsed = try parse(args, valueOptions: ["profile", "mode", "halo-strength", "backend", "detector", "mask-out", "text-protection", "inpaint-radius"])
         guard let inputPath = parsed.positionals.first else {
-            fail("Usage: dustgone analyze <input> [--profile <name>] [--mode <mode>] [--no-ane-cascade] [--json]")
+            fail("Usage: dustgone analyze <input> [--profile <name>] [--mode <mode>] [--backend <hybrid|classicalPhysics|denseANE>] [--auto-subject|--no-auto-subject] [--auto-zones|--no-auto-zones] [--mask-out <path>] [--no-ane-cascade] [--json]")
         }
         let profile = parseProfile(parsed.option("profile")) ?? .mattePlastic
         let mode = parseMode(parsed.option("mode")) ?? .automatic
         let jsonOut = parsed.hasFlag("json")
+        let maskOutPath = parsed.option("mask-out")
+        let dryRun = parsed.hasFlag("dry-run")
         var settings = profile.defaultSettings
         applyV020SettingsFlags(parsed, to: &settings)
 
         let url = URL(fileURLWithPath: inputPath)
         let session = try await RetouchSession.load(url: url, profile: profile, mode: mode, settings: settings)
+        try await prepareZonesIfRequested(on: session, settings: settings)
         let result = try await session.detect(includeProtectionMaps: false)
         let bitDepth = await session.originalBuffer.sourceBitDepth
+        let zones = await session.zones
+        let snap = await session.snapshot()
+
+        if let maskOutPath, !dryRun {
+            let maskOutURL = URL(fileURLWithPath: maskOutPath)
+            try PrecisionImageIO.validateNonDestructive(sourceURL: url, destinationURL: maskOutURL)
+            let mask = await session.currentMergedMask(includeUncertain: parsed.hasFlag("include-uncertain"), maskExpansion: 1)
+            try saveBinaryMaskPNG(mask, to: maskOutURL)
+        }
 
         let summary = CLIAnalyzeSummary(
             inputPath: url.path,
@@ -342,9 +457,15 @@ struct DustGoneCLI {
             sourceBitDepth: bitDepth,
             profile: profile.rawValue,
             mode: mode.rawValue,
+            detectorBackend: (result.diagnostics?.effectiveBackend ?? settings.detectorBackend).rawValue,
             useANECascade: settings.useANECascade,
             haloRefinementStrength: settings.haloRefinementStrength,
             aneCoreMLAvailable: DustPatchClassifier.isCoreMLAvailable(),
+            dustSegANEAvailable: DustSegANEDetector.isModelAvailable(),
+            zoneCount: zones.count,
+            zoneCoverageFraction: snap.zoneCoverageFraction,
+            zones: zones.map { CLIZoneSummary(from: $0) },
+            diagnostics: result.diagnostics,
             candidateCount: result.candidates.count,
             confirmedCount: result.candidates.filter { $0.tier == .confirmed }.count,
             uncertainCount: result.candidates.filter { $0.tier == .uncertain }.count,
@@ -353,13 +474,15 @@ struct DustGoneCLI {
             hairOrLintCount: result.candidates.filter { $0.type == .hairOrLint }.count,
             smudgeCount: result.candidates.filter { $0.type == .smudge }.count,
             totalDetectedPixels: result.allDetectedMask.setPixelCount,
+            maskOutputPath: dryRun ? nil : maskOutPath,
             candidates: result.candidates.map { CLICandidateSummary(from: $0) }
         )
 
         if jsonOut {
             try printJSON(summary)
         } else {
-            print("Analyze: \(url.lastPathComponent) (\(summary.width)x\(summary.height), \(summary.sourceBitDepth)-bit, profile=\(profile.rawValue))")
+            print("Analyze: \(url.lastPathComponent) (\(summary.width)x\(summary.height), \(summary.sourceBitDepth)-bit, profile=\(profile.rawValue), backend=\(summary.detectorBackend))")
+            print("  Zones:      \(summary.zoneCount) (\(String(format: "%.1f%%", summary.zoneCoverageFraction * 100.0)) coverage)")
             print("  Candidates: \(summary.candidateCount) (confirmed=\(summary.confirmedCount), uncertain=\(summary.uncertainCount))")
             print("  Breakdown:  brightDust=\(summary.brightDustCount), darkDust=\(summary.darkDustCount), hairOrLint=\(summary.hairOrLintCount), smudge=\(summary.smudgeCount)")
             print("  Mask area:  \(summary.totalDetectedPixels) px")
@@ -367,9 +490,9 @@ struct DustGoneCLI {
     }
 
     private static func runMask(args: [String]) async throws {
-        let parsed = try parse(args, valueOptions: ["profile", "mode", "out", "expansion", "halo-strength"])
+        let parsed = try parse(args, valueOptions: ["profile", "mode", "out", "mask-out", "expansion", "halo-strength", "backend", "detector", "text-protection", "inpaint-radius"])
         guard let inputPath = parsed.positionals.first else {
-            fail("Usage: dustgone mask <input> [--out <mask.png>] [--profile <name>] [--include-uncertain] [--expansion <px>] [--no-ane-cascade] [--json]")
+            fail("Usage: dustgone mask <input> [--out <mask.png>] [--profile <name>] [--backend <name>] [--include-uncertain] [--expansion <px>] [--no-ane-cascade] [--json]")
         }
         let profile = parseProfile(parsed.option("profile")) ?? .mattePlastic
         let mode = parseMode(parsed.option("mode")) ?? .automatic
@@ -382,7 +505,7 @@ struct DustGoneCLI {
 
         let inputURL = URL(fileURLWithPath: inputPath)
         let outURL: URL
-        if let out = parsed.option("out") {
+        if let out = parsed.option("out") ?? parsed.option("mask-out") {
             outURL = URL(fileURLWithPath: out)
         } else {
             let stem = inputURL.deletingPathExtension().lastPathComponent
@@ -390,6 +513,7 @@ struct DustGoneCLI {
         }
 
         let session = try await RetouchSession.load(url: inputURL, profile: profile, mode: mode, settings: settings)
+        try await prepareZonesIfRequested(on: session, settings: settings)
         let detection = try await session.detect(includeProtectionMaps: false)
         let mask = await session.currentMergedMask(includeUncertain: includeUncertain, maskExpansion: expansion)
 
@@ -405,15 +529,20 @@ struct DustGoneCLI {
                 let dryRun: Bool
                 let width: Int
                 let height: Int
+                let detectorBackend: String
+                let zoneCount: Int
                 let candidateCount: Int
                 let maskPixelCount: Int
             }
+            let zCount = await session.zones.count
             try printJSON(MaskReport(
                 inputPath: inputURL.path,
                 outputPath: dryRun ? nil : outURL.path,
                 dryRun: dryRun,
                 width: mask.width,
                 height: mask.height,
+                detectorBackend: (detection.diagnostics?.effectiveBackend ?? settings.detectorBackend).rawValue,
+                zoneCount: zCount,
                 candidateCount: detection.candidates.count,
                 maskPixelCount: mask.setPixelCount
             ))
@@ -423,9 +552,9 @@ struct DustGoneCLI {
     }
 
     private static func runClean(args: [String]) async throws {
-        let parsed = try parse(args, valueOptions: ["profile", "mode", "algorithm", "out", "format", "intensity", "bit-depth", "halo-strength"])
+        let parsed = try parse(args, valueOptions: ["profile", "mode", "algorithm", "out", "mask-out", "format", "intensity", "bit-depth", "halo-strength", "backend", "detector", "text-protection", "inpaint-radius"])
         guard let inputPath = parsed.positionals.first else {
-            fail("Usage: dustgone clean <input> [--out <output>] [--profile <name>] [--mode <mode>] [--algorithm <alg>] [--allow-ml] [--allow-micro-inpaint] [--no-ane-cascade] [--no-halo-refinement] [--no-linear-light] [--format <fmt>] [--dry-run] [--json]")
+            fail("Usage: dustgone clean <input> [--out <output>] [--mask-out <mask.png>] [--profile <name>] [--mode <mode>] [--backend <hybrid|classicalPhysics|denseANE>] [--algorithm <alg>] [--auto-subject|--no-auto-subject] [--auto-zones|--no-auto-zones] [--allow-ml] [--allow-micro-inpaint] [--no-ane-cascade] [--no-halo-refinement] [--no-linear-light] [--format <fmt>] [--dry-run] [--json]")
         }
         let inputURL = URL(fileURLWithPath: inputPath)
         let profile = parseProfile(parsed.option("profile")) ?? .mattePlastic
@@ -441,11 +570,13 @@ struct DustGoneCLI {
         let requestedFormat = parseImageFormat(parsed.option("format"))
         let outURL = parsed.option("out").map { URL(fileURLWithPath: $0) }
             ?? defaultNonDestructiveOutputURL(for: inputURL, format: requestedFormat)
+        let maskOutPath = parsed.option("mask-out")
         let exportFormat = requestedFormat ?? inferImageFormat(for: outURL)
         var settings = profile.defaultSettings
         applyV020SettingsFlags(parsed, to: &settings)
 
         let session = try await RetouchSession.load(url: inputURL, profile: profile, mode: mode, settings: settings)
+        try await prepareZonesIfRequested(on: session, settings: settings)
         let detection = try await session.detect(includeProtectionMaps: false)
         if includeUncertain {
             await session.approveAllUncertain()
@@ -459,6 +590,11 @@ struct DustGoneCLI {
         let restoration = try await session.restore(options: options)
         if !dryRun {
             try await session.export(to: outURL, format: exportFormat, bitDepth: bitDepth)
+            if let maskOutPath {
+                let maskOutURL = URL(fileURLWithPath: maskOutPath)
+                try PrecisionImageIO.validateNonDestructive(sourceURL: inputURL, destinationURL: maskOutURL)
+                try saveBinaryMaskPNG(restoration.changedMask, to: maskOutURL)
+            }
         }
         if restoration.usedLaMa {
             await LaMaInpainter.shared.unload()
@@ -468,18 +604,26 @@ struct DustGoneCLI {
         }
 
         let buf = await session.workingBuffer
+        let zones = await session.zones
+        let snap = await session.snapshot()
         let summary = CLICleanSummary(
             inputPath: inputURL.path,
             outputPath: dryRun ? nil : outURL.path,
+            maskOutputPath: dryRun ? nil : maskOutPath,
             dryRun: dryRun,
             width: buf.width,
             height: buf.height,
             sourceBitDepth: buf.sourceBitDepth,
             profile: profile.rawValue,
             mode: mode.rawValue,
+            detectorBackend: (detection.diagnostics?.effectiveBackend ?? settings.detectorBackend).rawValue,
             useANECascade: settings.useANECascade,
             haloRefinementStrength: settings.haloRefinementStrength,
             linearLightRestoration: settings.linearLightRestoration,
+            zoneCount: zones.count,
+            zoneCoverageFraction: snap.zoneCoverageFraction,
+            zones: zones.map { CLIZoneSummary(from: $0) },
+            diagnostics: detection.diagnostics,
             detectedCount: detection.candidates.count,
             appliedCount: restoration.appliedDefectCount,
             changedPixelCount: restoration.changedMask.setPixelCount,
@@ -491,15 +635,15 @@ struct DustGoneCLI {
         if jsonOut {
             try printJSON(summary)
         } else {
-            print("Cleaned \(inputURL.lastPathComponent): \(summary.appliedCount)/\(summary.detectedCount) defects (\(summary.changedPixelCount) px) in \(String(format: "%.2f", summary.elapsedSeconds))s\(summary.usedLaMa ? " [LaMa]" : "")")
+            print("Cleaned \(inputURL.lastPathComponent): \(summary.appliedCount)/\(summary.detectedCount) defects (\(summary.changedPixelCount) px) in \(String(format: "%.2f", summary.elapsedSeconds))s [\(summary.detectorBackend)]\(summary.usedLaMa ? " [LaMa]" : "")")
             print("  Output: \(dryRun ? "(dry-run)" : outURL.path)")
         }
     }
 
     private static func runBatch(args: [String]) async throws {
-        let parsed = try parse(args, valueOptions: ["profile", "mode", "algorithm", "out-dir", "format", "concurrency", "halo-strength"])
+        let parsed = try parse(args, valueOptions: ["profile", "mode", "algorithm", "out-dir", "format", "concurrency", "halo-strength", "backend", "detector", "text-protection", "inpaint-radius"])
         guard !parsed.positionals.isEmpty else {
-            fail("Usage: dustgone batch <dir-or-files...> [--out-dir <dir>] [--profile <name>] [--mode <mode>] [--algorithm <alg>] [--allow-ml] [--allow-micro-inpaint] [--no-ane-cascade] [--no-halo-refinement] [--no-linear-light] [--concurrency <n>] [--dry-run] [--json]")
+            fail("Usage: dustgone batch <dir-or-files...> [--out-dir <dir>] [--profile <name>] [--mode <mode>] [--backend <name>] [--algorithm <alg>] [--auto-subject|--no-auto-subject] [--auto-zones|--no-auto-zones] [--allow-ml] [--allow-micro-inpaint] [--no-ane-cascade] [--no-halo-refinement] [--no-linear-light] [--concurrency <n>] [--dry-run] [--json]")
         }
 
         let fm = FileManager.default
@@ -545,6 +689,7 @@ struct DustGoneCLI {
             for url in inputURLs {
                 let start = CFAbsoluteTimeGetCurrent()
                 let session = try await RetouchSession.load(url: url, profile: profile, mode: mode, settings: settings)
+                try await prepareZonesIfRequested(on: session, settings: settings)
                 let det = try await session.detect(includeProtectionMaps: false)
                 let stem = url.deletingPathExtension().lastPathComponent
                 let outFile = outDir.appendingPathComponent("\(stem)_cleaned.\(format.fileExtension)")
@@ -582,19 +727,35 @@ struct DustGoneCLI {
             return BatchItemSpec(inputURL: url, outputURL: outFile, format: format)
         }
 
-        let manager = BatchQueueManager()
-        let summary = await manager.processBatch(
-            items: specs,
-            profile: profile,
-            mode: mode,
-            settings: settings,
-            restorationOptions: RestorationOptions(
-                allowML: allowML,
-                allowMicroInpaint: allowMicroInpaint,
-                algorithmOverride: algorithm
-            ),
-            requestedMaxConcurrency: concurrency
-        )
+        let summary: BatchSummary
+        if !settings.autoIsolateSubject && !settings.autoDetectMaterialZones {
+            let manager = BatchQueueManager()
+            summary = await manager.processBatch(
+                items: specs,
+                profile: profile,
+                mode: mode,
+                settings: settings,
+                restorationOptions: RestorationOptions(
+                    allowML: allowML,
+                    allowMicroInpaint: allowMicroInpaint,
+                    algorithmOverride: algorithm
+                ),
+                requestedMaxConcurrency: concurrency
+            )
+        } else {
+            summary = await runZoneAwareBatch(
+                specs: specs,
+                profile: profile,
+                mode: mode,
+                settings: settings,
+                restorationOptions: RestorationOptions(
+                    allowML: allowML,
+                    allowMicroInpaint: allowMicroInpaint,
+                    algorithmOverride: algorithm
+                ),
+                requestedMaxConcurrency: concurrency
+            )
+        }
 
         if jsonOut {
             try printJSON(summary)
@@ -602,6 +763,89 @@ struct DustGoneCLI {
             let peakMB = Double(summary.peakFootprintBytes) / (1024.0 * 1024.0)
             print("Batch complete: \(summary.completedCount)/\(summary.totalCount) succeeded, \(summary.failedCount) failed in \(String(format: "%.2f", summary.elapsedSeconds))s (peak footprint \(String(format: "%.1f", peakMB)) MB)")
         }
+    }
+
+    private static func runZoneAwareBatch(
+        specs: [BatchItemSpec],
+        profile: MaterialProfile,
+        mode: ProcessingMode,
+        settings: RetouchSettings,
+        restorationOptions: RestorationOptions,
+        requestedMaxConcurrency: Int?
+    ) async -> BatchSummary {
+        let batchStart = CFAbsoluteTimeGetCurrent()
+        var resultsByID: [UUID: BatchItemResult] = [:]
+        var peakFootprint = ResourceGovernor.currentFootprintBytes()
+        var completed = 0
+        var failed = 0
+        var nextIndex = 0
+        var active = 0
+
+        await withTaskGroup(of: (UUID, BatchItemResult).self) { group in
+            func launchMore() {
+                let limit = ResourceGovernor.shared.recommendedBatchConcurrency(requestedMax: requestedMaxConcurrency)
+                while active < limit && nextIndex < specs.count {
+                    let spec = specs[nextIndex]
+                    nextIndex += 1
+                    active += 1
+                    group.addTask {
+                        let t0 = CFAbsoluteTimeGetCurrent()
+                        do {
+                            let session = try await RetouchSession.load(url: spec.inputURL, profile: profile, mode: mode, settings: settings)
+                            try await prepareZonesIfRequested(on: session, settings: settings)
+                            let det = try await session.detect(includeProtectionMaps: false)
+                            let rest = try await session.restore(options: restorationOptions)
+                            try await session.export(to: spec.outputURL, format: spec.format, bitDepth: spec.bitDepth)
+                            return (spec.id, BatchItemResult(
+                                id: spec.id,
+                                inputPath: spec.inputURL.path,
+                                outputPath: spec.outputURL.path,
+                                status: .completed,
+                                detectedCount: det.candidates.count,
+                                appliedCount: rest.appliedDefectCount,
+                                usedLaMa: rest.usedLaMa,
+                                elapsedSeconds: CFAbsoluteTimeGetCurrent() - t0
+                            ))
+                        } catch {
+                            return (spec.id, BatchItemResult(
+                                id: spec.id,
+                                inputPath: spec.inputURL.path,
+                                outputPath: spec.outputURL.path,
+                                status: .failed,
+                                detectedCount: 0,
+                                appliedCount: 0,
+                                usedLaMa: false,
+                                elapsedSeconds: CFAbsoluteTimeGetCurrent() - t0,
+                                errorMessage: error.localizedDescription
+                            ))
+                        }
+                    }
+                }
+            }
+
+            launchMore()
+            while let (id, res) = await group.next() {
+                active -= 1
+                resultsByID[id] = res
+                if res.status == .completed { completed += 1 } else { failed += 1 }
+                let fp = ResourceGovernor.currentFootprintBytes()
+                if fp > peakFootprint { peakFootprint = fp }
+                launchMore()
+            }
+        }
+        await LaMaInpainter.shared.unload()
+        if restorationOptions.allowMicroInpaint {
+            await MicroInpaintInpainter.shared.unload()
+        }
+        return BatchSummary(
+            totalCount: specs.count,
+            completedCount: completed,
+            failedCount: failed,
+            cancelledCount: 0,
+            elapsedSeconds: CFAbsoluteTimeGetCurrent() - batchStart,
+            peakFootprintBytes: peakFootprint,
+            items: specs.compactMap { resultsByID[$0.id] }
+        )
     }
 
     private static func runProfiles(args: [String]) throws {
@@ -1350,13 +1594,36 @@ struct DustGoneCLI {
         }
     }
 
-    private static func runDoctor(args: [String]) throws {
+    private static func inspectANEAudit(modelURL: URL?) async -> ANEDiagnosticsReport? {
+        guard let url = modelURL else { return nil }
+        do {
+            let compiledURL: URL
+            if url.pathExtension == "mlpackage" || url.pathExtension == "mlmodel" {
+                compiledURL = try await MLModel.compileModel(at: url)
+            } else {
+                compiledURL = url
+            }
+            return try await ANEDiagnostics.inspect(modelURL: compiledURL, computeUnits: .all)
+        } catch {
+            return nil
+        }
+    }
+
+    private static func runDoctor(args: [String]) async throws {
         let parsed = try parse(args, valueOptions: [])
         let snap = ResourceGovernor.shared.snapshot()
         let metalDev = MTLCreateSystemDefaultDevice()
         let lamaURL = LaMaInpainter.resolveModelURL()
         let clsURL = DustPatchClassifier.resolveModelURL()
+        let dustSegURL = DustSegANEDetector.resolveModelURL()
+        let sam2Dir = SAM2ZoneSegmenter.resolveModelDirectory()
         let microURL = MicroInpaintInpainter.resolveModelURL()
+
+        let clsAudit = await inspectANEAudit(modelURL: clsURL)
+        let dustSegAudit = await inspectANEAudit(modelURL: dustSegURL)
+        let sam2Audit = SAM2ZoneSegmenter.isAvailable() ? (try? await SAM2ZoneSegmenter.diagnoseANE()) : nil
+        let visionAvailable = ((try? VNGenerateForegroundInstanceMaskRequest().supportedComputeStageDevices.isEmpty) == false)
+
         let report = CLIDoctorReport(
             osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
             activeProcessorCount: snap.activeProcessorCount,
@@ -1366,12 +1633,22 @@ struct DustGoneCLI {
             recommendedBatchConcurrency: snap.recommendedConcurrency,
             metalAvailable: metalDev != nil,
             metalDeviceName: metalDev?.name,
+            visionSubjectAvailable: visionAvailable,
             lamaCoreMLAvailable: lamaURL != nil,
             lamaModelPath: lamaURL?.path,
             lamaCandidatePaths: LaMaInpainter.candidateModelURLs().map { $0.path },
             classifierCoreMLAvailable: clsURL != nil,
             classifierModelPath: clsURL?.path,
             classifierCandidatePaths: DustPatchClassifier.candidateModelURLs().map { $0.path },
+            classifierANEAudit: clsAudit,
+            dustSegANEAvailable: dustSegURL != nil,
+            dustSegModelPath: dustSegURL?.path,
+            dustSegCandidatePaths: DustSegANEDetector.candidateModelURLs().map { $0.path },
+            dustSegANEAudit: dustSegAudit,
+            sam2Available: sam2Dir != nil,
+            sam2DirectoryPath: sam2Dir?.path,
+            sam2CandidateDirectories: SAM2ZoneSegmenter.candidateModelDirectories().map { $0.path },
+            sam2ANEAudit: sam2Audit,
             microInpaintCoreMLAvailable: microURL != nil,
             microInpaintModelPath: microURL?.path
         )
@@ -1384,7 +1661,31 @@ struct DustGoneCLI {
             print("  CPU / RAM:         \(report.activeProcessorCount) cores, \(String(format: "%.1f", report.physicalMemoryGB)) GB RAM")
             print("  Footprint:         \(String(format: "%.1f", report.physFootprintMB)) MB (thermal: \(report.thermalState), recommended batch concurrency: \(report.recommendedBatchConcurrency))")
             print("  Metal GPU:         \(report.metalAvailable ? (report.metalDeviceName ?? "available") : "unavailable")")
-            print("  DustClassifierANE: \(report.classifierCoreMLAvailable ? (report.classifierModelPath ?? "available") : "not found (pure-Swift fallback)")")
+            print("  Vision ANE:        \(report.visionSubjectAvailable ? "available (VNGenerateForegroundInstanceMaskRequest)" : "unavailable")")
+            if let segPath = report.dustSegModelPath {
+                let auditStr = dustSegAudit.map { " [\($0.summaryDescription)]" } ?? ""
+                print("  DustSegANE:        \(segPath)\(auditStr)")
+            } else {
+                print("  DustSegANE:        not found (fallback to classicalPhysics)")
+            }
+            if let clsPath = report.classifierModelPath {
+                let auditStr = clsAudit.map { " [\($0.summaryDescription)]" } ?? ""
+                print("  DustClassifierANE: \(clsPath)\(auditStr)")
+            } else {
+                print("  DustClassifierANE: not found (pure-Swift fallback)")
+            }
+            if let samPath = report.sam2DirectoryPath {
+                if let sam2Audit {
+                    let summary = sam2Audit.keys.sorted().compactMap { key in
+                        sam2Audit[key].map { "\(key)=\(String(format: "%.1f%%", $0.aneFraction * 100))(\($0.anePreferredOps)/\($0.totalOps))" }
+                    }.joined(separator: ", ")
+                    print("  SAM2_1Tiny:        \(samPath) [\(summary)]")
+                } else {
+                    print("  SAM2_1Tiny:        \(samPath)")
+                }
+            } else {
+                print("  SAM2_1Tiny:        not installed (optional)")
+            }
             print("  MicroInpaint:      \(report.microInpaintCoreMLAvailable ? (report.microInpaintModelPath ?? "available") : "not installed (optional)")")
             print("  LaMa CoreML:       \(report.lamaCoreMLAvailable ? (report.lamaModelPath ?? "available") : "not installed (optional)")")
         }
@@ -1468,9 +1769,18 @@ struct DustGoneCLI {
           mcp                        Run stdio JSON-RPC 2.0 MCP server
 
         COMMON OPTIONS:
-          --profile <name>           mattePlastic, glossyPlastic, metal, brushedMetal, fdmPrint, complexTexture, custom
+          --profile <name>           mattePlastic, glossyPlastic, metal, brushedMetal, fdmPrint, fdmDark, fdmLight, glassDisplay, complexTexture, custom
           --mode <mode>              automatic, semiAutomatic, manual
+          --backend <name>           hybrid, classicalPhysics, denseANE (alias: --detector)
           --algorithm <alg>          adaptive, harmonic, directional, telea, navierStokes, patchTexture, lamaCoreML
+          --auto-subject             Isolate primary subject via Vision ANE (default)
+          --no-auto-subject          Disable automatic subject isolation
+          --auto-zones               Classify FDM/Plastic/Glass & Display Digits zones (default)
+          --no-auto-zones            Disable automatic material zone splitting
+          --light-dust / --no-light-dust   Toggle bright dust detection
+          --dark-dust / --no-dark-dust     Toggle dark dust detection
+          --text-protection <0..1>   Text & digit protection strength (default varies by profile)
+          --mask-out <path>          Write binary defect mask PNG to <path>
           --allow-ml                 Enable optional CoreML LaMaFP32 when installed
           --allow-micro-inpaint      Enable optional CoreML MicroInpaintFP32 for macro-texture regions
           --no-ane-cascade           Disable Stage 2 ANE cascade (v0.1.0-style Stage 1 detection)

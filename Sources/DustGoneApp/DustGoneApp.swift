@@ -192,6 +192,22 @@ struct DustGoneSwiftUIApp: App {
 
                 Divider()
 
+                Button(L("zones.select_subject")) {
+                    viewModel.selectSubjectAuto()
+                }
+                .disabled(viewModel.session == nil || viewModel.isBusy)
+
+                Button(L("zones.auto_material")) {
+                    viewModel.autoDetectMaterialZones()
+                }
+                .disabled(viewModel.session == nil || viewModel.isBusy)
+
+                Button(L("zones.show_overlay")) {
+                    viewModel.showZoneOverlay.toggle()
+                }
+
+                Divider()
+
                 Button(L("menu.brush_smaller")) {
                     viewModel.adjustBrushRadius(delta: -2.0)
                 }

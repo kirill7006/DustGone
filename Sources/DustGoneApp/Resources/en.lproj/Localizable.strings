@@ -38,11 +38,18 @@
 
 /* Tools */
 "tool.pan" = "Pan / Inspect";
+"tool.auto_mask_brush" = "Auto Mask Brush";
+"tool.protect_brush" = "Protect Brush";
+"tool.sam2_click" = "SAM 2 Click Select";
+"tool.sam2_not_installed_tip" = "SAM 2 Click Select (S) — Install optional SAM 2.1 Tiny via scripts/install_v3_models.sh";
 "tool.brush" = "Mask Brush";
 "tool.eraser" = "Mask Eraser";
 "tool.spot_heal" = "Spot Heal";
 "tool.hair_trace" = "Hair Trace";
 "tool.brush_size" = "Brush Size";
+"tool.auto_brush_size" = "Auto Brush Size";
+"tool.edge_sensitivity" = "Edge Sensitivity";
+"tool.brush_subtract" = "Subtract Mode (⌥)";
 
 /* View Modes */
 "view.result" = "Result";
@@ -69,8 +76,51 @@
 "profile.metal" = "Anodized / Smooth Metal";
 "profile.brushedMetal" = "Brushed Metal";
 "profile.fdmPrint" = "FDM 3D Print";
+"profile.fdmDark" = "FDM Dark";
+"profile.fdmLight" = "FDM Light";
+"profile.glassDisplay" = "Glass / LCD Display";
 "profile.complexTexture" = "Complex Texture";
 "profile.custom" = "Custom";
+
+/* Detector Backends */
+"backend.label" = "Detector Backend";
+"backend.hybrid" = "Hybrid (Recommended)";
+"backend.classicalPhysics" = "Classical Physics (16-bit)";
+"backend.denseANE" = "Dense ANE Segmentation";
+
+/* Zones & Masks */
+"zones.section" = "Zones & Masks";
+"zones.select_subject" = "Select Subject";
+"zones.auto_material" = "Auto Zones";
+"zones.use_masking" = "Zone Masking";
+"zones.show_overlay" = "Show Overlay";
+"zones.clear_all" = "Clear All";
+"zones.empty" = "No zones yet. Use Select Subject, Auto Zones, or Auto Brush (A) to isolate your product.";
+"zones.coverage_badge" = "%.1f%% of frame";
+"zones.coverage_full" = "100% of frame";
+"zones.material_inherit" = "Global Profile";
+"zones.invert" = "Invert Zone";
+"zones.toggle_enable" = "Toggle Zone";
+"zones.delete" = "Delete Zone";
+"zones.kind.subjectAuto" = "Subject (Vision ANE)";
+"zones.kind.autoBrush" = "Auto Brush";
+"zones.kind.manualZone" = "Manual / SAM 2 Zone";
+"zones.kind.materialFDM" = "FDM Surface";
+"zones.kind.materialPlastic" = "Plastic Surface";
+"zones.kind.materialGlass" = "Glass / Display";
+"zones.kind.protect" = "Protect Mask";
+
+/* Live ANE Telemetry */
+"ane.pill.active" = "ANE %.1f%%";
+"ane.pill.fallback" = "ANE Fallback";
+"ane.popover.title" = "Apple Neural Engine Telemetry";
+"ane.popover.dustseg" = "DustSegANE Segmentation";
+"ane.popover.classifier" = "DustClassifierANE";
+"ane.popover.vision" = "Vision Subject Isolator";
+"ane.popover.sam2" = "SAM 2.1 Tiny Encoder";
+"ane.popover.ready" = "ANE Ready";
+"ane.popover.optional_missing" = "Optional (Not Installed)";
+"ane.popover.refresh" = "Refresh MLComputePlan";
 
 /* Inspector Sections */
 "inspector.title" = "Retouch Inspector";
@@ -98,6 +148,8 @@
 "control.ridge_suppression" = "Texture Protection";
 "control.specular_protection" = "Specular Protection";
 "control.edge_protection" = "Edge & Text Protection";
+"control.text_protection" = "Text & Digit Protection";
+"control.inpaint_radius" = "Inpaint Radius";
 "control.hair_sensitivity" = "Hair Sensitivity";
 "control.smudge_sensitivity" = "Smudge Sensitivity";
 "control.mask_expansion" = "Mask Expansion";
@@ -168,6 +220,14 @@
 "status.exporting" = "Exporting non-destructively…";
 "status.cancelled" = "Cancelled";
 "status.done" = "Cleaned %d defects";
+"status.isolating_subject" = "Isolating subject via Vision ANE…";
+"status.subject_selected" = "Subject isolated (%d%% of frame)";
+"status.subject_not_found" = "No distinct foreground subject detected";
+"status.detecting_zones" = "Classifying FDM / Plastic / Glass zones…";
+"status.zones_detected" = "Detected %d material/protect zones";
+"status.sam2_not_installed" = "SAM 2.1 Tiny not installed (run scripts/install_v3_models.sh)";
+"status.sam2_segmenting" = "Segmenting object with SAM 2.1 Tiny…";
+"status.sam2_done" = "Added SAM 2.1 zone";
 "error.title" = "Operation Failed";
 
 /* Batch Sheet */

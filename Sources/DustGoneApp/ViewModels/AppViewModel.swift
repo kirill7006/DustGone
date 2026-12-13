@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import CoreML
 import DustGoneCore
 import Foundation
 import ImageIO
@@ -8,6 +9,9 @@ import UniformTypeIdentifiers
 
 public enum WorkspaceTool: String, CaseIterable, Identifiable, Sendable {
     case panInspect
+    case autoMaskBrush
+    case protectBrush
+    case sam2Click
     case maskBrush
     case maskEraser
     case spotHeal
@@ -18,6 +22,9 @@ public enum WorkspaceTool: String, CaseIterable, Identifiable, Sendable {
     public var systemImage: String {
         switch self {
         case .panInspect: return "hand.raised"
+        case .autoMaskBrush: return "lasso"
+        case .protectBrush: return "shield.lefthalf.filled"
+        case .sam2Click: return "scope"
         case .maskBrush: return "paintbrush.pointed"
         case .maskEraser: return "eraser"
         case .spotHeal: return "wand.and.stars"
@@ -25,10 +32,22 @@ public enum WorkspaceTool: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    public var isZoneTool: Bool {
+        switch self {
+        case .autoMaskBrush, .protectBrush, .sam2Click:
+            return true
+        default:
+            return false
+        }
+    }
+
     @MainActor
     public var localizedTitle: String {
         switch self {
         case .panInspect: return L("tool.pan")
+        case .autoMaskBrush: return L("tool.auto_mask_brush")
+        case .protectBrush: return L("tool.protect_brush")
+        case .sam2Click: return L("tool.sam2_click")
         case .maskBrush: return L("tool.brush")
         case .maskEraser: return L("tool.eraser")
         case .spotHeal: return L("tool.spot_heal")
@@ -39,11 +58,45 @@ public enum WorkspaceTool: String, CaseIterable, Identifiable, Sendable {
     public var shortcutHint: String {
         switch self {
         case .panInspect: return "V"
+        case .autoMaskBrush: return "A"
+        case .protectBrush: return "P"
+        case .sam2Click: return "S"
         case .maskBrush: return "B"
         case .maskEraser: return "E"
         case .spotHeal: return "J"
         case .hairTrace: return "L"
         }
+    }
+}
+
+public struct ANETelemetrySummary: Equatable, Sendable {
+    public var dustSegReport: ANEDiagnosticsReport?
+    public var sam2EncoderReport: ANEDiagnosticsReport?
+    public var classifierReport: ANEDiagnosticsReport?
+    public var isInspecting: Bool = false
+    public var lastDenseANEElapsedMs: Double?
+    public var lastEffectiveBackend: DetectorBackend?
+    public var lastANEModelStatus: String?
+    public var lastError: String?
+
+    public init(
+        dustSegReport: ANEDiagnosticsReport? = nil,
+        sam2EncoderReport: ANEDiagnosticsReport? = nil,
+        classifierReport: ANEDiagnosticsReport? = nil,
+        isInspecting: Bool = false,
+        lastDenseANEElapsedMs: Double? = nil,
+        lastEffectiveBackend: DetectorBackend? = nil,
+        lastANEModelStatus: String? = nil,
+        lastError: String? = nil
+    ) {
+        self.dustSegReport = dustSegReport
+        self.sam2EncoderReport = sam2EncoderReport
+        self.classifierReport = classifierReport
+        self.isInspecting = isInspecting
+        self.lastDenseANEElapsedMs = lastDenseANEElapsedMs
+        self.lastEffectiveBackend = lastEffectiveBackend
+        self.lastANEModelStatus = lastANEModelStatus
+        self.lastError = lastError
     }
 }
 
@@ -213,6 +266,7 @@ public final class AppViewModel {
     // MARK: - Session & Preview State
     public private(set) var session: RetouchSession?
     public private(set) var snapshot: SessionSnapshot?
+    public private(set) var zones: [RetouchZone] = []
     public private(set) var candidates: [DefectCandidate] = []
     public private(set) var mergedMask: BitMask?
     public private(set) var uncertainMask: BitMask?
@@ -221,6 +275,7 @@ public final class AppViewModel {
     public private(set) var previewResultCGImage: CGImage?
     public private(set) var previewOriginalCGImage: CGImage?
     public private(set) var lastElapsedSeconds: Double = 0.0
+    public private(set) var lastDetectionDiagnostics: DetectionDiagnostics?
     public private(set) var imageColorSpaceDescription: String = ""
 
     // MARK: - Processing Configuration
@@ -234,18 +289,26 @@ public final class AppViewModel {
     public var detectHairs: Bool = true
     public var detectSmudges: Bool = true
 
-    // Restoration Options
+    // Restoration Options & Hardware Availability
     public var maskExpansion: Int = 1
     public var restorationIntensity: Float = 1.0
     public var allowML: Bool = false
     public var isCoreMLAvailable: Bool = LaMaInpainter.isModelAvailable()
     public var isClassifierCoreMLAvailable: Bool = DustPatchClassifier.isCoreMLAvailable()
+    public private(set) var isDustSegANEAvailable: Bool = DustSegANEDetector.isModelAvailable()
+    public private(set) var isSAM2Available: Bool = SAM2ZoneSegmenter.isAvailable()
+    public private(set) var aneTelemetry: ANETelemetrySummary = ANETelemetrySummary()
 
-    // MARK: - Tool & Canvas State
+    // MARK: - Tool, Zone & Canvas State
     public var activeTool: WorkspaceTool = .panInspect
     public var viewMode: CanvasViewMode = .result
     public var splitPosition: Double = 0.5
     public var brushRadius: Float = 8.0
+    public var autoBrushRadius: Float = 24.0
+    public var autoBrushEdgeSensitivity: Float = 0.65
+    public var autoBrushSubtractMode: Bool = false
+    public var showZoneOverlay: Bool = true
+    public var selectedZoneID: UUID?
     public var zoomMode: ZoomMode = .fit
     public var effectiveZoom: CGFloat = 1.0
     public var fitZoom: CGFloat = 1.0
@@ -292,6 +355,11 @@ public final class AppViewModel {
         self.statusMessage = L("status.ready")
         self.isCoreMLAvailable = LaMaInpainter.isModelAvailable()
         self.isClassifierCoreMLAvailable = DustPatchClassifier.isCoreMLAvailable()
+        self.isDustSegANEAvailable = DustSegANEDetector.isModelAvailable()
+        self.isSAM2Available = SAM2ZoneSegmenter.isAvailable()
+        Task { [weak self] in
+            await self?.refreshANETelemetry()
+        }
     }
 
     // MARK: - Computed Properties
@@ -299,6 +367,14 @@ public final class AppViewModel {
     public var activeItem: GalleryItem? {
         guard let activeItemID else { return nil }
         return galleryItems.first(where: { $0.id == activeItemID })
+    }
+
+    public var zoneCoverageFraction: Float {
+        snapshot?.zoneCoverageFraction ?? 1.0
+    }
+
+    public var hasEnabledSubjectZone: Bool {
+        zones.contains { $0.enabled && $0.kind == .subjectAuto }
     }
 
     public var uncertainCandidates: [DefectCandidate] {
@@ -420,6 +496,9 @@ public final class AppViewModel {
         activeItemID = nil
         session = nil
         snapshot = nil
+        zones = []
+        selectedZoneID = nil
+        lastDetectionDiagnostics = nil
         candidates = []
         mergedMask = nil
         uncertainMask = nil
@@ -661,21 +740,31 @@ public final class AppViewModel {
             let maxDim = await Self.previewDimension(for: session)
             let resPreview = try await session.renderPreview(maxDimension: maxDim, showOriginal: false)
             let snap = await session.snapshot()
+            let currentZones = await session.zones
             let allCandidates = await session.candidates
             let maskExp = maskExpansion
             let merged = await session.currentMergedMask(includeUncertain: false, maskExpansion: maskExp)
             let bMask = await session.manualBrushMask
             let eMask = await session.manualEraserMask
-            let uMask = await session.lastDetectionResult?.uncertainMask
+            let detResult = await session.lastDetectionResult
+            let uMask = detResult?.uncertainMask
+            let diag = detResult?.diagnostics
 
             guard sessionGeneration == generation else { return }
             self.previewResultCGImage = resPreview
             self.snapshot = snap
+            self.zones = currentZones
             self.candidates = allCandidates
             self.mergedMask = merged
             self.manualBrushMask = bMask
             self.manualEraserMask = eMask
             self.uncertainMask = uMask
+            self.lastDetectionDiagnostics = diag
+            if let diag {
+                self.aneTelemetry.lastEffectiveBackend = diag.effectiveBackend
+                self.aneTelemetry.lastANEModelStatus = diag.aneModelStatus
+                self.aneTelemetry.lastDenseANEElapsedMs = diag.stageTimingsMs["aneSegmentation"] ?? diag.stageTimingsMs["aneInference"]
+            }
         } catch {
             if sessionGeneration == generation {
                 lastErrorMessage = error.localizedDescription
@@ -698,7 +787,14 @@ public final class AppViewModel {
         guard profile != newProfile else { return }
         profile = newProfile
         if newProfile != .custom {
-            settings = newProfile.defaultSettings
+            let preservedBackend = settings.detectorBackend
+            let preservedZoneMasking = settings.useZoneMasking
+            var next = newProfile.defaultSettings
+            next.detectorBackend = preservedBackend
+            next.useZoneMasking = preservedZoneMasking
+            settings = next
+            detectBrightDust = next.dustLightDetection
+            detectDarkDust = next.dustDarkDetection
         }
         scheduleSettingsReapply(redetect: true, immediate: true)
     }
@@ -708,10 +804,8 @@ public final class AppViewModel {
         mutate(&copy)
         if copy != settings {
             settings = copy
-            if profile != .custom && redetect {
-                // Keep profile selected unless user explicitly switches, or mark custom?
-                // Keeping selected profile lets user tweak sensitivity smoothly while preserving label.
-            }
+            detectBrightDust = copy.dustLightDetection
+            detectDarkDust = copy.dustDarkDetection
             scheduleSettingsReapply(redetect: redetect, immediate: false)
         }
     }
@@ -722,11 +816,64 @@ public final class AppViewModel {
         hairs: Bool? = nil,
         smudges: Bool? = nil
     ) {
-        if let brightDust { detectBrightDust = brightDust }
-        if let darkDust { detectDarkDust = darkDust }
+        var needsRedetect = false
+        if let brightDust {
+            detectBrightDust = brightDust
+            if settings.dustLightDetection != brightDust {
+                settings.dustLightDetection = brightDust
+                needsRedetect = true
+            }
+        }
+        if let darkDust {
+            detectDarkDust = darkDust
+            if settings.dustDarkDetection != darkDust {
+                settings.dustDarkDetection = darkDust
+                needsRedetect = true
+            }
+        }
         if let hairs { detectHairs = hairs }
         if let smudges { detectSmudges = smudges }
-        scheduleSettingsReapply(redetect: false, immediate: true)
+        scheduleSettingsReapply(redetect: needsRedetect, immediate: true)
+    }
+
+    public func setDetectorBackend(_ backend: DetectorBackend, immediate: Bool = true) {
+        guard settings.detectorBackend != backend else { return }
+        settings.detectorBackend = backend
+        scheduleSettingsReapply(redetect: true, immediate: immediate)
+    }
+
+    public func setUseZoneMasking(_ enabled: Bool, immediate: Bool = true) {
+        guard settings.useZoneMasking != enabled else { return }
+        settings.useZoneMasking = enabled
+        scheduleSettingsReapply(redetect: true, immediate: immediate)
+    }
+
+    public func setDustLightDetection(_ enabled: Bool, immediate: Bool = true) {
+        detectBrightDust = enabled
+        guard settings.dustLightDetection != enabled else { return }
+        settings.dustLightDetection = enabled
+        scheduleSettingsReapply(redetect: true, immediate: immediate)
+    }
+
+    public func setDustDarkDetection(_ enabled: Bool, immediate: Bool = true) {
+        detectDarkDust = enabled
+        guard settings.dustDarkDetection != enabled else { return }
+        settings.dustDarkDetection = enabled
+        scheduleSettingsReapply(redetect: true, immediate: immediate)
+    }
+
+    public func setTextProtectionStrength(_ value: Float, immediate: Bool = false) {
+        let clamped = min(max(value, 0.0), 1.0)
+        guard abs(settings.textProtectionStrength - clamped) > 0.001 else { return }
+        settings.textProtectionStrength = clamped
+        scheduleSettingsReapply(redetect: true, immediate: immediate)
+    }
+
+    public func setInpaintRadius(_ value: Float, immediate: Bool = false) {
+        let clamped = min(max(value, 1.0), 16.0)
+        guard abs(settings.inpaintRadius - clamped) > 0.01 else { return }
+        settings.inpaintRadius = clamped
+        scheduleSettingsReapply(redetect: false, immediate: immediate)
     }
 
     public func setMaskExpansion(_ value: Int) {
@@ -884,6 +1031,266 @@ public final class AppViewModel {
             selectedCandidateID = list[0].id
         }
         focusRequestID = selectedCandidateID
+    }
+
+    // MARK: - Capture One-Style Auto-Zone & Segmentation Actions
+
+    public func selectSubjectAuto() {
+        guard session != nil, !isBusy else { return }
+        Task { [weak self] in
+            _ = await self?.performSelectSubjectAuto()
+        }
+    }
+
+    @discardableResult
+    public func performSelectSubjectAuto() async -> RetouchZone? {
+        guard let session else { return nil }
+        let gen = sessionGeneration
+        isProcessing = true
+        statusMessage = L("status.isolating_subject")
+        defer { isProcessing = false }
+        do {
+            let zone = try await session.selectSubjectAuto()
+            guard sessionGeneration == gen else { return nil }
+            showZoneOverlay = true
+            if let zone {
+                selectedZoneID = zone.id
+                statusMessage = LF("status.subject_selected", Int((zone.activePixelCount(imageSize: PixelSize(width: await session.workingBuffer.width, height: await session.workingBuffer.height)) * 100) / max(1, (await session.workingBuffer.width) * (await session.workingBuffer.height))))
+            } else {
+                statusMessage = L("status.subject_not_found")
+            }
+            await refreshSessionOutputs(session: session, generation: gen)
+            return zone
+        } catch {
+            if sessionGeneration == gen {
+                lastErrorMessage = error.localizedDescription
+                statusMessage = L("error.title")
+            }
+            return nil
+        }
+    }
+
+    public func autoDetectMaterialZones() {
+        guard session != nil, !isBusy else { return }
+        Task { [weak self] in
+            _ = await self?.performAutoDetectMaterialZones()
+        }
+    }
+
+    @discardableResult
+    public func performAutoDetectMaterialZones() async -> [RetouchZone] {
+        guard let session else { return [] }
+        let gen = sessionGeneration
+        isProcessing = true
+        statusMessage = L("status.detecting_zones")
+        defer { isProcessing = false }
+        do {
+            let detected = try await session.autoDetectMaterialZones()
+            guard sessionGeneration == gen else { return [] }
+            showZoneOverlay = true
+            if let first = detected.first {
+                selectedZoneID = first.id
+            }
+            await refreshSessionOutputs(session: session, generation: gen)
+            statusMessage = LF("status.zones_detected", detected.count)
+            return detected
+        } catch {
+            if sessionGeneration == gen {
+                lastErrorMessage = error.localizedDescription
+                statusMessage = L("error.title")
+            }
+            return []
+        }
+    }
+
+    public func applyAutoBrushStroke(points: [MaskPoint], kind: ZoneKind = .autoBrush, isSubtract: Bool = false) {
+        guard session != nil, !points.isEmpty else { return }
+        let effectiveMode: AutoBrushMode = (isSubtract || autoBrushSubtractMode) ? .subtract : .add
+        Task { [weak self] in
+            _ = await self?.performApplyAutoBrushStroke(points: points, kind: kind, mode: effectiveMode)
+        }
+    }
+
+    @discardableResult
+    public func performApplyAutoBrushStroke(
+        points: [MaskPoint],
+        brushRadius: Float? = nil,
+        kind: ZoneKind = .autoBrush,
+        targetZoneID: UUID? = nil,
+        mode: AutoBrushMode = .add,
+        edgeSensitivity: Float? = nil
+    ) async -> RetouchZone? {
+        guard let session, !points.isEmpty else { return nil }
+        let gen = sessionGeneration
+        let resolvedTargetID: UUID? = targetZoneID ?? {
+            if let selID = selectedZoneID,
+               let selZone = zones.first(where: { $0.id == selID }) {
+                if kind == .protect && selZone.kind == .protect {
+                    return selID
+                }
+                if kind != .protect && (selZone.kind == .autoBrush || selZone.kind == .subjectAuto || selZone.kind == .manualZone) {
+                    return selID
+                }
+            }
+            if kind == .protect {
+                return zones.first(where: { $0.kind == .protect && $0.name == "Protect Brush" })?.id
+            }
+            return zones.first(where: { $0.kind == .autoBrush })?.id
+        }()
+
+        do {
+            let zone = try await session.applyAutoBrushStroke(
+                points: points,
+                brushRadius: brushRadius ?? autoBrushRadius,
+                kind: kind,
+                targetZoneID: resolvedTargetID,
+                mode: mode,
+                edgeSensitivity: edgeSensitivity ?? autoBrushEdgeSensitivity
+            )
+            guard sessionGeneration == gen else { return nil }
+            showZoneOverlay = true
+            if let zone {
+                selectedZoneID = zone.id
+            }
+            await refreshSessionOutputs(session: session, generation: gen)
+            return zone
+        } catch {
+            if sessionGeneration == gen {
+                lastErrorMessage = error.localizedDescription
+            }
+            return nil
+        }
+    }
+
+    public func segmentAtPointSAM2(at point: MaskPoint, isForeground: Bool = true) {
+        guard session != nil else { return }
+        Task { [weak self] in
+            _ = await self?.performSegmentAtPointSAM2(at: point, isForeground: isForeground)
+        }
+    }
+
+    @discardableResult
+    public func performSegmentAtPointSAM2(at point: MaskPoint, isForeground: Bool = true) async -> RetouchZone? {
+        guard let session else { return nil }
+        guard SAM2ZoneSegmenter.isAvailable() else {
+            isSAM2Available = false
+            statusMessage = L("status.sam2_not_installed")
+            return nil
+        }
+        isSAM2Available = true
+        let gen = sessionGeneration
+        isProcessing = true
+        statusMessage = L("status.sam2_segmenting")
+        defer { isProcessing = false }
+        do {
+            let zone = try await session.segmentAtPointSAM2(at: point, isForeground: isForeground)
+            guard sessionGeneration == gen else { return nil }
+            showZoneOverlay = true
+            if let zone {
+                selectedZoneID = zone.id
+                statusMessage = L("status.sam2_done")
+            }
+            await refreshSessionOutputs(session: session, generation: gen)
+            return zone
+        } catch {
+            if sessionGeneration == gen {
+                lastErrorMessage = error.localizedDescription
+                statusMessage = L("error.title")
+            }
+            return nil
+        }
+    }
+
+    public func setZoneEnabled(id: UUID, enabled: Bool) {
+        guard let session else { return }
+        let gen = sessionGeneration
+        Task { [weak self] in
+            await session.setZoneEnabled(id: id, enabled: enabled)
+            await self?.refreshSessionOutputs(session: session, generation: gen)
+        }
+    }
+
+    public func setZoneInverted(id: UUID, inverted: Bool) {
+        guard let session else { return }
+        let gen = sessionGeneration
+        Task { [weak self] in
+            await session.setZoneInverted(id: id, inverted: inverted)
+            await self?.refreshSessionOutputs(session: session, generation: gen)
+        }
+    }
+
+    public func updateZoneMaterial(id: UUID, material: MaterialProfile?) {
+        guard let session else { return }
+        let gen = sessionGeneration
+        Task { [weak self] in
+            await session.updateZoneMaterial(id: id, material: material)
+            await self?.refreshSessionOutputs(session: session, generation: gen)
+        }
+    }
+
+    public func deleteZone(id: UUID) {
+        guard let session else { return }
+        let gen = sessionGeneration
+        if selectedZoneID == id { selectedZoneID = nil }
+        Task { [weak self] in
+            await session.deleteZone(id: id)
+            await self?.refreshSessionOutputs(session: session, generation: gen)
+        }
+    }
+
+    public func clearZones() {
+        guard let session else { return }
+        let gen = sessionGeneration
+        selectedZoneID = nil
+        Task { [weak self] in
+            await session.clearZones()
+            await self?.refreshSessionOutputs(session: session, generation: gen)
+        }
+    }
+
+    public func refreshANETelemetry() async {
+        aneTelemetry.isInspecting = true
+        isDustSegANEAvailable = DustSegANEDetector.isModelAvailable()
+        isSAM2Available = SAM2ZoneSegmenter.isAvailable()
+        isClassifierCoreMLAvailable = DustPatchClassifier.isCoreMLAvailable()
+        isCoreMLAvailable = LaMaInpainter.isModelAvailable()
+
+        let dustSegURL = DustSegANEDetector.resolveModelURL()
+        let sam2URL = SAM2ZoneSegmenter.resolveModelDirectory()?
+            .appendingPathComponent(SAM2ZoneSegmenter.encoderFilename, isDirectory: true)
+        let clsURL = DustPatchClassifier.resolveModelURL()
+
+        let results = await Task.detached(priority: .utility) { () -> (ANEDiagnosticsReport?, ANEDiagnosticsReport?, ANEDiagnosticsReport?, String?) in
+            func inspectCompiled(_ url: URL?) async throws -> ANEDiagnosticsReport? {
+                guard let url else { return nil }
+                let compiled: URL
+                if url.pathExtension == "mlpackage" || url.pathExtension == "mlmodel" {
+                    compiled = try await MLModel.compileModel(at: url)
+                } else {
+                    compiled = url
+                }
+                return try await ANEDiagnostics.inspect(modelURL: compiled, computeUnits: .all)
+            }
+
+            var err: String?
+            var rDust: ANEDiagnosticsReport?
+            var rSam: ANEDiagnosticsReport?
+            var rCls: ANEDiagnosticsReport?
+            do {
+                rDust = try await inspectCompiled(dustSegURL)
+            } catch {
+                err = error.localizedDescription
+            }
+            rSam = try? await inspectCompiled(sam2URL)
+            rCls = try? await inspectCompiled(clsURL)
+            return (rDust, rSam, rCls, err)
+        }.value
+
+        aneTelemetry.dustSegReport = results.0
+        aneTelemetry.sam2EncoderReport = results.1
+        aneTelemetry.classifierReport = results.2
+        aneTelemetry.lastError = results.3
+        aneTelemetry.isInspecting = false
     }
 
     // MARK: - Manual Interactive Tools
@@ -1048,7 +1455,11 @@ public final class AppViewModel {
     }
 
     public func adjustBrushRadius(delta: Float) {
-        brushRadius = max(1.0, min(64.0, brushRadius + delta))
+        if activeTool == .autoMaskBrush || activeTool == .protectBrush {
+            autoBrushRadius = max(4.0, min(128.0, autoBrushRadius + delta * 2.0))
+        } else {
+            brushRadius = max(1.0, min(64.0, brushRadius + delta))
+        }
     }
 
     public func toggleBeforeAfter() {

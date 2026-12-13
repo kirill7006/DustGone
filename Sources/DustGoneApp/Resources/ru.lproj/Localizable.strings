@@ -38,11 +38,18 @@
 
 /* Tools */
 "tool.pan" = "Просмотр / Панорама";
+"tool.auto_mask_brush" = "Автокисть зоны";
+"tool.protect_brush" = "Защитная кисть";
+"tool.sam2_click" = "SAM 2 выделение кликом";
+"tool.sam2_not_installed_tip" = "SAM 2 выделение (S) — установите опциональную модель SAM 2.1 Tiny через scripts/install_v3_models.sh";
 "tool.brush" = "Кисть маски";
 "tool.eraser" = "Ластик";
 "tool.spot_heal" = "Точечная коррекция";
 "tool.hair_trace" = "Трассировка ворсинки";
 "tool.brush_size" = "Размер кисти";
+"tool.auto_brush_size" = "Размер автокисти";
+"tool.edge_sensitivity" = "Чувствительность к контурам";
+"tool.brush_subtract" = "Режим вычитания (⌥)";
 
 /* View Modes */
 "view.result" = "Результат";
@@ -69,8 +76,51 @@
 "profile.metal" = "Анодированный металл";
 "profile.brushedMetal" = "Шлифованный металл";
 "profile.fdmPrint" = "FDM 3D-печать";
+"profile.fdmDark" = "FDM тёмный";
+"profile.fdmLight" = "FDM светлый";
+"profile.glassDisplay" = "Стекло / ЖК-дисплей";
 "profile.complexTexture" = "Сложная текстура";
 "profile.custom" = "Пользовательский";
+
+/* Detector Backends */
+"backend.label" = "Движок детекции";
+"backend.hybrid" = "Гибрид (рекомендуется)";
+"backend.classicalPhysics" = "Классическая физика (16 бит)";
+"backend.denseANE" = "Плотная ANE-сегментация";
+
+/* Zones & Masks */
+"zones.section" = "Зоны и маски";
+"zones.select_subject" = "Выделить объект";
+"zones.auto_material" = "Авто-зоны";
+"zones.use_masking" = "Маскирование зон";
+"zones.show_overlay" = "Показать зоны";
+"zones.clear_all" = "Очистить все";
+"zones.empty" = "Зоны не заданы. Нажмите «Выделить объект», «Авто-зоны» или используйте Автокисть (A).";
+"zones.coverage_badge" = "%.1f%% кадра";
+"zones.coverage_full" = "100% кадра";
+"zones.material_inherit" = "Как в профиле";
+"zones.invert" = "Инвертировать зону";
+"zones.toggle_enable" = "Включить / скрыть зону";
+"zones.delete" = "Удалить зону";
+"zones.kind.subjectAuto" = "Объект (Vision ANE)";
+"zones.kind.autoBrush" = "Автокисть";
+"zones.kind.manualZone" = "Ручная зона / SAM 2";
+"zones.kind.materialFDM" = "Поверхность FDM";
+"zones.kind.materialPlastic" = "Пластик";
+"zones.kind.materialGlass" = "Стекло / Дисплей";
+"zones.kind.protect" = "Защитная маска";
+
+/* Live ANE Telemetry */
+"ane.pill.active" = "ANE %.1f%%";
+"ane.pill.fallback" = "Резерв CPU";
+"ane.popover.title" = "Телеметрия Apple Neural Engine";
+"ane.popover.dustseg" = "Сегментация DustSegANE";
+"ane.popover.classifier" = "Классификатор DustClassifierANE";
+"ane.popover.vision" = "Выделение объекта Vision";
+"ane.popover.sam2" = "Кодировщик SAM 2.1 Tiny";
+"ane.popover.ready" = "ANE готов";
+"ane.popover.optional_missing" = "Опционально (не установлена)";
+"ane.popover.refresh" = "Обновить MLComputePlan";
 
 /* Inspector Sections */
 "inspector.title" = "Параметры ретуши";
@@ -98,6 +148,8 @@
 "control.ridge_suppression" = "Защита текстуры";
 "control.specular_protection" = "Защита бликов";
 "control.edge_protection" = "Защита границ и текста";
+"control.text_protection" = "Защита текста и цифр";
+"control.inpaint_radius" = "Радиус восстановления";
 "control.hair_sensitivity" = "Чувствительность ворсинок";
 "control.smudge_sensitivity" = "Чувствительность пятен";
 "control.mask_expansion" = "Расширение маски";
@@ -168,6 +220,14 @@
 "status.exporting" = "Неразрушающий экспорт…";
 "status.cancelled" = "Отменено";
 "status.done" = "Исправлено дефектов: %d";
+"status.isolating_subject" = "Выделение объекта через Vision ANE…";
+"status.subject_selected" = "Объект выделен (%d%% кадра)";
+"status.subject_not_found" = "Отдельный объект переднего плана не найден";
+"status.detecting_zones" = "Классификация зон FDM / пластик / стекло…";
+"status.zones_detected" = "Найдено зон материалов и защиты: %d";
+"status.sam2_not_installed" = "SAM 2.1 Tiny не установлена (запустите scripts/install_v3_models.sh)";
+"status.sam2_segmenting" = "Сегментация объекта через SAM 2.1 Tiny…";
+"status.sam2_done" = "Добавлена зона SAM 2.1";
 "error.title" = "Ошибка операции";
 
 /* Batch Sheet */

@@ -16,6 +16,8 @@ public struct InspectorView: View {
             VStack(alignment: .leading, spacing: 14) {
                 workflowSection
                 Divider()
+                zonesSection
+                Divider()
                 primarySection
                 Divider()
                 defectTypesSection
@@ -83,7 +85,257 @@ public struct InspectorView: View {
                 .accessibilityValue(localizedProfileName(viewModel.profile))
                 .accessibilityIdentifier("inspector.profile_picker")
             }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(L("backend.label"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Picker(L("backend.label"), selection: Binding(
+                    get: { viewModel.settings.detectorBackend },
+                    set: { viewModel.setDetectorBackend($0) }
+                )) {
+                    ForEach(DetectorBackend.allCases, id: \.self) { backend in
+                        Text(localizedBackendName(backend)).tag(backend)
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityLabel(L("backend.label"))
+                .accessibilityValue(localizedBackendName(viewModel.settings.detectorBackend))
+                .accessibilityIdentifier("inspector.backend_picker")
+            }
         }
+    }
+
+    // MARK: - Zones Layer Card
+
+    private var zonesSection: some View {
+        let coveragePct = Double(viewModel.zoneCoverageFraction) * 100.0
+        let coverageLabel = coveragePct >= 99.95
+            ? L("zones.coverage_full")
+            : LF("zones.coverage_badge", coveragePct)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                sectionHeader(L("zones.section"))
+                Spacer()
+                Text(coverageLabel)
+                    .font(.caption2.monospacedDigit().weight(.medium))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.teal.opacity(0.16))
+                    .foregroundStyle(.teal)
+                    .clipShape(Capsule())
+                    .accessibilityIdentifier("inspector.zone_coverage_badge")
+            }
+
+            HStack(spacing: 6) {
+                Button {
+                    viewModel.selectSubjectAuto()
+                } label: {
+                    Label(L("zones.select_subject"), systemImage: "person.crop.rectangle")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(viewModel.session == nil || viewModel.isBusy)
+                .accessibilityLabel(L("zones.select_subject"))
+                .accessibilityIdentifier("inspector.select_subject_button")
+
+                Button {
+                    viewModel.autoDetectMaterialZones()
+                } label: {
+                    Label(L("zones.auto_material"), systemImage: "rectangle.3.group")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(viewModel.session == nil || viewModel.isBusy)
+                .accessibilityLabel(L("zones.auto_material"))
+                .accessibilityIdentifier("inspector.auto_zones_button")
+            }
+
+            HStack(spacing: 12) {
+                Toggle(L("zones.use_masking"), isOn: Binding(
+                    get: { viewModel.settings.useZoneMasking },
+                    set: { viewModel.setUseZoneMasking($0) }
+                ))
+                .toggleStyle(.checkbox)
+                .font(.caption)
+                .accessibilityLabel(L("zones.use_masking"))
+                .accessibilityIdentifier("inspector.use_zone_masking_toggle")
+
+                Spacer()
+
+                Toggle(L("zones.show_overlay"), isOn: $viewModel.showZoneOverlay)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+                    .accessibilityLabel(L("zones.show_overlay"))
+                    .accessibilityIdentifier("inspector.show_zone_overlay_toggle")
+            }
+
+            if viewModel.activeTool == .autoMaskBrush || viewModel.activeTool == .protectBrush {
+                VStack(alignment: .leading, spacing: 6) {
+                    sliderRow(
+                        title: L("tool.auto_brush_size"),
+                        valueText: "\(Int(viewModel.autoBrushRadius.rounded())) px",
+                        value: Binding(
+                            get: { Double(viewModel.autoBrushRadius) },
+                            set: { viewModel.autoBrushRadius = Float($0) }
+                        ),
+                        range: 4.0...128.0,
+                        step: 1.0,
+                        identifier: "inspector.auto_brush_size_slider"
+                    )
+
+                    sliderRow(
+                        title: L("tool.edge_sensitivity"),
+                        valueText: "\(Int((viewModel.autoBrushEdgeSensitivity * 100).rounded()))%",
+                        value: Binding(
+                            get: { Double(viewModel.autoBrushEdgeSensitivity) },
+                            set: { viewModel.autoBrushEdgeSensitivity = Float($0) }
+                        ),
+                        range: 0.0...1.0,
+                        step: 0.05,
+                        identifier: "inspector.edge_sensitivity_slider"
+                    )
+
+                    Toggle(L("tool.brush_subtract"), isOn: $viewModel.autoBrushSubtractMode)
+                        .toggleStyle(.checkbox)
+                        .font(.caption)
+                        .accessibilityLabel(L("tool.brush_subtract"))
+                        .accessibilityIdentifier("inspector.auto_brush_subtract_toggle")
+                }
+                .padding(8)
+                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            if viewModel.zones.isEmpty {
+                Text(L("zones.empty"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                VStack(spacing: 4) {
+                    ForEach(viewModel.zones) { zone in
+                        zoneRow(zone)
+                    }
+                }
+
+                HStack {
+                    Spacer()
+                    Button(L("zones.clear_all"), role: .destructive) {
+                        viewModel.clearZones()
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .disabled(viewModel.isBusy)
+                    .accessibilityIdentifier("inspector.clear_zones_button")
+                }
+            }
+        }
+        .accessibilityIdentifier("inspector.zones_section")
+    }
+
+    private func zoneRow(_ zone: RetouchZone) -> some View {
+        let isSelected = (viewModel.selectedZoneID == zone.id)
+        let imgArea = max(1, (viewModel.snapshot?.width ?? 1) * (viewModel.snapshot?.height ?? 1))
+        let pct = viewModel.snapshot != nil
+            ? Double(zone.activePixelCount(imageSize: PixelSize(width: viewModel.snapshot!.width, height: viewModel.snapshot!.height))) * 100.0 / Double(imgArea)
+            : 0.0
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Image(systemName: iconForZoneKind(zone.kind))
+                    .font(.caption)
+                    .foregroundStyle(colorForZoneKind(zone.kind))
+                    .frame(width: 14)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(zone.name)
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                    HStack(spacing: 4) {
+                        Text(localizedZoneKindName(zone.kind))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        if viewModel.snapshot != nil {
+                            Text(String(format: "• %.1f%%", pct))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                Spacer()
+
+                Button {
+                    viewModel.setZoneEnabled(id: zone.id, enabled: !zone.enabled)
+                } label: {
+                    Image(systemName: zone.enabled ? "eye" : "eye.slash")
+                        .font(.caption)
+                        .foregroundStyle(zone.enabled ? .primary : .secondary)
+                }
+                .buttonStyle(.plain)
+                .help(L("zones.toggle_enable"))
+                .accessibilityLabel(L("zones.toggle_enable"))
+                .accessibilityIdentifier("inspector.zone_enable_\(zone.id.uuidString)")
+
+                Button {
+                    viewModel.setZoneInverted(id: zone.id, inverted: !zone.inverted)
+                } label: {
+                    Image(systemName: "circle.lefthalf.filled")
+                        .font(.caption)
+                        .foregroundStyle(zone.inverted ? Color.accentColor : .secondary)
+                }
+                .buttonStyle(.plain)
+                .help(L("zones.invert"))
+                .accessibilityLabel(L("zones.invert"))
+                .accessibilityIdentifier("inspector.zone_invert_\(zone.id.uuidString)")
+
+                Button {
+                    viewModel.deleteZone(id: zone.id)
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help(L("zones.delete"))
+                .accessibilityLabel(L("zones.delete"))
+                .accessibilityIdentifier("inspector.zone_delete_\(zone.id.uuidString)")
+            }
+
+            if zone.kind != .protect {
+                Picker("", selection: Binding<MaterialProfile?>(
+                    get: { zone.materialOverride },
+                    set: { viewModel.updateZoneMaterial(id: zone.id, material: $0) }
+                )) {
+                    Text(L("zones.material_inherit")).tag(MaterialProfile?.none)
+                    ForEach(MaterialProfile.allCases.filter { $0 != .custom }, id: \.self) { prof in
+                        Text(localizedProfileName(prof)).tag(MaterialProfile?.some(prof))
+                    }
+                }
+                .labelsHidden()
+                .controlSize(.mini)
+                .accessibilityLabel("\(zone.name) \(L("profile.label"))")
+                .accessibilityIdentifier("inspector.zone_material_\(zone.id.uuidString)")
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(isSelected ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.04))
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            viewModel.selectedZoneID = zone.id
+            viewModel.showZoneOverlay = true
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(zone.name), \(localizedZoneKindName(zone.kind))")
+        .accessibilityIdentifier("inspector.zone_row_\(zone.kind.rawValue)")
     }
 
     // MARK: - Primary Controls
@@ -132,6 +384,18 @@ public struct InspectorView: View {
             )
 
             sliderRow(
+                title: L("control.text_protection"),
+                valueText: "\(Int((viewModel.settings.textProtectionStrength * 100).rounded()))%",
+                value: Binding(
+                    get: { Double(viewModel.settings.textProtectionStrength) },
+                    set: { viewModel.setTextProtectionStrength(Float($0)) }
+                ),
+                range: 0.0...1.0,
+                step: 0.05,
+                identifier: "inspector.text_protection_slider"
+            )
+
+            sliderRow(
                 title: L("tool.brush_size"),
                 valueText: "\(Int(viewModel.brushRadius.rounded())) px",
                 value: Binding(
@@ -154,12 +418,19 @@ public struct InspectorView: View {
                 .accessibilityIdentifier("inspector.ane_cascade_toggle")
 
                 Spacer()
-                Text(viewModel.isClassifierCoreMLAvailable ? L("control.ane_ready") : L("control.ane_fallback"))
-                    .font(.caption2)
+                let badgeText: String = {
+                    if let r = viewModel.aneTelemetry.dustSegReport, r.isANEActive {
+                        return LF("ane.pill.active", Double(r.aneFraction) * 100.0)
+                    }
+                    return viewModel.isClassifierCoreMLAvailable ? L("control.ane_ready") : L("control.ane_fallback")
+                }()
+                let badgeReady = (viewModel.aneTelemetry.dustSegReport?.isANEActive ?? false) || viewModel.isClassifierCoreMLAvailable
+                Text(badgeText)
+                    .font(.caption2.monospacedDigit())
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(viewModel.isClassifierCoreMLAvailable ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.15))
-                    .foregroundStyle(viewModel.isClassifierCoreMLAvailable ? Color.accentColor : .secondary)
+                    .background(badgeReady ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.15))
+                    .foregroundStyle(badgeReady ? Color.accentColor : .secondary)
                     .clipShape(Capsule())
                     .accessibilityIdentifier("inspector.ane_status_badge")
             }
@@ -353,6 +624,18 @@ public struct InspectorView: View {
                     range: 0.0...6.0,
                     step: 0.25,
                     identifier: "inspector.feather_radius_slider"
+                )
+
+                sliderRow(
+                    title: L("control.inpaint_radius"),
+                    valueText: String(format: "%.1f px", viewModel.settings.inpaintRadius),
+                    value: Binding(
+                        get: { Double(viewModel.settings.inpaintRadius) },
+                        set: { viewModel.setInpaintRadius(Float($0)) }
+                    ),
+                    range: 1.0...16.0,
+                    step: 0.5,
+                    identifier: "inspector.inpaint_radius_slider"
                 )
 
                 sliderRow(
@@ -618,6 +901,38 @@ public struct InspectorView: View {
 
     private func localizedProfileName(_ prof: MaterialProfile) -> String {
         L("profile.\(prof.rawValue)")
+    }
+
+    private func localizedBackendName(_ backend: DetectorBackend) -> String {
+        L("backend.\(backend.rawValue)")
+    }
+
+    private func localizedZoneKindName(_ kind: ZoneKind) -> String {
+        L("zones.kind.\(kind.rawValue)")
+    }
+
+    private func iconForZoneKind(_ kind: ZoneKind) -> String {
+        switch kind {
+        case .subjectAuto: return "person.crop.rectangle"
+        case .autoBrush: return "lasso"
+        case .manualZone: return "scope"
+        case .materialFDM: return "waveform.path"
+        case .materialPlastic: return "cube"
+        case .materialGlass: return "rectangle.inset.filled"
+        case .protect: return "shield.lefthalf.filled"
+        }
+    }
+
+    private func colorForZoneKind(_ kind: ZoneKind) -> Color {
+        switch kind {
+        case .subjectAuto: return .teal
+        case .autoBrush: return .mint
+        case .manualZone: return .blue
+        case .materialFDM: return .indigo
+        case .materialPlastic: return .cyan
+        case .materialGlass: return .teal
+        case .protect: return .pink
+        }
     }
 
     private func localizedAlgorithmName(_ algo: RestorationAlgorithm) -> String {

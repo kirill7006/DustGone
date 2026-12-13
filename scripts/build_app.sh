@@ -39,7 +39,7 @@ chmod +x "$MACOS_DIR/DustGone" "$HELPERS_DIR/dustgone"
 cp -f "$ROOT_DIR/Sources/DustGoneApp/Resources/Info.plist" "$CONTENTS_DIR/Info.plist"
 printf "APPL????" > "$CONTENTS_DIR/PkgInfo"
 
-echo "[3/6] Copying localization, SwiftPM resource bundles, and compiling DustClassifierANE.mlpackage..."
+echo "[3/6] Copying localization, SwiftPM resource bundles, and compiling/bundling CoreML ANE models..."
 cp -R "$ROOT_DIR/Sources/DustGoneApp/Resources/en.lproj" "$RESOURCES_DIR/"
 cp -R "$ROOT_DIR/Sources/DustGoneApp/Resources/ru.lproj" "$RESOURCES_DIR/"
 
@@ -52,12 +52,29 @@ if [[ -d "$MLPACKAGE_SRC" ]]; then
     xcrun coremlcompiler compile "$MLPACKAGE_SRC" "$RESOURCES_DIR"
 fi
 
+DUSTSEG_PKG="$ROOT_DIR/build/models/DustSegANE.mlpackage"
+DUSTSEG_BUILD_C="$ROOT_DIR/build/models/DustSegANE.mlmodelc"
+DUSTSEG_APPSUPPORT_C="${HOME}/Library/Application Support/DustGone/Models/DustSegANE.mlmodelc"
+if [[ -d "$DUSTSEG_PKG" ]]; then
+    xcrun coremlcompiler compile "$DUSTSEG_PKG" "$RESOURCES_DIR"
+elif [[ -d "$DUSTSEG_BUILD_C" ]]; then
+    cp -R "$DUSTSEG_BUILD_C" "$RESOURCES_DIR/DustSegANE.mlmodelc"
+elif [[ -d "$DUSTSEG_APPSUPPORT_C" ]]; then
+    cp -R "$DUSTSEG_APPSUPPORT_C" "$RESOURCES_DIR/DustSegANE.mlmodelc"
+else
+    echo "warning: DustSegANE model not found; standalone .app will fall back to classicalPhysics unless installed." >&2
+fi
+
 if [[ -d "$BIN_DIR/DustGone_DustGoneCore.bundle" ]]; then
     cp -R "$BIN_DIR/DustGone_DustGoneCore.bundle" "$RESOURCES_DIR/"
     CORE_BUNDLE_RES="$RESOURCES_DIR/DustGone_DustGoneCore.bundle/Contents/Resources"
     if [[ -d "$RESOURCES_DIR/DustClassifierANE.mlmodelc" && -d "$CORE_BUNDLE_RES" ]]; then
         rm -rf "$CORE_BUNDLE_RES/DustClassifierANE.mlpackage"
         cp -R "$RESOURCES_DIR/DustClassifierANE.mlmodelc" "$CORE_BUNDLE_RES/"
+    fi
+    if [[ -d "$RESOURCES_DIR/DustSegANE.mlmodelc" && -d "$CORE_BUNDLE_RES" ]]; then
+        rm -rf "$CORE_BUNDLE_RES/DustSegANE.mlmodelc" "$CORE_BUNDLE_RES/DustSegANE.mlpackage"
+        cp -R "$RESOURCES_DIR/DustSegANE.mlmodelc" "$CORE_BUNDLE_RES/"
     fi
     # Allow Contents/Helpers/dustgone to resolve SwiftPM Bundle.module without fatalError
     ln -s ../Resources/DustGone_DustGoneCore.bundle "$HELPERS_DIR/DustGone_DustGoneCore.bundle"

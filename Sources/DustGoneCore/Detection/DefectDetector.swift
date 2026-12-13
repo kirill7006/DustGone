@@ -8,6 +8,7 @@ public struct DetectionResult: Sendable {
     public let confirmedMask: BitMask
     public let uncertainMask: BitMask
     public let protectionMaps: ProtectionMapSet?
+    public let diagnostics: DetectionDiagnostics?
 
     public init(
         width: Int,
@@ -15,7 +16,8 @@ public struct DetectionResult: Sendable {
         candidates: [DefectCandidate],
         confirmedMask: BitMask,
         uncertainMask: BitMask,
-        protectionMaps: ProtectionMapSet? = nil
+        protectionMaps: ProtectionMapSet? = nil,
+        diagnostics: DetectionDiagnostics? = nil
     ) {
         self.width = width
         self.height = height
@@ -23,6 +25,7 @@ public struct DetectionResult: Sendable {
         self.confirmedMask = confirmedMask
         self.uncertainMask = uncertainMask
         self.protectionMaps = protectionMaps
+        self.diagnostics = diagnostics
     }
 
     public var allDetectedMask: BitMask {
@@ -45,48 +48,172 @@ public enum DefectDetector: Sendable {
 
     public static func detect(
         in buffer: ImageBuffer16,
+        parameters: DetectParameters
+    ) async throws -> DetectionResult {
+        try await detect(
+            in: buffer,
+            profile: parameters.profile,
+            settings: parameters.settings,
+            zones: parameters.zones,
+            includeProtectionMaps: parameters.includeProtectionMaps
+        )
+    }
+
+    public static func detect(
+        in buffer: ImageBuffer16,
         profile: MaterialProfile,
         settings: RetouchSettings? = nil,
+        zones: [RetouchZone] = [],
         includeProtectionMaps: Bool = false
     ) async throws -> DetectionResult {
         try Task.checkCancellation()
+        let totalStart = CFAbsoluteTimeGetCurrent()
 
         let effectiveSettings = settings ?? profile.defaultSettings
         let width = buffer.width
         let height = buffer.height
 
+        let requestedBackend = effectiveSettings.detectorBackend
+        let aneAvailable = DustSegANEDetector.isModelAvailable()
+        let effectiveBackend: DetectorBackend
+        switch requestedBackend {
+        case .classicalPhysics:
+            effectiveBackend = .classicalPhysics
+        case .denseANE:
+            effectiveBackend = aneAvailable ? .denseANE : .classicalPhysics
+        case .hybrid:
+            effectiveBackend = aneAvailable ? .hybrid : .classicalPhysics
+        }
+
+        let aneStatus: String
+        if requestedBackend == .classicalPhysics {
+            aneStatus = aneAvailable ? "Available (unused in classicalPhysics)" : "Not installed"
+        } else if aneAvailable {
+            aneStatus = DustSegANEDetector.shared.modelStatusDescription()
+        } else {
+            aneStatus = "Not installed (fell back to classicalPhysics)"
+        }
+
         guard width > 0, height > 0 else {
+            let diag = DetectionDiagnostics(
+                requestedBackend: requestedBackend,
+                effectiveBackend: effectiveBackend,
+                aneModelAvailable: aneAvailable,
+                aneModelStatus: aneStatus,
+                zoneCoverageFraction: 0.0
+            )
             return DetectionResult(
                 width: width,
                 height: height,
                 candidates: [],
                 confirmedMask: BitMask(width: width, height: height),
                 uncertainMask: BitMask(width: width, height: height),
-                protectionMaps: nil
+                protectionMaps: nil,
+                diagnostics: diag
             )
         }
 
-        let highRecallMode = effectiveSettings.useANECascade && DustPatchClassifier.isCoreMLAvailable()
-        let totalPixels = width * height
-        if totalPixels <= singleTileMaxPixels {
-            let fullRect = PixelRect(x: 0, y: 0, width: width, height: height)
+        let imageSize = PixelSize(width: width, height: height)
+        let zoneEvalStart = CFAbsoluteTimeGetCurrent()
+        let zoneCoverage = ZoneMaskCombiner.zoneCoverageFraction(
+            imageSize: imageSize,
+            zones: zones,
+            useZoneMasking: effectiveSettings.useZoneMasking
+        )
+        let activeRect = ZoneMaskCombiner.activeBoundingRect(
+            imageSize: imageSize,
+            zones: zones,
+            useZoneMasking: effectiveSettings.useZoneMasking
+        )
+        let zoneEvalMs = (CFAbsoluteTimeGetCurrent() - zoneEvalStart) * 1000.0
+
+        guard !activeRect.isEmpty && zoneCoverage > 0.0 else {
+            let diag = DetectionDiagnostics(
+                requestedBackend: requestedBackend,
+                effectiveBackend: effectiveBackend,
+                aneModelAvailable: aneAvailable,
+                aneModelStatus: aneStatus,
+                zoneCoverageFraction: 0.0,
+                stageTimingsMs: ["zoneEval": zoneEvalMs, "total": (CFAbsoluteTimeGetCurrent() - totalStart) * 1000.0]
+            )
+            return DetectionResult(
+                width: width,
+                height: height,
+                candidates: [],
+                confirmedMask: BitMask(width: width, height: height),
+                uncertainMask: BitMask(width: width, height: height),
+                protectionMaps: nil,
+                diagnostics: diag
+            )
+        }
+
+        // Dense ANE standalone backend
+        if effectiveBackend == .denseANE,
+           let aneOut = try DustSegANEDetector.shared.detectCandidates(
+               in: buffer,
+               profile: profile,
+               settings: effectiveSettings,
+               zones: zones
+           )
+        {
+            let refineStart = CFAbsoluteTimeGetCurrent()
+            let maps: ProtectionMapSet? = (includeProtectionMaps || effectiveSettings.haloRefinementStrength > 0.01)
+                ? ProtectionMaps.compute(from: buffer, rect: activeRect.area <= singleTileMaxPixels ? activeRect : nil, settings: effectiveSettings)
+                : nil
+            var refined = try refineCandidatesWithHaloRefiner(
+                aneOut.candidates,
+                buffer: buffer,
+                tileMaps: maps,
+                settings: effectiveSettings
+            )
+            refined = clipCandidatesToZones(refined, zones: zones, useZoneMasking: effectiveSettings.useZoneMasking)
+            let refineMs = (CFAbsoluteTimeGetCurrent() - refineStart) * 1000.0
+
+            var diag = aneOut.diagnostics
+            diag.requestedBackend = requestedBackend
+            diag.effectiveBackend = .denseANE
+            diag.zoneCoverageFraction = zoneCoverage
+            diag.keptCandidateCount = refined.count
+            diag.stageTimingsMs["zoneEval"] = zoneEvalMs
+            diag.stageTimingsMs["refine"] = refineMs
+            diag.stageTimingsMs["total"] = (CFAbsoluteTimeGetCurrent() - totalStart) * 1000.0
+
+            return buildResult(
+                width: width,
+                height: height,
+                candidates: refined,
+                protectionMaps: includeProtectionMaps ? maps : nil,
+                diagnostics: diag
+            )
+        }
+
+        let useDenseANEFusion = (effectiveBackend == .hybrid && aneAvailable)
+        let highRecallMode = !useDenseANEFusion && effectiveSettings.useANECascade && DustPatchClassifier.isCoreMLAvailable()
+        let activeTileRect = activeRect.expanded(by: tileOverlap, clampedToWidth: width, height: height)
+
+        if activeTileRect.area <= singleTileMaxPixels {
             let needMapsForHalo = effectiveSettings.haloRefinementStrength > 0.01
             let tileOut = try detectInTile(
                 buffer: buffer,
-                tileRect: fullRect,
-                coreRect: fullRect,
+                tileRect: activeTileRect,
+                coreRect: activeRect,
                 profile: profile,
                 settings: effectiveSettings,
+                zones: zones,
+                backend: effectiveBackend,
                 retainProtectionMaps: includeProtectionMaps || needMapsForHalo,
                 highRecallMode: highRecallMode,
                 maxProposalsPerTile: defaultMaxProposalsPerTile
             )
+
+            let finalizeStart = CFAbsoluteTimeGetCurrent()
             var finalized = finalizeCandidates(
                 tileOut.candidates,
                 buffer: buffer,
                 imageWidth: width,
                 imageHeight: height,
-                settings: effectiveSettings
+                settings: effectiveSettings,
+                useDenseANEFusion: useDenseANEFusion
             )
             finalized = try refineCandidatesWithHaloRefiner(
                 finalized,
@@ -94,22 +221,45 @@ public enum DefectDetector: Sendable {
                 tileMaps: tileOut.protectionMaps,
                 settings: effectiveSettings
             )
+            finalized = clipCandidatesToZones(finalized, zones: zones, useZoneMasking: effectiveSettings.useZoneMasking)
+            let finalizeMs = (CFAbsoluteTimeGetCurrent() - finalizeStart) * 1000.0
+
+            let totalMs = (CFAbsoluteTimeGetCurrent() - totalStart) * 1000.0
+            let diag = DetectionDiagnostics(
+                requestedBackend: requestedBackend,
+                effectiveBackend: effectiveBackend,
+                aneModelAvailable: aneAvailable,
+                aneModelStatus: aneStatus,
+                zoneCoverageFraction: zoneCoverage,
+                stageTimingsMs: [
+                    "zoneEval": zoneEvalMs,
+                    "specialized": tileOut.specializedMs,
+                    "aneSegmentation": tileOut.aneMs,
+                    "finalizeAndRefine": finalizeMs,
+                    "total": totalMs
+                ],
+                rawProposalCount: tileOut.candidates.count,
+                keptCandidateCount: finalized.count,
+                suppressedByZoneCount: tileOut.suppressedZoneCount,
+                suppressedByProtectCount: tileOut.suppressedProtectCount
+            )
             return buildResult(
                 width: width,
                 height: height,
                 candidates: finalized,
-                protectionMaps: includeProtectionMaps ? tileOut.protectionMaps : nil
+                protectionMaps: includeProtectionMaps ? tileOut.protectionMaps : nil,
+                diagnostics: diag
             )
         }
 
-        // Tiled processing for 12-60 MP frames (bounded concurrency keeps peak memory < 1.8 GB)
+        // Tiled processing across activeRect for 12-60 MP frames (bounded concurrency keeps peak memory < 1.8 GB)
         var tileSpecs: [(index: Int, coreRect: PixelRect, tileRect: PixelRect)] = []
-        var y = 0
-        while y < height {
-            var x = 0
-            let coreH = min(tileCoreSize, height - y)
-            while x < width {
-                let coreW = min(tileCoreSize, width - x)
+        var y = activeRect.y
+        while y < activeRect.maxY {
+            var x = activeRect.x
+            let coreH = min(tileCoreSize, activeRect.maxY - y)
+            while x < activeRect.maxX {
+                let coreW = min(tileCoreSize, activeRect.maxX - x)
                 let coreRect = PixelRect(x: x, y: y, width: coreW, height: coreH)
                 let tileRect = coreRect.expanded(by: tileOverlap, clampedToWidth: width, height: height)
                 tileSpecs.append((tileSpecs.count, coreRect, tileRect))
@@ -120,9 +270,9 @@ public enum DefectDetector: Sendable {
 
         let tileCount = tileSpecs.count
         let maxConcurrent = min(3, max(1, ProcessInfo.processInfo.activeProcessorCount / 2))
-        var tileResults = [[TileCandidate]](repeating: [], count: tileCount)
+        var tileOutputs = [TileDetectionOutput?](repeating: nil, count: tileCount)
 
-        try await withThrowingTaskGroup(of: (Int, [TileCandidate]).self) { group in
+        try await withThrowingTaskGroup(of: (Int, TileDetectionOutput).self) { group in
             var nextIdx = 0
             let initial = min(maxConcurrent, tileCount)
             for _ in 0..<initial {
@@ -136,16 +286,18 @@ public enum DefectDetector: Sendable {
                             coreRect: spec.coreRect,
                             profile: profile,
                             settings: effectiveSettings,
+                            zones: zones,
+                            backend: effectiveBackend,
                             retainProtectionMaps: false,
                             highRecallMode: highRecallMode,
                             maxProposalsPerTile: detectMaxProposalsPerTile
                         )
                     }
-                    return (spec.index, out.candidates)
+                    return (spec.index, out)
                 }
             }
-            for try await (idx, cands) in group {
-                tileResults[idx] = cands
+            for try await (idx, out) in group {
+                tileOutputs[idx] = out
                 if nextIdx < tileCount {
                     let spec = tileSpecs[nextIdx]
                     nextIdx += 1
@@ -157,24 +309,36 @@ public enum DefectDetector: Sendable {
                                 coreRect: spec.coreRect,
                                 profile: profile,
                                 settings: effectiveSettings,
+                                zones: zones,
+                                backend: effectiveBackend,
                                 retainProtectionMaps: false,
                                 highRecallMode: highRecallMode,
                                 maxProposalsPerTile: detectMaxProposalsPerTile
                             )
                         }
-                        return (spec.index, out.candidates)
+                        return (spec.index, out)
                     }
                 }
             }
         }
 
         var rawTileCandidates: [TileCandidate] = []
-        rawTileCandidates.reserveCapacity(tileResults.reduce(0) { $0 + $1.count })
-        for list in tileResults {
-            rawTileCandidates.append(contentsOf: list)
+        var totalSpecMs: Double = 0
+        var totalANEMs: Double = 0
+        var totalSuppressedZone = 0
+        var totalSuppressedProtect = 0
+
+        for outOpt in tileOutputs {
+            guard let out = outOpt else { continue }
+            rawTileCandidates.append(contentsOf: out.candidates)
+            totalSpecMs += out.specializedMs
+            totalANEMs += out.aneMs
+            totalSuppressedZone += out.suppressedZoneCount
+            totalSuppressedProtect += out.suppressedProtectCount
         }
 
         try Task.checkCancellation()
+        let finalizeStart = CFAbsoluteTimeGetCurrent()
         let merged = mergeSeamTouchingCandidates(
             rawTileCandidates,
             imageWidth: width,
@@ -186,7 +350,8 @@ public enum DefectDetector: Sendable {
             buffer: buffer,
             imageWidth: width,
             imageHeight: height,
-            settings: effectiveSettings
+            settings: effectiveSettings,
+            useDenseANEFusion: useDenseANEFusion
         )
         finalized = try refineCandidatesWithHaloRefiner(
             finalized,
@@ -194,16 +359,39 @@ public enum DefectDetector: Sendable {
             tileMaps: nil,
             settings: effectiveSettings
         )
+        finalized = clipCandidatesToZones(finalized, zones: zones, useZoneMasking: effectiveSettings.useZoneMasking)
+        let finalizeMs = (CFAbsoluteTimeGetCurrent() - finalizeStart) * 1000.0
 
         let globalMaps: ProtectionMapSet? = includeProtectionMaps
             ? ProtectionMaps.compute(from: buffer, rect: nil, settings: effectiveSettings)
             : nil
 
+        let totalMs = (CFAbsoluteTimeGetCurrent() - totalStart) * 1000.0
+        let diag = DetectionDiagnostics(
+            requestedBackend: requestedBackend,
+            effectiveBackend: effectiveBackend,
+            aneModelAvailable: aneAvailable,
+            aneModelStatus: aneStatus,
+            zoneCoverageFraction: zoneCoverage,
+            stageTimingsMs: [
+                "zoneEval": zoneEvalMs,
+                "specialized": totalSpecMs,
+                "aneSegmentation": totalANEMs,
+                "finalizeAndRefine": finalizeMs,
+                "total": totalMs
+            ],
+            rawProposalCount: merged.count,
+            keptCandidateCount: finalized.count,
+            suppressedByZoneCount: totalSuppressedZone,
+            suppressedByProtectCount: totalSuppressedProtect
+        )
+
         return buildResult(
             width: width,
             height: height,
             candidates: finalized,
-            protectionMaps: globalMaps
+            protectionMaps: globalMaps,
+            diagnostics: diag
         )
     }
 
@@ -332,11 +520,19 @@ public enum DefectDetector: Sendable {
         var sumTexTanX: Float
         var sumTexTanY: Float
         var touchesInternalSeam: Bool
+        var sumAneProtect: Float = 0
+        var maxAneProtect: Float = 0
+        var sumAneDefect: Float = 0
+        var maxAneDefect: Float = 0
     }
 
     private struct TileDetectionOutput: Sendable {
         let candidates: [TileCandidate]
         let protectionMaps: ProtectionMapSet?
+        let specializedMs: Double
+        let aneMs: Double
+        let suppressedZoneCount: Int
+        let suppressedProtectCount: Int
     }
 
     private static func detectInTile(
@@ -345,6 +541,8 @@ public enum DefectDetector: Sendable {
         coreRect: PixelRect,
         profile: MaterialProfile,
         settings: RetouchSettings,
+        zones: [RetouchZone] = [],
+        backend: DetectorBackend = .classicalPhysics,
         retainProtectionMaps: Bool,
         highRecallMode: Bool,
         maxProposalsPerTile: Int
@@ -354,6 +552,49 @@ public enum DefectDetector: Sendable {
         let w = tileRect.width
         let h = tileRect.height
         let count = w * h
+        let imageSize = PixelSize(width: buffer.width, height: buffer.height)
+        let hasZoneConstraints = !zones.isEmpty && (settings.useZoneMasking || zones.contains { $0.enabled && $0.kind == .protect })
+
+        let effectiveZone = ZoneMaskCombiner.effectiveMask(
+            for: tileRect,
+            imageSize: imageSize,
+            zones: zones,
+            useZoneMasking: settings.useZoneMasking
+        )
+        let explicitProtect = ZoneMaskCombiner.protectMask(
+            for: tileRect,
+            imageSize: imageSize,
+            zones: zones
+        )
+
+        let coreLocalX0 = coreRect.x - tileRect.x
+        let coreLocalY0 = coreRect.y - tileRect.y
+        let cw = coreRect.width
+        let ch = coreRect.height
+        let coreCount = cw * ch
+
+        var coreHasAllowed = !hasZoneConstraints
+        if hasZoneConstraints {
+            outerZoneCheck: for cy in 0..<ch {
+                let row = (coreLocalY0 + cy) * w + coreLocalX0
+                for cx in 0..<cw {
+                    if effectiveZone[row + cx] != 0 {
+                        coreHasAllowed = true
+                        break outerZoneCheck
+                    }
+                }
+            }
+        }
+        guard coreHasAllowed else {
+            return TileDetectionOutput(
+                candidates: [],
+                protectionMaps: nil,
+                specializedMs: 0,
+                aneMs: 0,
+                suppressedZoneCount: coreCount,
+                suppressedProtectCount: 0
+            )
+        }
 
         let (luma, chroma, labA, labB) = MorphologyEngine.extractLuminanceChromaAndLabAB(from: buffer, rect: tileRect)
 
@@ -365,6 +606,39 @@ public enum DefectDetector: Sendable {
             height: h,
             settings: settings
         )
+
+        // Optional Dense ANE semantic probabilities for .hybrid fusion
+        let aneMaps: DenseANEProbabilityMaps?
+        let aneElapsedMs: Double
+        if backend == .hybrid {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            aneMaps = try DustSegANEDetector.shared.predictMaps(
+                in: buffer,
+                roiRect: tileRect,
+                zones: zones,
+                useZoneMasking: settings.useZoneMasking
+            )
+            aneElapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        } else {
+            aneMaps = nil
+            aneElapsedMs = 0.0
+        }
+
+        // Material-specialized 16-bit detectors (FDM 1D row-median, Smooth Plastic 2D + faint hair, Glass/LCD digit guard)
+        let specStart = CFAbsoluteTimeGetCurrent()
+        let specOut = runSpecializedDetectorsForTile(
+            luma: luma,
+            width: w,
+            height: h,
+            tileRect: tileRect,
+            effectiveZone: effectiveZone,
+            explicitProtect: explicitProtect,
+            textShield: maps.textShield,
+            profile: profile,
+            settings: settings,
+            zones: zones
+        )
+        let specElapsedMs = (CFAbsoluteTimeGetCurrent() - specStart) * 1000.0
 
         let analysisLuma: [Float]
         if settings.preservePeriodicRidges {
@@ -525,17 +799,12 @@ public enum DefectDetector: Sendable {
 
         try Task.checkCancellation()
 
-        // Pixel-level foreground mask restricted to coreRect in local tile coordinates
-        let coreLocalX0 = coreRect.x - tileRect.x
-        let coreLocalY0 = coreRect.y - tileRect.y
-        let cw = coreRect.width
-        let ch = coreRect.height
-        let coreCount = cw * ch
-
         var fgMask = BitMask(width: cw, height: ch)
         var pixelRole = [UInt8](repeating: 0, count: coreCount) // bitmask: 1=bright, 2=dark, 4=hair, 8=smudge
         var pixelZ = [Float](repeating: 0, count: coreCount)
         var pixelContrast = [Float](repeating: 0, count: coreCount)
+        var suppressedZoneCount = 0
+        var suppressedProtectCount = 0
 
         let sens = min(max(settings.sensitivity, 0.0), 1.0)
         let zDustThresh: Float = highRecallMode
@@ -556,6 +825,7 @@ public enum DefectDetector: Sendable {
         let dustScales: [Float] = highRecallMode ? [5.0, 11.0, 19.0, 28.0, 38.0, 48.0] : [5.0, 11.0, 19.0, 28.0, 38.0]
         let hasDir = !zDir.isEmpty
         let hasSmudge = !zSmudge.isEmpty
+        let textProtScale = max(0.5, settings.textProtectionStrength / 0.75)
 
         for cy in 0..<ch {
             let ty = coreLocalY0 + cy
@@ -567,8 +837,21 @@ public enum DefectDetector: Sendable {
                 let tIdx = tileRow + tx
                 let cIdx = coreRow + cx
 
+                if effectiveZone[tIdx] == 0 {
+                    if explicitProtect[tIdx] != 0 {
+                        suppressedProtectCount += 1
+                    } else {
+                        suppressedZoneCount += 1
+                    }
+                    continue
+                }
+                if specOut.digitProtectMask[tx, ty] {
+                    suppressedProtectCount += 1
+                    continue
+                }
+
                 let edgePen = maps.edgeShield[tIdx] * settings.edgeProtectionStrength
-                let textPen = maps.textShield[tIdx]
+                let textPen = maps.textShield[tIdx] * textProtScale
                 let specPen = maps.specularShield[tIdx] * settings.specularHighlightProtection
                 let texStrength = maps.textureShield[tIdx]
 
@@ -576,6 +859,11 @@ public enum DefectDetector: Sendable {
                 if edgePen >= hardEdgeGate {
                     continue
                 }
+
+                let aneProt = aneMaps?.protect[tIdx] ?? 0.0
+                let aneBright = (aneMaps != nil && settings.dustLightDetection) ? aneMaps!.brightDust[tIdx] : 0.0
+                let aneDark = (aneMaps != nil && settings.dustDarkDetection) ? aneMaps!.darkDust[tIdx] : 0.0
+                let aneHair = aneMaps?.hair[tIdx] ?? 0.0
 
                 let texSuppression = settings.preservePeriodicRidges
                     ? texStrength * settings.ridgeSuppressionStrength
@@ -603,7 +891,8 @@ public enum DefectDetector: Sendable {
                 let specBlockedBright = !highRecallMode
                     && (specPen >= 0.30 || (maps.specularShield[tIdx] >= 0.55 && settings.specularHighlightProtection >= 0.30))
                     && wth4[tIdx] < 0.065
-                if edgePen < edgeGate
+                if settings.dustLightDetection
+                    && edgePen < edgeGate
                     && textPen < textGate
                     && !specBlockedBright
                     && zWhite[tIdx] >= localZDust
@@ -622,7 +911,8 @@ public enum DefectDetector: Sendable {
                 }
 
                 // Dark dust (never suppressed by specular highlight shield)
-                if edgePen < edgeGate
+                if settings.dustDarkDetection
+                    && edgePen < edgeGate
                     && textPen < textGate
                     && zBlack[tIdx] >= localZDarkDust
                     && bthMax[tIdx] >= localAmpDarkDust
@@ -669,8 +959,8 @@ public enum DefectDetector: Sendable {
                 }
 
                 // Curvilinear hair/lint
-                let isBrightHair = hair.brightHairMask[tx, ty]
-                let isDarkHair = hair.darkHairMask[tx, ty]
+                let isBrightHair = settings.dustLightDetection && hair.brightHairMask[tx, ty]
+                let isDarkHair = settings.dustDarkDetection && hair.darkHairMask[tx, ty]
                 if (isBrightHair || isDarkHair) && edgePen < hairEdgeGate && maps.edgeShield[tIdx] < hairShieldGate && textPen < hairTextGate {
                     let alignedWithTex = !highRecallMode && settings.preservePeriodicRidges
                         && maps.isAlignedWithTexture(
@@ -712,7 +1002,8 @@ public enum DefectDetector: Sendable {
                     && smudgeTextZone[tIdx] < (highRecallMode ? 0.50 : 0.35)
                 {
                     let smudgeBright = smudgeBrightMap[tIdx]
-                    if passesSymmetricBaselineCheck(
+                    let smudgePolOK = smudgeBright ? settings.dustLightDetection : settings.dustDarkDetection
+                    if smudgePolOK && passesSymmetricBaselineCheck(
                         luma: analysisLuma, width: w, height: h,
                         x: tx, y: ty, isBright: smudgeBright,
                         scales: [22.0, 34.0, 48.0],
@@ -723,6 +1014,60 @@ public enum DefectDetector: Sendable {
                         role |= (smudgeBright ? 1 : 2)
                         zBest = max(zBest, zSmudge[tIdx])
                         cBest = max(cBest, smudgeResp[tIdx])
+                    }
+                }
+
+                // Fuse material-specialized 16-bit detectors (FDM 1D rows, Smooth Plastic 2D + faint hair, Glass/LCD)
+                if specOut.brightDust[tx, ty] && settings.dustLightDetection && edgePen < edgeGate && textPen < textGate && !specBlockedBright {
+                    role |= 1
+                    let sz = max(zWhite[tIdx], max(zDustThresh + 0.6, wthMax[tIdx] / max(bgNoise[tIdx], 0.004)))
+                    zBest = max(zBest, sz)
+                    cBest = max(cBest, max(wthMax[tIdx], 0.055))
+                }
+                if specOut.darkDust[tx, ty] && settings.dustDarkDetection && edgePen < edgeGate && textPen < textGate {
+                    role |= 2
+                    let sz = max(zBlack[tIdx], max(zDustThresh + 0.6, bthMax[tIdx] / max(bgNoise[tIdx], 0.004)))
+                    zBest = max(zBest, sz)
+                    cBest = max(cBest, max(bthMax[tIdx], 0.043))
+                }
+                if specOut.hair[tx, ty] && edgePen < hairEdgeGate && textPen < hairTextGate {
+                    role |= 4
+                    let isBr = wthMax[tIdx] >= bthMax[tIdx]
+                    if (isBr && settings.dustLightDetection) || (!isBr && settings.dustDarkDetection) {
+                        role |= (isBr ? 1 : 2)
+                        let amp = max(wthMax[tIdx], bthMax[tIdx])
+                        zBest = max(zBest, max(zDustThresh + 0.8, amp / max(bgNoise[tIdx], 0.004)))
+                        cBest = max(cBest, max(amp, 0.025))
+                    }
+                }
+
+                // Hybrid ANE fusion: collect ANE protect/defect probabilities & hysteresis-inject true ANE hits
+                if aneMaps != nil {
+                    let aneDef = max(aneBright, max(aneDark, aneHair))
+                    let hasStructureOrNoise = bgNoise[tIdx] >= 0.002 || maps.edgeShield[tIdx] >= 0.12 || maps.textShield[tIdx] >= 0.12
+                    if aneProt >= 0.60 && hasStructureOrNoise && cBest < 0.30 && aneDef < 0.42 {
+                        if role != 0 {
+                            suppressedProtectCount += 1
+                        }
+                        role = 0
+                        zBest = 0
+                        cBest = 0
+                    } else if aneProt < 0.52 {
+                        let minAneGate: Float = role != 0 ? 0.24 : 0.42
+                        if aneHair >= minAneGate && edgePen < hairEdgeGate && textPen < hairTextGate {
+                            role |= 4
+                            role |= (wthMax[tIdx] >= bthMax[tIdx] ? 1 : 2)
+                            zBest = max(zBest, 4.0 + 4.5 * aneHair)
+                            cBest = max(cBest, max(0.035, max(wthMax[tIdx], bthMax[tIdx])))
+                        } else if aneBright >= minAneGate && edgePen < edgeGate && textPen < textGate {
+                            role |= 1
+                            zBest = max(zBest, 3.8 + 4.5 * aneBright)
+                            cBest = max(cBest, max(0.045, wthMax[tIdx]))
+                        } else if aneDark >= minAneGate && edgePen < edgeGate && textPen < textGate {
+                            role |= 2
+                            zBest = max(zBest, 3.8 + 4.5 * aneDark)
+                            cBest = max(cBest, max(0.045, bthMax[tIdx]))
+                        }
                     }
                 }
 
@@ -769,8 +1114,9 @@ public enum DefectDetector: Sendable {
                     let tx = coreLocalX0 + nx
                     let ty = coreLocalY0 + ny
                     let tIdx = ty * w + tx
+                    guard effectiveZone[tIdx] != 0, !specOut.digitProtectMask[tx, ty] else { continue }
                     let edgePen = maps.edgeShield[tIdx] * settings.edgeProtectionStrength
-                    let textPen = maps.textShield[tIdx]
+                    let textPen = maps.textShield[tIdx] * textProtScale
                     let growEdgeGate: Float = highRecallMode ? 0.46 : 0.36
                     let growTextGate: Float = highRecallMode ? 0.52 : 0.42
                     guard edgePen < growEdgeGate && textPen < growTextGate else { continue }
@@ -813,8 +1159,9 @@ public enum DefectDetector: Sendable {
                 guard seedRole[cIdx] == 0 else { continue }
                 let tx = coreLocalX0 + cx
                 let tIdx = tileRow + tx
+                guard effectiveZone[tIdx] != 0, !specOut.digitProtectMask[tx, ty] else { continue }
                 let edgePen = maps.edgeShield[tIdx] * settings.edgeProtectionStrength
-                let textPen = maps.textShield[tIdx]
+                let textPen = maps.textShield[tIdx] * textProtScale
                 guard textPen < rimTextGate && edgePen < rimEdgeGate else { continue }
 
                 var neighborRole: UInt8 = 0
@@ -916,8 +1263,9 @@ public enum DefectDetector: Sendable {
                     guard !passAMoat[cIdx] else { continue }
                     let tx = coreLocalX0 + cx
                     let tIdx = tileRow + tx
+                    guard effectiveZone[tIdx] != 0, !specOut.digitProtectMask[tx, ty] else { continue }
                     let edgePen = maps.edgeShield[tIdx] * settings.edgeProtectionStrength
-                    let textPen = maps.textShield[tIdx]
+                    let textPen = maps.textShield[tIdx] * textProtScale
                     guard edgePen < 0.50 && textPen < 0.55 else { continue }
 
                     let dx2 = min(tx >> 1, dw - 1)
@@ -980,8 +1328,9 @@ public enum DefectDetector: Sendable {
                         let tx = coreLocalX0 + nx
                         let ty = coreLocalY0 + ny
                         let tIdx = ty * w + tx
+                        guard effectiveZone[tIdx] != 0, !specOut.digitProtectMask[tx, ty] else { continue }
                         let edgePen = maps.edgeShield[tIdx] * settings.edgeProtectionStrength
-                        let textPen = maps.textShield[tIdx]
+                        let textPen = maps.textShield[tIdx] * textProtScale
                         guard edgePen < 0.48 && textPen < 0.52 else { continue }
                         let dIdx = min(ty >> 1, dh - 1) * dw + min(tx >> 1, dw - 1)
                         if sRole == 1 && zWC[dIdx] >= 2.10 && wthCoarse[dIdx] >= 0.011 {
@@ -1100,6 +1449,10 @@ public enum DefectDetector: Sendable {
             var refTexTanY: Float = 0
             var hasTexTanRef = false
             var touchesSeam = false
+            var sumAneProtect: Float = 0
+            var maxAneProtect: Float = 0
+            var sumAneDefect: Float = 0
+            var maxAneDefect: Float = 0
 
             while head < queue.count {
                 let cur = queue[head]
@@ -1134,6 +1487,16 @@ public enum DefectDetector: Sendable {
                 let tx = coreLocalX0 + cx
                 let ty = coreLocalY0 + cy
                 let tIdx = ty * w + tx
+                if let aMaps = aneMaps {
+                    let pProt = aMaps.protect[tIdx]
+                    let pB = settings.dustLightDetection ? aMaps.brightDust[tIdx] : 0.0
+                    let pD = settings.dustDarkDetection ? aMaps.darkDust[tIdx] : 0.0
+                    let pDef = max(pB, max(pD, aMaps.hair[tIdx]))
+                    sumAneProtect += pProt
+                    if pProt > maxAneProtect { maxAneProtect = pProt }
+                    sumAneDefect += pDef
+                    if pDef > maxAneDefect { maxAneDefect = pDef }
+                }
                 sumChromaContrast += chromaAnomaly[tIdx]
                 sumBgNoise += bgNoise[tIdx]
                 let isBrightSym = (role & 1) != 0 && (role & 2) == 0
@@ -1245,7 +1608,11 @@ public enum DefectDetector: Sendable {
                 sumBgNoise: sumBgNoise,
                 sumTexTanX: sumTexTanX,
                 sumTexTanY: sumTexTanY,
-                touchesInternalSeam: touchesSeam
+                touchesInternalSeam: touchesSeam,
+                sumAneProtect: sumAneProtect,
+                maxAneProtect: maxAneProtect,
+                sumAneDefect: sumAneDefect,
+                maxAneDefect: maxAneDefect
             ))
         }
 
@@ -1265,8 +1632,176 @@ public enum DefectDetector: Sendable {
 
         return TileDetectionOutput(
             candidates: candidates,
-            protectionMaps: retainProtectionMaps ? maps : nil
+            protectionMaps: retainProtectionMaps ? maps : nil,
+            specializedMs: specElapsedMs,
+            aneMs: aneElapsedMs,
+            suppressedZoneCount: suppressedZoneCount,
+            suppressedProtectCount: suppressedProtectCount
         )
+    }
+
+    private static func runSpecializedDetectorsForTile(
+        luma: [Float],
+        width: Int,
+        height: Int,
+        tileRect: PixelRect,
+        effectiveZone: [UInt8],
+        explicitProtect: [UInt8],
+        textShield: [Float],
+        profile: MaterialProfile,
+        settings: RetouchSettings,
+        zones: [RetouchZone]
+    ) -> (brightDust: BitMask, darkDust: BitMask, hair: BitMask, digitProtectMask: BitMask) {
+        let count = width * height
+        var bright = BitMask(width: width, height: height)
+        var dark = BitMask(width: width, height: height)
+        var hair = BitMask(width: width, height: height)
+        var digitProtect = BitMask(width: width, height: height)
+
+        let enabledMatZones = zones.filter {
+            $0.enabled && $0.kind != .protect && (
+                $0.kind == .materialFDM ||
+                $0.kind == .materialPlastic ||
+                $0.kind == .materialGlass ||
+                $0.materialOverride != nil
+            ) && !$0.rect.intersection(tileRect).isEmpty
+        }
+
+        if enabledMatZones.isEmpty {
+            switch profile {
+            case .fdmDark:
+                var cfg = SpecializedDetectors.FDMRowConfig.darkFDM(sensitivity: settings.sensitivity)
+                cfg.dilatePx = 0
+                let out = SpecializedDetectors.detectFDM1DRows(
+                    luma: luma, width: width, height: height,
+                    inclusionMask: effectiveZone, protectMask: explicitProtect, textShield: textShield,
+                    config: cfg
+                )
+                return (out.brightDustMask, out.darkDustMask, out.hairMask, digitProtect)
+            case .fdmLight:
+                var cfg = SpecializedDetectors.FDMRowConfig.lightFDM(sensitivity: settings.sensitivity)
+                cfg.dilatePx = 0
+                let out = SpecializedDetectors.detectFDM1DRows(
+                    luma: luma, width: width, height: height,
+                    inclusionMask: effectiveZone, protectMask: explicitProtect, textShield: textShield,
+                    config: cfg
+                )
+                return (out.brightDustMask, out.darkDustMask, out.hairMask, digitProtect)
+            case .fdmPrint:
+                var cfg = SpecializedDetectors.FDMRowConfig.lightFDM(sensitivity: settings.sensitivity)
+                cfg.detectBright = settings.dustLightDetection
+                cfg.detectDark = settings.dustDarkDetection
+                cfg.maxBrightBgLuma = 0.88
+                cfg.minDarkBgLuma = 0.22
+                cfg.dilatePx = 0
+                let out = SpecializedDetectors.detectFDM1DRows(
+                    luma: luma, width: width, height: height,
+                    inclusionMask: effectiveZone, protectMask: explicitProtect, textShield: textShield,
+                    config: cfg
+                )
+                return (out.brightDustMask, out.darkDustMask, out.hairMask, digitProtect)
+            case .glassDisplay:
+                var cfg = SpecializedDetectors.GlassDisplayConfig.tuned(sensitivity: settings.sensitivity)
+                cfg.dilatePx = 0
+                let out = SpecializedDetectors.detectGlassDisplay(
+                    luma: luma, width: width, height: height,
+                    inclusionMask: effectiveZone, protectMask: explicitProtect,
+                    config: cfg
+                )
+                return (out.brightDustMask, out.darkDustMask, out.hairMask, out.protectMask)
+            case .mattePlastic, .glossyPlastic:
+                var cfg = SpecializedDetectors.SmoothPlasticConfig.tuned(
+                    sensitivity: settings.sensitivity,
+                    hairSensitivity: settings.hairSensitivity
+                )
+                cfg.detectBright = settings.dustLightDetection
+                cfg.detectDark = settings.dustDarkDetection
+                cfg.dilatePx = 0
+                let out = SpecializedDetectors.detectSmoothPlastic(
+                    luma: luma, width: width, height: height,
+                    inclusionMask: effectiveZone, protectMask: explicitProtect, textShield: textShield,
+                    config: cfg
+                )
+                return (out.brightDustMask, out.darkDustMask, out.hairMask, digitProtect)
+            case .metal, .brushedMetal, .complexTexture, .custom:
+                return (bright, dark, hair, digitProtect)
+            }
+        }
+
+        // Partition pixels in tileRect by material zone bucket
+        var fdmMask = [UInt8](repeating: 0, count: count)
+        var plasticMask = [UInt8](repeating: 0, count: count)
+        var glassMask = [UInt8](repeating: 0, count: count)
+        var anyFDM = false
+        var anyPlastic = false
+        var anyGlass = false
+
+        for ly in 0..<height {
+            let gy = tileRect.y + ly
+            let row = ly * width
+            for lx in 0..<width where effectiveZone[row + lx] != 0 {
+                let gx = tileRect.x + lx
+                let mat = ZoneMaskCombiner.dominantMaterialProfile(atX: gx, y: gy, zones: zones, defaultProfile: profile)
+                switch mat {
+                case .fdmPrint, .fdmDark, .fdmLight:
+                    fdmMask[row + lx] = 1
+                    anyFDM = true
+                case .glassDisplay:
+                    glassMask[row + lx] = 1
+                    anyGlass = true
+                case .mattePlastic, .glossyPlastic:
+                    plasticMask[row + lx] = 1
+                    anyPlastic = true
+                default:
+                    break
+                }
+            }
+        }
+
+        if anyFDM {
+            var cfg = SpecializedDetectors.FDMRowConfig.lightFDM(sensitivity: settings.sensitivity)
+            cfg.detectBright = settings.dustLightDetection
+            cfg.detectDark = settings.dustDarkDetection
+            cfg.dilatePx = 0
+            let out = SpecializedDetectors.detectFDM1DRows(
+                luma: luma, width: width, height: height,
+                inclusionMask: fdmMask, protectMask: explicitProtect, textShield: textShield,
+                config: cfg
+            )
+            bright.union(out.brightDustMask)
+            dark.union(out.darkDustMask)
+            hair.union(out.hairMask)
+        }
+        if anyPlastic {
+            var cfg = SpecializedDetectors.SmoothPlasticConfig.tuned(
+                sensitivity: settings.sensitivity,
+                hairSensitivity: settings.hairSensitivity
+            )
+            cfg.detectBright = settings.dustLightDetection
+            cfg.detectDark = settings.dustDarkDetection
+            cfg.dilatePx = 0
+            let out = SpecializedDetectors.detectSmoothPlastic(
+                luma: luma, width: width, height: height,
+                inclusionMask: plasticMask, protectMask: explicitProtect, textShield: textShield,
+                config: cfg
+            )
+            bright.union(out.brightDustMask)
+            dark.union(out.darkDustMask)
+            hair.union(out.hairMask)
+        }
+        if anyGlass {
+            var cfg = SpecializedDetectors.GlassDisplayConfig.tuned(sensitivity: settings.sensitivity)
+            cfg.dilatePx = 0
+            let out = SpecializedDetectors.detectGlassDisplay(
+                luma: luma, width: width, height: height,
+                inclusionMask: glassMask, protectMask: explicitProtect,
+                config: cfg
+            )
+            bright.union(out.brightDustMask)
+            digitProtect.union(out.protectMask)
+        }
+
+        return (bright, dark, hair, digitProtect)
     }
 
     @inline(__always)
@@ -1393,8 +1928,9 @@ public enum DefectDetector: Sendable {
                 let ln = sampleExtrap(fx - dx, fy - dy)
                 let dp = sign * (center - lp)
                 let dn = sign * (center - ln)
-                // Must stand out on both sides (rejects step-edge flanking halos)
+                // Must stand out on both sides and not straddle a sustained asymmetric step > 0.11
                 guard dp >= sideFloor && dn >= sideFloor else { return 0.0 }
+                if abs(lp - ln) > max(0.11, 2.2 * min(dp, dn)) { return 0.0 }
                 return 0.5 * (dp + dn)
             }
 
@@ -1590,6 +2126,10 @@ public enum DefectDetector: Sendable {
             var refTexTanX: Float = 0
             var refTexTanY: Float = 0
             var hasTexTanRef = false
+            var sumAneProtect: Float = 0
+            var maxAneProtect: Float = 0
+            var sumAneDefect: Float = 0
+            var maxAneDefect: Float = 0
 
             for item in group {
                 unionMask.union(
@@ -1644,6 +2184,10 @@ public enum DefectDetector: Sendable {
                     sumTexTanX += ttx
                     sumTexTanY += tty
                 }
+                sumAneProtect += item.sumAneProtect
+                maxAneProtect = max(maxAneProtect, item.maxAneProtect)
+                sumAneDefect += item.sumAneDefect
+                maxAneDefect = max(maxAneDefect, item.maxAneDefect)
             }
 
             result.append(TileCandidate(
@@ -1670,7 +2214,11 @@ public enum DefectDetector: Sendable {
                 sumBgNoise: sumBgNoise,
                 sumTexTanX: sumTexTanX,
                 sumTexTanY: sumTexTanY,
-                touchesInternalSeam: false
+                touchesInternalSeam: false,
+                sumAneProtect: sumAneProtect,
+                maxAneProtect: maxAneProtect,
+                sumAneDefect: sumAneDefect,
+                maxAneDefect: maxAneDefect
             ))
         }
 
@@ -1962,7 +2510,8 @@ public enum DefectDetector: Sendable {
         buffer: ImageBuffer16,
         imageWidth: Int,
         imageHeight: Int,
-        settings: RetouchSettings
+        settings: RetouchSettings,
+        useDenseANEFusion: Bool = false
     ) -> [DefectCandidate] {
         var validItems: [(item: TileCandidate, eval: EvaluatedProposal)] = []
         validItems.reserveCapacity(raw.count)
@@ -1975,6 +2524,133 @@ public enum DefectDetector: Sendable {
 
         var out: [DefectCandidate] = []
         out.reserveCapacity(validItems.count)
+
+        if useDenseANEFusion {
+            for entry in validItems {
+                let item = entry.item
+                let e = entry.eval
+                let fArea = Float(max(1, e.area))
+                let aneProtMean = item.sumAneProtect / fArea
+                let aneDefMax = item.maxAneDefect
+                let aneDefMean = item.sumAneDefect / fArea
+                let meanBgNoise = item.sumBgNoise / fArea
+                let meanEdge = item.sumEdge / fArea
+                let meanText = item.sumText / fArea
+
+                // 1. ANE protectFeature veto (wood grain, digits, specular edges, chamfer seams)
+                // Exempt ultra-clean low-noise sharp specks, subtle clean-surface specks, & verified cross-ridge hairs.
+                let cleanSurfaceSharpSpeck = e.defectType != .hairOrLint
+                    && e.area <= 140
+                    && e.meanZ >= 4.2
+                    && e.meanRawContrast >= 0.10
+                    && meanText < 0.25
+                    && meanEdge < 0.25
+                    && meanBgNoise < 0.005
+                let cleanSurfaceSubtleSpeck = e.defectType != .hairOrLint
+                    && e.area <= 80
+                    && e.meanZ >= 2.8
+                    && e.meanRawContrast >= 0.025
+                    && meanText < 0.12
+                    && meanEdge < 0.12
+                    && meanBgNoise < 0.002
+                    && aneProtMean < 0.78
+                let cleanSurfaceCrossHair = e.defectType == .hairOrLint
+                    && e.passesClassicalGuards
+                    && e.meanZ >= 4.2
+                    && e.meanRawContrast >= 0.08
+                    && meanText < 0.25
+                    && meanEdge < 0.25
+                let aneProtVeto = (aneProtMean >= 0.42 || (aneProtMean >= 0.32 && aneDefMax < 0.30))
+                if aneProtVeto && !cleanSurfaceSharpSpeck && !cleanSurfaceSubtleSpeck && !cleanSurfaceCrossHair {
+                    continue
+                }
+
+                // 2. Uncorroborated physics clutter suppression when ANE sees no defect (< 0.20)
+                let isUncorroborated = aneDefMax < 0.20
+                var uncorroboratedCanConfirm = false
+                if isUncorroborated {
+                    guard e.passesClassicalGuards, meanBgNoise < 0.006, meanEdge < 0.20, meanText < 0.18 else {
+                        continue
+                    }
+                    if e.defectType == .smudge && (e.area > 600 || meanBgNoise >= 0.004 || meanEdge >= 0.15) {
+                        continue
+                    }
+                    if e.defectType == .hairOrLint {
+                        guard e.meanZ >= 3.5, e.meanRawContrast >= 0.04, e.area <= 2000 else { continue }
+                        uncorroboratedCanConfirm = true
+                    } else if e.area <= 140 && e.meanZ >= 3.8 && e.meanRawContrast >= 0.08 {
+                        uncorroboratedCanConfirm = true
+                    } else if e.area <= 120 && e.meanZ >= 2.8 && e.meanRawContrast >= 0.025 {
+                        uncorroboratedCanConfirm = false
+                    } else {
+                        continue
+                    }
+                } else {
+                    if !e.passesClassicalGuards && aneDefMax < 0.42 {
+                        continue
+                    }
+                }
+
+                // 3. Fuse ANE + Classical Physics confidence calibration
+                let aneCore = 0.65 * aneDefMax + 0.35 * aneDefMean
+                let aneConf: Float
+                if aneCore >= 0.55 {
+                    let t = min(1.0, (aneCore - 0.55) / 0.35)
+                    aneConf = min(0.99, 0.81 + t * 0.17)
+                } else if aneCore >= 0.34 {
+                    aneConf = 0.46 + ((aneCore - 0.34) / 0.21) * 0.24
+                } else {
+                    aneConf = aneCore * 1.15
+                }
+
+                let chromaBoost: Float = e.meanChromaContrast >= 0.045
+                    ? min(0.18, (e.meanChromaContrast - 0.03) * 1.4)
+                    : 0.0
+                let physConf = min(max(e.stage1Confidence + chromaBoost, 0.0), 0.99)
+
+                var finalConf: Float
+                if aneProtVeto && (cleanSurfaceSharpSpeck || cleanSurfaceCrossHair) {
+                    finalConf = (e.meanZ >= 5.2 && e.meanRawContrast >= 0.15)
+                        ? physConf
+                        : min(physConf, settings.confidenceAutoThreshold - 0.03)
+                } else if aneProtVeto && cleanSurfaceSubtleSpeck {
+                    finalConf = min(physConf, settings.confidenceAutoThreshold - 0.03)
+                } else if isUncorroborated {
+                    finalConf = uncorroboratedCanConfirm ? physConf : min(physConf, settings.confidenceAutoThreshold - 0.03)
+                } else {
+                    let boost: Float = (aneDefMax >= 0.34 && e.passesClassicalGuards) ? 0.06 : 0.0
+                    finalConf = min(0.99, max(physConf, aneConf) + boost)
+                }
+
+                guard finalConf >= 0.46 else { continue }
+                let tier: ConfidenceTier = finalConf >= settings.confidenceAutoThreshold ? .confirmed : .uncertain
+                let semClass = DustPatchClassifier.semanticClass(from: e.defectType)
+
+                out.append(DefectCandidate(
+                    type: e.defectType,
+                    confidence: finalConf,
+                    tier: tier,
+                    bounds: e.clampedBounds,
+                    area: e.area,
+                    aspectRatio: e.aspectRatio,
+                    meanContrastSigma: e.meanZ,
+                    recommendedAlgorithm: e.recommendedAlgorithm,
+                    isEnabled: true,
+                    localMask: item.localMask,
+                    semanticClass: semClass,
+                    classifierScore: aneDefMax > 0.01 ? aneCore : nil,
+                    chromaContrast: e.meanChromaContrast
+                ))
+            }
+            out.sort { lhs, rhs in
+                if abs(lhs.confidence - rhs.confidence) > 1e-4 {
+                    return lhs.confidence > rhs.confidence
+                }
+                if lhs.bounds.y != rhs.bounds.y { return lhs.bounds.y < rhs.bounds.y }
+                return lhs.bounds.x < rhs.bounds.x
+            }
+            return out
+        }
 
         let useCoreML = settings.useANECascade && DustPatchClassifier.isCoreMLAvailable()
 
@@ -2410,11 +3086,57 @@ public enum DefectDetector: Sendable {
         return refined
     }
 
+    private static func clipCandidatesToZones(
+        _ candidates: [DefectCandidate],
+        zones: [RetouchZone],
+        useZoneMasking: Bool
+    ) -> [DefectCandidate] {
+        let hasConstraints = !zones.isEmpty && (useZoneMasking || zones.contains { $0.enabled && $0.kind == .protect })
+        guard hasConstraints else { return candidates }
+
+        var out: [DefectCandidate] = []
+        out.reserveCapacity(candidates.count)
+        for var c in candidates {
+            var clipped = BitMask(width: c.localMask.width, height: c.localMask.height)
+            var keptArea = 0
+            for ly in 0..<c.localMask.height {
+                let gy = c.bounds.y + ly
+                for lx in 0..<c.localMask.width where c.localMask[lx, ly] {
+                    let gx = c.bounds.x + lx
+                    if ZoneMaskCombiner.isPixelAllowed(x: gx, y: gy, zones: zones, useZoneMasking: useZoneMasking) {
+                        clipped.set(lx, ly, true)
+                        keptArea += 1
+                    }
+                }
+            }
+            guard keptArea > 0 else { continue }
+            if keptArea != c.area, let tight = clipped.boundingRect() {
+                var tightMask = BitMask(width: tight.width, height: tight.height)
+                for y in 0..<tight.height {
+                    for x in 0..<tight.width where clipped[tight.x + x, tight.y + y] {
+                        tightMask.set(x, y, true)
+                    }
+                }
+                c.bounds = PixelRect(
+                    x: c.bounds.x + tight.x,
+                    y: c.bounds.y + tight.y,
+                    width: tight.width,
+                    height: tight.height
+                )
+                c.localMask = tightMask
+                c.area = keptArea
+            }
+            out.append(c)
+        }
+        return out
+    }
+
     private static func buildResult(
         width: Int,
         height: Int,
         candidates: [DefectCandidate],
-        protectionMaps: ProtectionMapSet?
+        protectionMaps: ProtectionMapSet?,
+        diagnostics: DetectionDiagnostics? = nil
     ) -> DetectionResult {
         var confirmed = BitMask(width: width, height: height)
         var uncertain = BitMask(width: width, height: height)
@@ -2434,7 +3156,8 @@ public enum DefectDetector: Sendable {
             candidates: candidates,
             confirmedMask: confirmed,
             uncertainMask: uncertain,
-            protectionMaps: protectionMaps
+            protectionMaps: protectionMaps,
+            diagnostics: diagnostics
         )
     }
 }

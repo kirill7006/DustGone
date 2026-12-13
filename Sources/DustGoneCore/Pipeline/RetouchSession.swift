@@ -14,6 +14,9 @@ public struct SessionSnapshot: Sendable {
     public let uncertainCount: Int
     public let enabledCount: Int
     public let changedPixelCount: Int
+    public let zoneCount: Int
+    public let enabledZoneCount: Int
+    public let zoneCoverageFraction: Float
     public let canUndo: Bool
     public let canRedo: Bool
     public let revision: Int
@@ -31,6 +34,9 @@ public struct SessionSnapshot: Sendable {
         uncertainCount: Int,
         enabledCount: Int,
         changedPixelCount: Int,
+        zoneCount: Int = 0,
+        enabledZoneCount: Int = 0,
+        zoneCoverageFraction: Float = 1.0,
         canUndo: Bool,
         canRedo: Bool,
         revision: Int
@@ -47,6 +53,9 @@ public struct SessionSnapshot: Sendable {
         self.uncertainCount = uncertainCount
         self.enabledCount = enabledCount
         self.changedPixelCount = changedPixelCount
+        self.zoneCount = zoneCount
+        self.enabledZoneCount = enabledZoneCount
+        self.zoneCoverageFraction = zoneCoverageFraction
         self.canUndo = canUndo
         self.canRedo = canRedo
         self.revision = revision
@@ -54,9 +63,16 @@ public struct SessionSnapshot: Sendable {
 }
 
 /// Interactive and automated 16-bit retouching session managing detection, candidate
-/// triage, manual brush/eraser/spot-heal/hair-trace tools with ROI-delta Undo/Redo,
-/// LRU downscaled preview caching, full-resolution restoration, and non-destructive export.
+/// triage, Capture One-style zones (Vision Subject Isolation, Material Zones,
+/// Lab+Sobel Auto Brush, optional SAM 2.1 Tiny), manual brush/eraser/spot-heal/hair-trace
+/// tools with unified ROI-delta + Zone Undo/Redo, LRU downscaled preview caching,
+/// full-resolution restoration, and non-destructive export.
 public actor RetouchSession {
+    private enum SessionUndoAction: Sendable {
+        case pixelEdit
+        case zoneChange(label: String, before: [RetouchZone], after: [RetouchZone])
+    }
+
     public let id: UUID
     public let sourceURL: URL?
     public let originalBuffer: ImageBuffer16
@@ -66,6 +82,7 @@ public actor RetouchSession {
     public private(set) var mode: ProcessingMode
     public private(set) var settings: RetouchSettings
 
+    public private(set) var zones: [RetouchZone] = []
     public private(set) var candidates: [DefectCandidate] = []
     public private(set) var manualBrushMask: BitMask
     public private(set) var manualEraserMask: BitMask
@@ -76,6 +93,10 @@ public actor RetouchSession {
     public private(set) var editHistory: EditHistory
     public private(set) var revision: Int = 0
 
+    private var sessionUndoStack: [SessionUndoAction] = []
+    private var sessionRedoStack: [SessionUndoAction] = []
+    private let maxUndoEntries: Int
+
     public let previewCache: PreviewCache<PreviewCacheKey>
 
     public init(
@@ -84,6 +105,7 @@ public actor RetouchSession {
         profile: MaterialProfile = .mattePlastic,
         mode: ProcessingMode = .automatic,
         settings: RetouchSettings? = nil,
+        zones: [RetouchZone] = [],
         editHistoryCapacity: Int = 100,
         previewCache: PreviewCache<PreviewCacheKey> = PreviewCache()
     ) {
@@ -94,9 +116,11 @@ public actor RetouchSession {
         self.profile = profile
         self.mode = mode
         self.settings = settings ?? profile.defaultSettings
+        self.zones = zones
         self.manualBrushMask = BitMask(width: buffer.width, height: buffer.height)
         self.manualEraserMask = BitMask(width: buffer.width, height: buffer.height)
         self.changedMask = BitMask(width: buffer.width, height: buffer.height)
+        self.maxUndoEntries = max(1, editHistoryCapacity)
         self.editHistory = EditHistory(maxEntries: editHistoryCapacity)
         self.previewCache = previewCache
     }
@@ -106,6 +130,7 @@ public actor RetouchSession {
         profile: MaterialProfile = .mattePlastic,
         mode: ProcessingMode = .automatic,
         settings: RetouchSettings? = nil,
+        zones: [RetouchZone] = [],
         previewCache: PreviewCache<PreviewCacheKey> = PreviewCache()
     ) async throws -> RetouchSession {
         try Task.checkCancellation()
@@ -116,6 +141,7 @@ public actor RetouchSession {
             profile: profile,
             mode: mode,
             settings: settings,
+            zones: zones,
             previewCache: previewCache
         )
     }
@@ -138,10 +164,25 @@ public actor RetouchSession {
         self.settings = newSettings
     }
 
+    public func currentDetectParameters(includeProtectionMaps: Bool = false) -> DetectParameters {
+        DetectParameters(
+            profile: profile,
+            settings: settings,
+            zones: zones,
+            includeProtectionMaps: includeProtectionMaps
+        )
+    }
+
     public func snapshot() -> SessionSnapshot {
         let confirmed = candidates.filter { $0.tier == .confirmed }.count
         let uncertain = candidates.filter { $0.tier == .uncertain }.count
         let enabled = candidates.filter { $0.isEnabled }.count
+        let imageSize = PixelSize(width: workingBuffer.width, height: workingBuffer.height)
+        let coverage = ZoneMaskCombiner.zoneCoverageFraction(
+            imageSize: imageSize,
+            zones: zones,
+            useZoneMasking: settings.useZoneMasking
+        )
         return SessionSnapshot(
             id: id,
             width: workingBuffer.width,
@@ -155,29 +196,317 @@ public actor RetouchSession {
             uncertainCount: uncertain,
             enabledCount: enabled,
             changedPixelCount: changedMask.setPixelCount,
-            canUndo: editHistory.canUndo,
-            canRedo: editHistory.canRedo,
+            zoneCount: zones.count,
+            enabledZoneCount: zones.filter(\.enabled).count,
+            zoneCoverageFraction: coverage,
+            canUndo: !sessionUndoStack.isEmpty || editHistory.canUndo,
+            canRedo: !sessionRedoStack.isEmpty || editHistory.canRedo,
             revision: revision
         )
+    }
+
+    // MARK: - Segmentation & Zones
+
+    @discardableResult
+    public func selectSubjectAuto(
+        maxDimension: Int = SubjectIsolator.defaultMaxDimension
+    ) async throws -> RetouchZone? {
+        try Task.checkCancellation()
+        guard let subject = try SubjectIsolator.isolateSubject(
+            in: workingBuffer,
+            maxDimension: maxDimension,
+            order: 0
+        ) else {
+            return nil
+        }
+        let before = zones
+        zones.removeAll { $0.kind == .subjectAuto }
+        zones.insert(subject, at: 0)
+        normalizeZoneOrders()
+        recordZoneChange(label: "Auto Subject", before: before)
+        return subject
+    }
+
+    @discardableResult
+    public func autoDetectMaterialZones(
+        maxDimension: Int = MaterialZoneClassifier.defaultMaxAnalysisDimension
+    ) async throws -> [RetouchZone] {
+        try Task.checkCancellation()
+        let subject = zones.first { $0.enabled && $0.kind == .subjectAuto }
+        let detected = try MaterialZoneClassifier.classifyZones(
+            in: workingBuffer,
+            subjectZone: subject,
+            maxDimension: maxDimension,
+            startingOrder: 100
+        )
+        let before = zones
+        zones.removeAll { z in
+            z.kind == .materialFDM ||
+            z.kind == .materialPlastic ||
+            z.kind == .materialGlass ||
+            (z.kind == .protect && z.name == "Display Digits Protect")
+        }
+        zones.append(contentsOf: detected)
+        normalizeZoneOrders()
+        recordZoneChange(label: "Auto Material Zones", before: before)
+        return detected
+    }
+
+    @discardableResult
+    public func applyAutoBrushStroke(
+        points: [MaskPoint],
+        brushRadius: Float = 24.0,
+        kind: ZoneKind = .autoBrush,
+        targetZoneID: UUID? = nil,
+        mode: AutoBrushMode = .add,
+        materialOverride: MaterialProfile? = nil,
+        edgeSensitivity: Float = 0.65,
+        colorTolerance: Float = 0.16
+    ) async throws -> RetouchZone? {
+        try Task.checkCancellation()
+        guard !points.isEmpty else { return nil }
+
+        let before = zones
+        let existingIndex = targetZoneID.flatMap { targetID in
+            zones.firstIndex(where: { $0.id == targetID })
+        }
+        let existing = existingIndex.map { zones[$0] }
+
+        let resultZone = try AutoBrushSelector.applyStroke(
+            in: workingBuffer,
+            points: points,
+            brushRadius: brushRadius,
+            kind: existing?.kind ?? kind,
+            materialOverride: materialOverride ?? existing?.materialOverride,
+            existingZone: existing,
+            mode: mode,
+            edgeSensitivity: edgeSensitivity,
+            colorTolerance: colorTolerance,
+            order: existing?.order ?? nextZoneOrder()
+        )
+
+        if let idx = existingIndex {
+            if let updated = resultZone, !updated.rect.isEmpty, !updated.mask.isEmpty {
+                zones[idx] = updated
+            } else {
+                zones.remove(at: idx)
+            }
+        } else if let created = resultZone {
+            zones.append(created)
+        }
+
+        normalizeZoneOrders()
+        recordZoneChange(label: kind == .protect ? "Protect Brush" : "Auto Brush", before: before)
+        return resultZone
+    }
+
+    @discardableResult
+    public func segmentAtPointSAM2(
+        at point: MaskPoint,
+        isForeground: Bool = true,
+        kind: ZoneKind = .manualZone,
+        name: String = "SAM 2 Zone",
+        materialOverride: MaterialProfile? = nil
+    ) async throws -> RetouchZone? {
+        try await segmentAtPointSAM2(
+            points: [SAM2PromptPoint(x: point.x, y: point.y, isForeground: isForeground)],
+            kind: kind,
+            name: name,
+            materialOverride: materialOverride
+        )
+    }
+
+    @discardableResult
+    public func segmentAtPointSAM2(
+        points: [SAM2PromptPoint],
+        kind: ZoneKind = .manualZone,
+        name: String = "SAM 2 Zone",
+        materialOverride: MaterialProfile? = nil
+    ) async throws -> RetouchZone? {
+        try Task.checkCancellation()
+        guard let zone = try await SAM2ZoneSegmenter.shared.segment(
+            in: originalBuffer,
+            points: points,
+            cacheToken: id.uuidString,
+            kind: kind,
+            name: name,
+            materialOverride: materialOverride,
+            order: nextZoneOrder()
+        ) else {
+            return nil
+        }
+        let before = zones
+        zones.append(zone)
+        normalizeZoneOrders()
+        recordZoneChange(label: "SAM 2 Segment", before: before)
+        return zone
+    }
+
+    public func addZone(_ zone: RetouchZone) {
+        let before = zones
+        var inserted = zone
+        if inserted.order == 0 && !zones.isEmpty {
+            inserted.order = nextZoneOrder()
+        }
+        zones.append(inserted)
+        normalizeZoneOrders()
+        recordZoneChange(label: "Add Zone", before: before)
+    }
+
+    public func setZoneEnabled(id zoneID: UUID, enabled: Bool) {
+        guard let idx = zones.firstIndex(where: { $0.id == zoneID }),
+              zones[idx].enabled != enabled else { return }
+        let before = zones
+        zones[idx].enabled = enabled
+        recordZoneChange(label: enabled ? "Enable Zone" : "Disable Zone", before: before)
+    }
+
+    public func setZoneInverted(id zoneID: UUID, inverted: Bool) {
+        guard let idx = zones.firstIndex(where: { $0.id == zoneID }),
+              zones[idx].inverted != inverted else { return }
+        let before = zones
+        zones[idx].inverted = inverted
+        recordZoneChange(label: "Invert Zone", before: before)
+    }
+
+    public func updateZoneMaterial(id zoneID: UUID, material: MaterialProfile?) {
+        guard let idx = zones.firstIndex(where: { $0.id == zoneID }),
+              zones[idx].materialOverride != material else { return }
+        let before = zones
+        zones[idx].materialOverride = material
+        recordZoneChange(label: "Zone Material", before: before)
+    }
+
+    public func deleteZone(id zoneID: UUID) {
+        guard let idx = zones.firstIndex(where: { $0.id == zoneID }) else { return }
+        let before = zones
+        zones.remove(at: idx)
+        normalizeZoneOrders()
+        recordZoneChange(label: "Delete Zone", before: before)
+    }
+
+    public func reorderZones(orderedIDs: [UUID]) {
+        let byID = Dictionary(uniqueKeysWithValues: zones.map { ($0.id, $0) })
+        var reordered: [RetouchZone] = []
+        reordered.reserveCapacity(zones.count)
+        var seen = Set<UUID>()
+        for zid in orderedIDs {
+            if let z = byID[zid], seen.insert(zid).inserted {
+                reordered.append(z)
+            }
+        }
+        for z in zones where !seen.contains(z.id) {
+            reordered.append(z)
+        }
+        guard reordered != zones else { return }
+        let before = zones
+        zones = reordered
+        normalizeZoneOrders()
+        recordZoneChange(label: "Reorder Zones", before: before)
+    }
+
+    public func clearZones() {
+        guard !zones.isEmpty else { return }
+        let before = zones
+        zones.removeAll()
+        recordZoneChange(label: "Clear Zones", before: before)
+    }
+
+    private func nextZoneOrder() -> Int {
+        (zones.map(\.order).max() ?? -1) + 10
+    }
+
+    private func normalizeZoneOrders() {
+        for i in zones.indices {
+            zones[i].order = i * 10
+        }
+    }
+
+    private func recordZoneChange(label: String, before: [RetouchZone]) {
+        guard before != zones else { return }
+        sessionRedoStack.removeAll(keepingCapacity: false)
+        sessionUndoStack.append(.zoneChange(label: label, before: before, after: zones))
+        if sessionUndoStack.count > maxUndoEntries {
+            sessionUndoStack.removeFirst(sessionUndoStack.count - maxUndoEntries)
+        }
+        bumpRevision()
+    }
+
+    private func recordPixelCommand(_ cmd: EditCommand) {
+        editHistory.record(cmd)
+        sessionRedoStack.removeAll(keepingCapacity: false)
+        sessionUndoStack.append(.pixelEdit)
+        if sessionUndoStack.count > maxUndoEntries {
+            sessionUndoStack.removeFirst(sessionUndoStack.count - maxUndoEntries)
+        }
+        bumpRevision()
     }
 
     // MARK: - Detection & Candidate Triage
 
     @discardableResult
     public func detect(includeProtectionMaps: Bool = false) async throws -> DetectionResult {
+        try await detect(parameters: currentDetectParameters(includeProtectionMaps: includeProtectionMaps))
+    }
+
+    @discardableResult
+    public func detect(parameters: DetectParameters) async throws -> DetectionResult {
         try Task.checkCancellation()
         let result = try await DefectDetector.detect(
             in: workingBuffer,
-            profile: profile,
-            settings: settings,
-            includeProtectionMaps: includeProtectionMaps
+            parameters: parameters
         )
         try Task.checkCancellation()
 
+        // Enforce strict zone safety invariant even if a caller passes custom zones.
+        let filteredCandidates = filterCandidatesByZones(
+            result.candidates,
+            zones: parameters.zones,
+            useZoneMasking: parameters.settings.useZoneMasking
+        )
+
         self.lastDetectionResult = result
-        self.candidates = result.candidates
+        self.candidates = filteredCandidates
         applyModeDefaultsToCandidates()
         return result
+    }
+
+    private func filterCandidatesByZones(
+        _ input: [DefectCandidate],
+        zones activeZones: [RetouchZone],
+        useZoneMasking: Bool
+    ) -> [DefectCandidate] {
+        let hasProtect = activeZones.contains { $0.enabled && $0.kind == .protect }
+        let hasInclusion = useZoneMasking && activeZones.contains { $0.enabled && $0.kind != .protect }
+        guard hasProtect || hasInclusion else { return input }
+
+        let imageSize = PixelSize(width: workingBuffer.width, height: workingBuffer.height)
+        var kept: [DefectCandidate] = []
+        kept.reserveCapacity(input.count)
+        for cand in input {
+            guard !cand.bounds.isEmpty else { continue }
+            let eff = ZoneMaskCombiner.effectiveMask(
+                for: cand.bounds,
+                imageSize: imageSize,
+                zones: activeZones,
+                useZoneMasking: useZoneMasking
+            )
+            var clippedMask = BitMask(width: cand.bounds.width, height: cand.bounds.height)
+            var allowedPixels = 0
+            for ly in 0..<cand.bounds.height {
+                let row = ly * cand.bounds.width
+                for lx in 0..<cand.bounds.width where cand.localMask[lx, ly] && eff[row + lx] != 0 {
+                    clippedMask.set(lx, ly, true)
+                    allowedPixels += 1
+                }
+            }
+            guard allowedPixels > 0 else { continue }
+            var updated = cand
+            updated.localMask = clippedMask
+            updated.area = allowedPixels
+            kept.append(updated)
+        }
+        return kept
     }
 
     private func applyModeDefaultsToCandidates() {
@@ -348,8 +677,7 @@ public actor RetouchSession {
                     beforeRGB8: before8,
                     afterBuffer: workingBuffer
                 )
-                editHistory.record(cmd)
-                bumpRevision()
+                recordPixelCommand(cmd)
             }
         }
 
@@ -421,6 +749,7 @@ public actor RetouchSession {
         algorithm: RestorationAlgorithm,
         options: RestorationOptions
     ) async throws {
+        let imageSize = PixelSize(width: workingBuffer.width, height: workingBuffer.height)
         let roiMask = MaskProcessor.buildROIMask(
             localMask: localMask,
             bounds: bounds,
@@ -434,13 +763,33 @@ public actor RetouchSession {
         )
         guard !roiMask.rect.isEmpty else { return }
 
+        let allowedInROI = ZoneMaskCombiner.effectiveMask(
+            for: roiMask.rect,
+            imageSize: imageSize,
+            zones: zones,
+            useZoneMasking: settings.useZoneMasking
+        )
+
         var boolMask = [Bool](repeating: false, count: roiMask.rect.area)
+        var clippedAlpha = roiMask.featherAlpha
+        var anyAllowed = false
         for ly in 0..<roiMask.rect.height {
             let row = ly * roiMask.rect.width
-            for lx in 0..<roiMask.rect.width where roiMask.binaryMask[lx, ly] {
-                boolMask[row + lx] = true
+            for lx in 0..<roiMask.rect.width {
+                let idx = row + lx
+                if allowedInROI[idx] == 0 {
+                    clippedAlpha[idx] = 0.0
+                } else {
+                    if roiMask.binaryMask[lx, ly] {
+                        boolMask[idx] = true
+                    }
+                    if clippedAlpha[idx] > 0.0 {
+                        anyAllowed = true
+                    }
+                }
             }
         }
+        guard anyAllowed else { return }
 
         let region = RestorationRegion(
             defectType: defectType,
@@ -448,7 +797,7 @@ public actor RetouchSession {
             area: max(1, localMask.setPixelCount),
             roiRect: roiMask.rect,
             mask: boolMask,
-            featherAlpha: roiMask.featherAlpha,
+            featherAlpha: clippedAlpha,
             recommendedAlgorithm: algorithm
         )
 
@@ -465,7 +814,8 @@ public actor RetouchSession {
                 regions: [region],
                 settings: settings,
                 profile: profile,
-                options: options
+                options: options,
+                zones: zones
             )
             workingBuffer = buf
         } catch {
@@ -481,8 +831,7 @@ public actor RetouchSession {
             beforeRGB8: before8,
             afterBuffer: workingBuffer
         )
-        editHistory.record(cmd)
-        bumpRevision()
+        recordPixelCommand(cmd)
     }
 
     // MARK: - Full-Resolution Restoration
@@ -494,7 +843,9 @@ public actor RetouchSession {
     ) async throws -> RestorationResult {
         try Task.checkCancellation()
 
-        // Filter manualBrushMask by manualEraserMask
+        let imageSize = PixelSize(width: workingBuffer.width, height: workingBuffer.height)
+
+        // Filter manualBrushMask by manualEraserMask and active zones
         var effectiveManual: BitMask?
         if !manualBrushMask.isEmpty {
             var filtered = manualBrushMask
@@ -505,13 +856,35 @@ public actor RetouchSession {
                     }
                 }
             }
+            if let manualBounds = filtered.boundingRect(), !manualBounds.isEmpty,
+               (!zones.isEmpty && (settings.useZoneMasking || zones.contains { $0.enabled && $0.kind == .protect })) {
+                let eff = ZoneMaskCombiner.effectiveMask(
+                    for: manualBounds,
+                    imageSize: imageSize,
+                    zones: zones,
+                    useZoneMasking: settings.useZoneMasking
+                )
+                for ly in 0..<manualBounds.height {
+                    let row = ly * manualBounds.width
+                    let gy = manualBounds.y + ly
+                    for lx in 0..<manualBounds.width where eff[row + lx] == 0 {
+                        filtered.set(manualBounds.x + lx, gy, false)
+                    }
+                }
+            }
             if !filtered.isEmpty {
                 effectiveManual = filtered
             }
         }
 
+        let zoneFilteredCandidates = filterCandidatesByZones(
+            candidates,
+            zones: zones,
+            useZoneMasking: settings.useZoneMasking
+        )
+
         // Capture lightweight ROI-delta Undo commands when total defect area is modest
-        let enabled = candidates.filter { $0.isEnabled && !$0.bounds.isEmpty }
+        let enabled = zoneFilteredCandidates.filter { $0.isEnabled && !$0.bounds.isEmpty }
         let totalROIBudget = enabled.reduce(0) { $0 + $1.bounds.expanded(by: settings.roiPadding + 4, clampedToWidth: workingBuffer.width, height: workingBuffer.height).area }
         let recordDeltaRect: PixelRect?
         var before16: [UInt16]?
@@ -537,11 +910,12 @@ public actor RetouchSession {
         do {
             result = try await router.restore(
                 buffer: &buf,
-                candidates: candidates,
+                candidates: zoneFilteredCandidates,
                 manualMask: effectiveManual,
                 settings: settings,
                 profile: profile,
                 options: options,
+                zones: zones,
                 progress: progress
             )
             workingBuffer = buf
@@ -562,10 +936,11 @@ public actor RetouchSession {
                 afterBuffer: workingBuffer,
                 affectedDefectIDs: enabled.map { $0.id }
             )
-            editHistory.record(cmd)
+            recordPixelCommand(cmd)
+        } else {
+            bumpRevision()
         }
 
-        bumpRevision()
         return result
     }
 
@@ -573,6 +948,21 @@ public actor RetouchSession {
 
     @discardableResult
     public func undo() -> Bool {
+        if let action = sessionUndoStack.popLast() {
+            switch action {
+            case .pixelEdit:
+                guard let cmd = editHistory.undo(on: &workingBuffer) else { return false }
+                syncChangedMask(in: cmd.rect)
+                sessionRedoStack.append(.pixelEdit)
+                bumpRevision()
+                return true
+            case .zoneChange(let label, let before, let after):
+                self.zones = before
+                sessionRedoStack.append(.zoneChange(label: label, before: before, after: after))
+                bumpRevision()
+                return true
+            }
+        }
         guard let cmd = editHistory.undo(on: &workingBuffer) else { return false }
         syncChangedMask(in: cmd.rect)
         bumpRevision()
@@ -581,18 +971,38 @@ public actor RetouchSession {
 
     @discardableResult
     public func redo() -> Bool {
+        if let action = sessionRedoStack.popLast() {
+            switch action {
+            case .pixelEdit:
+                guard let cmd = editHistory.redo(on: &workingBuffer) else { return false }
+                syncChangedMask(in: cmd.rect)
+                sessionUndoStack.append(.pixelEdit)
+                bumpRevision()
+                return true
+            case .zoneChange(let label, let before, let after):
+                self.zones = after
+                sessionUndoStack.append(.zoneChange(label: label, before: before, after: after))
+                bumpRevision()
+                return true
+            }
+        }
         guard let cmd = editHistory.redo(on: &workingBuffer) else { return false }
         syncChangedMask(in: cmd.rect)
         bumpRevision()
         return true
     }
 
-    public func resetToOriginal() {
+    public func resetToOriginal(clearZones: Bool = false) {
         workingBuffer = originalBuffer
         manualBrushMask.clearAll()
         manualEraserMask.clearAll()
         changedMask.clearAll()
         editHistory.clear()
+        sessionUndoStack.removeAll(keepingCapacity: false)
+        sessionRedoStack.removeAll(keepingCapacity: false)
+        if clearZones {
+            zones.removeAll()
+        }
         lastRestorationResult = nil
         bumpRevision()
     }

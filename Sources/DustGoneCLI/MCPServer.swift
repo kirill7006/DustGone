@@ -101,8 +101,15 @@ public enum MCPServer {
                     "type": "object",
                     "properties": [
                         "path": ["type": "string", "description": "Absolute path to input image"],
-                        "profile": ["type": "string", "description": "Material profile (mattePlastic, glossyPlastic, metal, brushedMetal, fdmPrint, complexTexture, custom)"],
+                        "profile": ["type": "string", "description": "Material profile (mattePlastic, glossyPlastic, metal, brushedMetal, fdmPrint, fdmDark, fdmLight, glassDisplay, complexTexture, custom)"],
                         "mode": ["type": "string", "description": "Processing mode (automatic, semiAutomatic, manual)"],
+                        "detectorBackend": ["type": "string", "description": "Detector backend (hybrid, classicalPhysics, denseANE)"],
+                        "autoIsolateSubject": ["type": "boolean", "description": "Auto-isolate foreground subject via Vision ANE (default: true)"],
+                        "autoDetectMaterialZones": ["type": "boolean", "description": "Auto-classify FDM/Plastic/Glass & LCD digit zones (default: true)"],
+                        "useZoneMasking": ["type": "boolean", "description": "Restrict detection/restoration to active inclusion zones (default: true)"],
+                        "dustLightDetection": ["type": "boolean", "description": "Enable bright dust detection"],
+                        "dustDarkDetection": ["type": "boolean", "description": "Enable dark dust detection"],
+                        "textProtectionStrength": ["type": "number", "description": "Text & digit protection strength 0.0-1.0"],
                         "useANECascade": ["type": "boolean", "description": "Enable Stage 2 ANE semantic cascade classifier (default: true)"],
                         "haloRefinementStrength": ["type": "number", "description": "HaloRefiner optical+USM halo capture strength 0.0-1.0 (default: 0.75)"],
                         "linearLightRestoration": ["type": "boolean", "description": "Use scene-linear light restoration (default: true)"]
@@ -118,8 +125,15 @@ public enum MCPServer {
                     "properties": [
                         "inputPath": ["type": "string", "description": "Absolute path to source image"],
                         "outputPath": ["type": "string", "description": "Non-destructive output file path (required unless dryRun is true)"],
-                        "profile": ["type": "string", "description": "Material profile"],
+                        "profile": ["type": "string", "description": "Material profile (mattePlastic, glossyPlastic, metal, brushedMetal, fdmPrint, fdmDark, fdmLight, glassDisplay, complexTexture, custom)"],
                         "mode": ["type": "string", "description": "Processing mode"],
+                        "detectorBackend": ["type": "string", "description": "Detector backend (hybrid, classicalPhysics, denseANE)"],
+                        "autoIsolateSubject": ["type": "boolean", "description": "Auto-isolate foreground subject via Vision ANE (default: true)"],
+                        "autoDetectMaterialZones": ["type": "boolean", "description": "Auto-classify FDM/Plastic/Glass & LCD digit zones (default: true)"],
+                        "useZoneMasking": ["type": "boolean", "description": "Restrict detection/restoration to active inclusion zones (default: true)"],
+                        "dustLightDetection": ["type": "boolean", "description": "Enable bright dust detection"],
+                        "dustDarkDetection": ["type": "boolean", "description": "Enable dark dust detection"],
+                        "textProtectionStrength": ["type": "number", "description": "Text & digit protection strength 0.0-1.0"],
                         "algorithm": ["type": "string", "description": "Restoration algorithm override (adaptive, harmonic, directional, telea, navierStokes, patchTexture, lamaCoreML)"],
                         "allowML": ["type": "boolean", "description": "Allow optional CoreML LaMaFP32 model when available"],
                         "useANECascade": ["type": "boolean", "description": "Enable Stage 2 ANE semantic cascade classifier (default: true)"],
@@ -140,8 +154,15 @@ public enum MCPServer {
                         "inputDir": ["type": "string", "description": "Directory of images to clean"],
                         "inputPaths": ["type": "array", "items": ["type": "string"], "description": "Explicit list of input image paths"],
                         "outputDir": ["type": "string", "description": "Output directory for cleaned images"],
-                        "profile": ["type": "string", "description": "Material profile"],
+                        "profile": ["type": "string", "description": "Material profile (mattePlastic, glossyPlastic, metal, brushedMetal, fdmPrint, fdmDark, fdmLight, glassDisplay, complexTexture, custom)"],
                         "mode": ["type": "string", "description": "Processing mode"],
+                        "detectorBackend": ["type": "string", "description": "Detector backend (hybrid, classicalPhysics, denseANE)"],
+                        "autoIsolateSubject": ["type": "boolean", "description": "Auto-isolate foreground subject via Vision ANE (default: true)"],
+                        "autoDetectMaterialZones": ["type": "boolean", "description": "Auto-classify FDM/Plastic/Glass & LCD digit zones (default: true)"],
+                        "useZoneMasking": ["type": "boolean", "description": "Restrict detection/restoration to active inclusion zones (default: true)"],
+                        "dustLightDetection": ["type": "boolean", "description": "Enable bright dust detection"],
+                        "dustDarkDetection": ["type": "boolean", "description": "Enable dark dust detection"],
+                        "textProtectionStrength": ["type": "number", "description": "Text & digit protection strength 0.0-1.0"],
                         "algorithm": ["type": "string", "description": "Restoration algorithm override"],
                         "allowML": ["type": "boolean", "description": "Allow optional CoreML LaMaFP32"],
                         "useANECascade": ["type": "boolean", "description": "Enable Stage 2 ANE semantic cascade classifier (default: true)"],
@@ -191,7 +212,11 @@ public enum MCPServer {
                 applyV020Arguments(arguments, to: &settings)
                 let url = URL(fileURLWithPath: path)
                 let session = try await RetouchSession.load(url: url, profile: profile, mode: mode, settings: settings)
+                if settings.autoIsolateSubject { _ = try await session.selectSubjectAuto() }
+                if settings.autoDetectMaterialZones { _ = try await session.autoDetectMaterialZones() }
                 let result = try await session.detect(includeProtectionMaps: false)
+                let zones = await session.zones
+                let snap = await session.snapshot()
                 let payload = CLIAnalyzeSummary(
                     inputPath: url.path,
                     width: result.width,
@@ -199,9 +224,15 @@ public enum MCPServer {
                     sourceBitDepth: await session.originalBuffer.sourceBitDepth,
                     profile: profile.rawValue,
                     mode: mode.rawValue,
+                    detectorBackend: (result.diagnostics?.effectiveBackend ?? settings.detectorBackend).rawValue,
                     useANECascade: settings.useANECascade,
                     haloRefinementStrength: settings.haloRefinementStrength,
                     aneCoreMLAvailable: DustPatchClassifier.isCoreMLAvailable(),
+                    dustSegANEAvailable: DustSegANEDetector.isModelAvailable(),
+                    zoneCount: zones.count,
+                    zoneCoverageFraction: snap.zoneCoverageFraction,
+                    zones: zones.map { CLIZoneSummary(from: $0) },
+                    diagnostics: result.diagnostics,
                     candidateCount: result.candidates.count,
                     confirmedCount: result.candidates.filter { $0.tier == .confirmed }.count,
                     uncertainCount: result.candidates.filter { $0.tier == .uncertain }.count,
@@ -210,6 +241,7 @@ public enum MCPServer {
                     hairOrLintCount: result.candidates.filter { $0.type == .hairOrLint }.count,
                     smudgeCount: result.candidates.filter { $0.type == .smudge }.count,
                     totalDetectedPixels: result.allDetectedMask.setPixelCount,
+                    maskOutputPath: nil,
                     candidates: result.candidates.map { CLICandidateSummary(from: $0) }
                 )
                 return try toolSuccessJSON(payload)
@@ -236,6 +268,8 @@ public enum MCPServer {
                 }
 
                 let session = try await RetouchSession.load(url: inputURL, profile: profile, mode: mode, settings: settings)
+                if settings.autoIsolateSubject { _ = try await session.selectSubjectAuto() }
+                if settings.autoDetectMaterialZones { _ = try await session.autoDetectMaterialZones() }
                 let detection = try await session.detect(includeProtectionMaps: false)
                 let options = RestorationOptions(allowML: allowML, algorithmOverride: algorithm)
                 let restoration = try await session.restore(options: options)
@@ -246,18 +280,26 @@ public enum MCPServer {
                     await LaMaInpainter.shared.unload()
                 }
 
+                let zones = await session.zones
+                let snap = await session.snapshot()
                 let payload = CLICleanSummary(
                     inputPath: inputURL.path,
                     outputPath: dryRun ? nil : outputURL.path,
+                    maskOutputPath: nil,
                     dryRun: dryRun,
                     width: await session.workingBuffer.width,
                     height: await session.workingBuffer.height,
                     sourceBitDepth: await session.workingBuffer.sourceBitDepth,
                     profile: profile.rawValue,
                     mode: mode.rawValue,
+                    detectorBackend: (detection.diagnostics?.effectiveBackend ?? settings.detectorBackend).rawValue,
                     useANECascade: settings.useANECascade,
                     haloRefinementStrength: settings.haloRefinementStrength,
                     linearLightRestoration: settings.linearLightRestoration,
+                    zoneCount: zones.count,
+                    zoneCoverageFraction: snap.zoneCoverageFraction,
+                    zones: zones.map { CLIZoneSummary(from: $0) },
+                    diagnostics: detection.diagnostics,
                     detectedCount: detection.candidates.count,
                     appliedCount: restoration.appliedDefectCount,
                     changedPixelCount: restoration.changedMask.setPixelCount,
@@ -297,7 +339,11 @@ public enum MCPServer {
                     var dryItems: [MCPBatchItemPayload] = []
                     for url in inputURLs {
                         let session = try await RetouchSession.load(url: url, profile: profile, mode: mode, settings: settings)
+                        if settings.autoIsolateSubject { _ = try await session.selectSubjectAuto() }
+                        if settings.autoDetectMaterialZones { _ = try await session.autoDetectMaterialZones() }
                         let det = try await session.detect()
+                        let zones = await session.zones
+                        let snap = await session.snapshot()
                         dryItems.append(MCPBatchItemPayload(
                             id: UUID(),
                             inputPath: url.path,
@@ -308,6 +354,9 @@ public enum MCPServer {
                             usedLaMa: false,
                             elapsedSeconds: 0,
                             errorMessage: nil,
+                            zoneCount: zones.count,
+                            zoneCoverageFraction: snap.zoneCoverageFraction,
+                            diagnostics: det.diagnostics,
                             candidates: det.candidates.map { CLICandidateSummary(from: $0) }
                         ))
                     }
@@ -318,6 +367,9 @@ public enum MCPServer {
                         cancelledCount: 0,
                         elapsedSeconds: 0,
                         peakFootprintBytes: ResourceGovernor.currentFootprintBytes(),
+                        detectorBackend: settings.detectorBackend.rawValue,
+                        autoIsolateSubject: settings.autoIsolateSubject,
+                        autoDetectMaterialZones: settings.autoDetectMaterialZones,
                         useANECascade: settings.useANECascade,
                         haloRefinementStrength: settings.haloRefinementStrength,
                         linearLightRestoration: settings.linearLightRestoration,
@@ -331,14 +383,86 @@ public enum MCPServer {
                     let outFile = outputDir.appendingPathComponent("\(stem)_cleaned.\(format.fileExtension)")
                     return BatchItemSpec(inputURL: url, outputURL: outFile, format: format)
                 }
-                let manager = BatchQueueManager()
-                let summary = await manager.processBatch(
-                    items: specs,
-                    profile: profile,
-                    mode: mode,
-                    settings: settings,
-                    restorationOptions: RestorationOptions(allowML: allowML, algorithmOverride: algorithm),
-                    requestedMaxConcurrency: concurrency
+                if !settings.autoIsolateSubject && !settings.autoDetectMaterialZones {
+                    let manager = BatchQueueManager()
+                    let summary = await manager.processBatch(
+                        items: specs,
+                        profile: profile,
+                        mode: mode,
+                        settings: settings,
+                        restorationOptions: RestorationOptions(allowML: allowML, algorithmOverride: algorithm),
+                        requestedMaxConcurrency: concurrency
+                    )
+                    return try toolSuccessJSON(summary)
+                }
+                let batchStart = CFAbsoluteTimeGetCurrent()
+                var batchItems: [MCPBatchItemPayload] = []
+                var peakFootprint = ResourceGovernor.currentFootprintBytes()
+                var completedCount = 0
+                var failedCount = 0
+                for spec in specs {
+                    let t0 = CFAbsoluteTimeGetCurrent()
+                    do {
+                        let session = try await RetouchSession.load(url: spec.inputURL, profile: profile, mode: mode, settings: settings)
+                        if settings.autoIsolateSubject { _ = try await session.selectSubjectAuto() }
+                        if settings.autoDetectMaterialZones { _ = try await session.autoDetectMaterialZones() }
+                        let det = try await session.detect(includeProtectionMaps: false)
+                        let rest = try await session.restore(options: RestorationOptions(allowML: allowML, algorithmOverride: algorithm))
+                        try await session.export(to: spec.outputURL, format: spec.format)
+                        let zones = await session.zones
+                        let snap = await session.snapshot()
+                        completedCount += 1
+                        batchItems.append(MCPBatchItemPayload(
+                            id: spec.id,
+                            inputPath: spec.inputURL.path,
+                            outputPath: spec.outputURL.path,
+                            status: .completed,
+                            detectedCount: det.candidates.count,
+                            appliedCount: rest.appliedDefectCount,
+                            usedLaMa: rest.usedLaMa,
+                            elapsedSeconds: CFAbsoluteTimeGetCurrent() - t0,
+                            errorMessage: nil,
+                            zoneCount: zones.count,
+                            zoneCoverageFraction: snap.zoneCoverageFraction,
+                            diagnostics: det.diagnostics,
+                            candidates: det.candidates.map { CLICandidateSummary(from: $0) }
+                        ))
+                    } catch {
+                        failedCount += 1
+                        batchItems.append(MCPBatchItemPayload(
+                            id: spec.id,
+                            inputPath: spec.inputURL.path,
+                            outputPath: spec.outputURL.path,
+                            status: .failed,
+                            detectedCount: 0,
+                            appliedCount: 0,
+                            usedLaMa: false,
+                            elapsedSeconds: CFAbsoluteTimeGetCurrent() - t0,
+                            errorMessage: error.localizedDescription,
+                            zoneCount: 0,
+                            zoneCoverageFraction: 1.0,
+                            diagnostics: nil,
+                            candidates: []
+                        ))
+                    }
+                    let fp = ResourceGovernor.currentFootprintBytes()
+                    if fp > peakFootprint { peakFootprint = fp }
+                }
+                await LaMaInpainter.shared.unload()
+                let summary = MCPBatchSummaryPayload(
+                    totalCount: specs.count,
+                    completedCount: completedCount,
+                    failedCount: failedCount,
+                    cancelledCount: 0,
+                    elapsedSeconds: CFAbsoluteTimeGetCurrent() - batchStart,
+                    peakFootprintBytes: peakFootprint,
+                    detectorBackend: settings.detectorBackend.rawValue,
+                    autoIsolateSubject: settings.autoIsolateSubject,
+                    autoDetectMaterialZones: settings.autoDetectMaterialZones,
+                    useANECascade: settings.useANECascade,
+                    haloRefinementStrength: settings.haloRefinementStrength,
+                    linearLightRestoration: settings.linearLightRestoration,
+                    items: batchItems
                 )
                 return try toolSuccessJSON(summary)
 
@@ -395,6 +519,31 @@ public enum MCPServer {
         if let linearLight = arguments["linearLightRestoration"] as? Bool {
             settings.linearLightRestoration = linearLight
         }
+        if let backendStr = arguments["detectorBackend"] as? String,
+           let backend = parseDetectorBackend(backendStr) {
+            settings.detectorBackend = backend
+        }
+        if let autoSubj = arguments["autoIsolateSubject"] as? Bool {
+            settings.autoIsolateSubject = autoSubj
+        }
+        if let autoZones = arguments["autoDetectMaterialZones"] as? Bool {
+            settings.autoDetectMaterialZones = autoZones
+        }
+        if let useZones = arguments["useZoneMasking"] as? Bool {
+            settings.useZoneMasking = useZones
+        }
+        if let lightDust = arguments["dustLightDetection"] as? Bool {
+            settings.dustLightDetection = lightDust
+        }
+        if let darkDust = arguments["dustDarkDetection"] as? Bool {
+            settings.dustDarkDetection = darkDust
+        }
+        if let textProt = arguments["textProtectionStrength"] as? NSNumber {
+            settings.textProtectionStrength = min(max(textProt.floatValue, 0.0), 1.0)
+        }
+        if let radius = arguments["inpaintRadius"] as? NSNumber {
+            settings.inpaintRadius = min(max(radius.floatValue, 1.0), 16.0)
+        }
     }
 
     private struct MCPBatchItemPayload: Codable, Sendable {
@@ -407,6 +556,9 @@ public enum MCPServer {
         let usedLaMa: Bool
         let elapsedSeconds: Double
         let errorMessage: String?
+        let zoneCount: Int
+        let zoneCoverageFraction: Float
+        let diagnostics: DetectionDiagnostics?
         let candidates: [CLICandidateSummary]
     }
 
@@ -417,6 +569,9 @@ public enum MCPServer {
         let cancelledCount: Int
         let elapsedSeconds: Double
         let peakFootprintBytes: UInt64
+        let detectorBackend: String
+        let autoIsolateSubject: Bool
+        let autoDetectMaterialZones: Bool
         let useANECascade: Bool
         let haloRefinementStrength: Float
         let linearLightRestoration: Bool

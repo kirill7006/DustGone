@@ -40,6 +40,7 @@ let package = Package(
                 .linkedFramework("Accelerate"),
                 .linkedFramework("Metal"),
                 .linkedFramework("CoreML"),
+                .linkedFramework("Vision"),
                 .linkedFramework("UniformTypeIdentifiers")
             ]
         ),

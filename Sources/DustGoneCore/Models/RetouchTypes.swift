@@ -9,12 +9,29 @@ public enum ProcessingMode: String, Codable, CaseIterable, Sendable {
     case manual
 }
 
+public enum DetectorBackend: String, Codable, CaseIterable, Sendable {
+    case classicalPhysics
+    case denseANE
+    case hybrid
+
+    public var displayName: String {
+        switch self {
+        case .classicalPhysics: return "Classical Physics (16-bit)"
+        case .denseANE: return "Dense ANE Segmentation"
+        case .hybrid: return "Hybrid (Physics + ANE)"
+        }
+    }
+}
+
 public enum MaterialProfile: String, Codable, CaseIterable, Sendable {
     case mattePlastic
     case glossyPlastic
     case metal
     case brushedMetal
     case fdmPrint
+    case fdmDark
+    case fdmLight
+    case glassDisplay
     case complexTexture
     case custom
 
@@ -25,13 +42,20 @@ public enum MaterialProfile: String, Codable, CaseIterable, Sendable {
         case .metal: return "Anodized / Smooth Metal"
         case .brushedMetal: return "Brushed Metal"
         case .fdmPrint: return "FDM 3D Print"
+        case .fdmDark: return "FDM 3D Print (Dark)"
+        case .fdmLight: return "FDM 3D Print (Light)"
+        case .glassDisplay: return "Glass / LCD Display"
         case .complexTexture: return "Complex Texture"
         case .custom: return "Custom"
         }
     }
 
     public var defaultSettings: RetouchSettings {
-        switch self {
+        Self.defaultSettings(for: self)
+    }
+
+    public static func defaultSettings(for profile: MaterialProfile) -> RetouchSettings {
+        switch profile {
         case .mattePlastic:
             return RetouchSettings(
                 sensitivity: 0.60,
@@ -117,6 +141,69 @@ public enum MaterialProfile: String, Codable, CaseIterable, Sendable {
                 roiPadding: 20,
                 confidenceAutoThreshold: 0.80
             )
+        case .fdmDark:
+            return RetouchSettings(
+                sensitivity: 0.56,
+                minDefectArea: 3,
+                maxDefectArea: 40_000,
+                minContrastSigma: 4.0,
+                preservePeriodicRidges: true,
+                ridgeSuppressionStrength: 0.92,
+                specularHighlightProtection: 0.70,
+                edgeProtectionStrength: 0.82,
+                hairSensitivity: 0.78,
+                smudgeSensitivity: 0.42,
+                preferredAlgorithm: .directional,
+                featherRadius: 1.5,
+                roiPadding: 20,
+                confidenceAutoThreshold: 0.76,
+                dustLightDetection: true,
+                dustDarkDetection: false,
+                textProtectionStrength: 0.85,
+                inpaintRadius: 4.0
+            )
+        case .fdmLight:
+            return RetouchSettings(
+                sensitivity: 0.54,
+                minDefectArea: 3,
+                maxDefectArea: 40_000,
+                minContrastSigma: 4.1,
+                preservePeriodicRidges: true,
+                ridgeSuppressionStrength: 0.88,
+                specularHighlightProtection: 0.76,
+                edgeProtectionStrength: 0.82,
+                hairSensitivity: 0.74,
+                smudgeSensitivity: 0.45,
+                preferredAlgorithm: .directional,
+                featherRadius: 1.5,
+                roiPadding: 20,
+                confidenceAutoThreshold: 0.78,
+                dustLightDetection: true,
+                dustDarkDetection: true,
+                textProtectionStrength: 0.85,
+                inpaintRadius: 4.0
+            )
+        case .glassDisplay:
+            return RetouchSettings(
+                sensitivity: 0.55,
+                minDefectArea: 2,
+                maxDefectArea: 30_000,
+                minContrastSigma: 3.9,
+                preservePeriodicRidges: false,
+                ridgeSuppressionStrength: 0.0,
+                specularHighlightProtection: 0.90,
+                edgeProtectionStrength: 0.85,
+                hairSensitivity: 0.68,
+                smudgeSensitivity: 0.65,
+                preferredAlgorithm: .harmonic,
+                featherRadius: 1.5,
+                roiPadding: 14,
+                confidenceAutoThreshold: 0.76,
+                dustLightDetection: true,
+                dustDarkDetection: false,
+                textProtectionStrength: 0.95,
+                inpaintRadius: 3.5
+            )
         case .complexTexture:
             return RetouchSettings(
                 sensitivity: 0.45,
@@ -158,6 +245,14 @@ public struct RetouchSettings: Codable, Equatable, Sendable {
     public var useANECascade: Bool
     public var haloRefinementStrength: Float
     public var linearLightRestoration: Bool
+    public var detectorBackend: DetectorBackend
+    public var useZoneMasking: Bool
+    public var autoIsolateSubject: Bool
+    public var autoDetectMaterialZones: Bool
+    public var dustLightDetection: Bool
+    public var dustDarkDetection: Bool
+    public var textProtectionStrength: Float
+    public var inpaintRadius: Float
 
     public init(
         sensitivity: Float = 0.60,
@@ -176,7 +271,15 @@ public struct RetouchSettings: Codable, Equatable, Sendable {
         confidenceAutoThreshold: Float = 0.75,
         useANECascade: Bool = true,
         haloRefinementStrength: Float = 0.75,
-        linearLightRestoration: Bool = true
+        linearLightRestoration: Bool = true,
+        detectorBackend: DetectorBackend = .hybrid,
+        useZoneMasking: Bool = true,
+        autoIsolateSubject: Bool = true,
+        autoDetectMaterialZones: Bool = true,
+        dustLightDetection: Bool = true,
+        dustDarkDetection: Bool = true,
+        textProtectionStrength: Float = 0.75,
+        inpaintRadius: Float = 4.0
     ) {
         self.sensitivity = sensitivity
         self.minDefectArea = minDefectArea
@@ -195,6 +298,14 @@ public struct RetouchSettings: Codable, Equatable, Sendable {
         self.useANECascade = useANECascade
         self.haloRefinementStrength = haloRefinementStrength
         self.linearLightRestoration = linearLightRestoration
+        self.detectorBackend = detectorBackend
+        self.useZoneMasking = useZoneMasking
+        self.autoIsolateSubject = autoIsolateSubject
+        self.autoDetectMaterialZones = autoDetectMaterialZones
+        self.dustLightDetection = dustLightDetection
+        self.dustDarkDetection = dustDarkDetection
+        self.textProtectionStrength = textProtectionStrength
+        self.inpaintRadius = inpaintRadius
     }
 
     public init(from decoder: Decoder) throws {
@@ -216,6 +327,14 @@ public struct RetouchSettings: Codable, Equatable, Sendable {
         self.useANECascade = try c.decodeIfPresent(Bool.self, forKey: .useANECascade) ?? true
         self.haloRefinementStrength = try c.decodeIfPresent(Float.self, forKey: .haloRefinementStrength) ?? 0.75
         self.linearLightRestoration = try c.decodeIfPresent(Bool.self, forKey: .linearLightRestoration) ?? true
+        self.detectorBackend = try c.decodeIfPresent(DetectorBackend.self, forKey: .detectorBackend) ?? .hybrid
+        self.useZoneMasking = try c.decodeIfPresent(Bool.self, forKey: .useZoneMasking) ?? true
+        self.autoIsolateSubject = try c.decodeIfPresent(Bool.self, forKey: .autoIsolateSubject) ?? true
+        self.autoDetectMaterialZones = try c.decodeIfPresent(Bool.self, forKey: .autoDetectMaterialZones) ?? true
+        self.dustLightDetection = try c.decodeIfPresent(Bool.self, forKey: .dustLightDetection) ?? true
+        self.dustDarkDetection = try c.decodeIfPresent(Bool.self, forKey: .dustDarkDetection) ?? true
+        self.textProtectionStrength = try c.decodeIfPresent(Float.self, forKey: .textProtectionStrength) ?? 0.75
+        self.inpaintRadius = try c.decodeIfPresent(Float.self, forKey: .inpaintRadius) ?? 4.0
     }
 }
 
@@ -256,6 +375,21 @@ public enum RestorationAlgorithm: String, Codable, CaseIterable, Sendable {
 }
 
 // MARK: - Geometry & Masks
+
+public struct PixelSize: Codable, Hashable, Sendable {
+    public var width: Int
+    public var height: Int
+
+    public static let zero = PixelSize(width: 0, height: 0)
+
+    public init(width: Int, height: Int) {
+        self.width = max(0, width)
+        self.height = max(0, height)
+    }
+
+    public var isEmpty: Bool { width <= 0 || height <= 0 }
+    public var area: Int { width * height }
+}
 
 public struct PixelRect: Codable, Hashable, Sendable {
     public var x: Int

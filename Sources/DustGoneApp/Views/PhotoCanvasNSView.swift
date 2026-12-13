@@ -38,6 +38,11 @@ public struct PhotoCanvasNSView: NSViewRepresentable {
         nsView.manualBrushMask = viewModel.manualBrushMask
         nsView.manualEraserMask = viewModel.manualEraserMask
         nsView.mergedMask = viewModel.mergedMask
+        nsView.zones = viewModel.zones
+        nsView.showZoneOverlay = viewModel.showZoneOverlay
+        nsView.useZoneMasking = viewModel.settings.useZoneMasking
+        nsView.selectedZoneID = viewModel.selectedZoneID
+        nsView.autoBrushRadius = viewModel.autoBrushRadius
         nsView.haloRefinementEnabled = viewModel.settings.haloRefinementStrength > 0.01
         nsView.beforeBadgeTitle = L("split.before")
         nsView.afterBadgeTitle = L("split.after")
@@ -90,6 +95,12 @@ public struct PhotoCanvasNSView: NSViewRepresentable {
             }
             view.onHairTrace = { [weak self] points in
                 self?.viewModel.applyHairTrace(guidePoints: points)
+            }
+            view.onAutoBrushStroke = { [weak self] points, kind, isSubtract in
+                self?.viewModel.applyAutoBrushStroke(points: points, kind: kind, isSubtract: isSubtract)
+            }
+            view.onSAM2Click = { [weak self] point, isForeground in
+                self?.viewModel.segmentAtPointSAM2(at: point, isForeground: isForeground)
             }
             view.onToggleCandidate = { [weak self] id in
                 self?.viewModel.toggleCandidate(id: id)
@@ -150,6 +161,30 @@ public final class PhotoCanvasAppKitView: NSView {
     var manualBrushMask: BitMask? { didSet { maskOverlayDirty = true } }
     var manualEraserMask: BitMask? { didSet { maskOverlayDirty = true } }
     var mergedMask: BitMask? { didSet { maskOverlayDirty = true } }
+    var zones: [RetouchZone] = [] {
+        didSet {
+            if zones != oldValue { zoneOverlayDirty = true }
+        }
+    }
+    var showZoneOverlay: Bool = true {
+        didSet {
+            if showZoneOverlay != oldValue {
+                zoneOverlayDirty = true
+                needsDisplay = true
+            }
+        }
+    }
+    var useZoneMasking: Bool = true {
+        didSet {
+            if useZoneMasking != oldValue { zoneOverlayDirty = true }
+        }
+    }
+    var selectedZoneID: UUID? {
+        didSet {
+            if selectedZoneID != oldValue { zoneOverlayDirty = true }
+        }
+    }
+    var autoBrushRadius: Float = 24.0
     var haloRefinementEnabled: Bool = true {
         didSet {
             if oldValue != haloRefinementEnabled { maskOverlayDirty = true }
@@ -166,6 +201,8 @@ public final class PhotoCanvasAppKitView: NSView {
     var onEraserStroke: (([MaskPoint]) -> Void)?
     var onSpotHeal: ((MaskPoint) -> Void)?
     var onHairTrace: (([MaskPoint]) -> Void)?
+    var onAutoBrushStroke: (([MaskPoint], ZoneKind, Bool) -> Void)?
+    var onSAM2Click: ((MaskPoint, Bool) -> Void)?
     var onToggleCandidate: ((UUID) -> Void)?
     var onFilesDropped: (([URL]) -> Void)?
 
@@ -179,9 +216,13 @@ public final class PhotoCanvasAppKitView: NSView {
     private var trackingArea: NSTrackingArea?
     nonisolated(unsafe) private var keyMonitor: Any?
 
-    // Cached Mask Overlay CGImage
+    // Cached Mask & Zone Overlay CGImages
     private var cachedMaskOverlayImage: CGImage?
     private var maskOverlayDirty: Bool = true
+    private var cachedZoneOverlayImage: CGImage?
+    private var zoneOverlayDirty: Bool = false
+    private var zoneOverlayTask: Task<Void, Never>?
+    private var zoneOverlayGeneration: UInt64 = 0
 
     // Pulsing animation for uncertain defects in Semi-Auto mode
     nonisolated(unsafe) private var pulseTimer: Timer?
@@ -208,6 +249,7 @@ public final class PhotoCanvasAppKitView: NSView {
 
     deinit {
         pulseTimer?.invalidate()
+        zoneOverlayTask?.cancel()
         if let keyMonitor {
             NSEvent.removeMonitor(keyMonitor)
         }
@@ -297,6 +339,144 @@ public final class PhotoCanvasAppKitView: NSView {
         }
         if maskOverlayDirty {
             rebuildMaskOverlayImage()
+        }
+        if zoneOverlayDirty {
+            scheduleZoneOverlayRebuild()
+        }
+    }
+
+    private func scheduleZoneOverlayRebuild() {
+        zoneOverlayDirty = false
+        zoneOverlayTask?.cancel()
+        zoneOverlayGeneration &+= 1
+        let gen = zoneOverlayGeneration
+
+        let shouldShow = showZoneOverlay || activeTool.isZoneTool
+        guard shouldShow, !zones.isEmpty, imagePixelWidth > 0, imagePixelHeight > 0 else {
+            cachedZoneOverlayImage = nil
+            return
+        }
+
+        let currentZones = zones
+        let maskingEnabled = useZoneMasking
+        let selZoneID = selectedZoneID
+        let imgW = imagePixelWidth
+        let imgH = imagePixelHeight
+
+        zoneOverlayTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let maxDim = 1100
+            let scale = min(1.0, Double(maxDim) / Double(max(imgW, imgH)))
+            let ovW = max(1, Int((Double(imgW) * scale).rounded()))
+            let ovH = max(1, Int((Double(imgH) * scale).rounded()))
+            var state = [UInt8](repeating: 0, count: ovW * ovH)
+
+            let protectZones = currentZones.filter { $0.enabled && $0.kind == .protect }
+            let primaryZones = currentZones.filter {
+                $0.enabled && ($0.kind == .subjectAuto || $0.kind == .autoBrush || $0.kind == .manualZone)
+            }
+            let materialZones = currentZones.filter {
+                $0.enabled && ($0.kind == .materialFDM || $0.kind == .materialPlastic || $0.kind == .materialGlass)
+            }
+            let inclusionZones = primaryZones.isEmpty ? materialZones : primaryZones
+            let selectedZone = selZoneID.flatMap { id in currentZones.first(where: { $0.id == id && $0.enabled }) }
+
+            // 1 = active inclusion, 2 = protect, 3 = selected inclusion/material highlight
+            for dy in 0..<ovH {
+                if Task.isCancelled { return }
+                let sy = min(imgH - 1, (dy * imgH) / ovH)
+                let rowBase = dy * ovW
+                for dx in 0..<ovW {
+                    let sx = min(imgW - 1, (dx * imgW) / ovW)
+                    var isProtect = false
+                    for pz in protectZones where pz.contains(x: sx, y: sy) {
+                        isProtect = true
+                        break
+                    }
+                    if isProtect {
+                        state[rowBase + dx] = 2
+                        continue
+                    }
+
+                    if let sel = selectedZone, sel.kind != .protect, sel.contains(x: sx, y: sy) {
+                        state[rowBase + dx] = 3
+                        continue
+                    }
+
+                    if maskingEnabled {
+                        for iz in inclusionZones where iz.contains(x: sx, y: sy) {
+                            state[rowBase + dx] = 1
+                            break
+                        }
+                    }
+                }
+            }
+
+            if Task.isCancelled { return }
+
+            var rgba = [UInt8](repeating: 0, count: ovW * ovH * 4)
+            for dy in 0..<ovH {
+                let rowBase = dy * ovW
+                for dx in 0..<ovW {
+                    let s = state[rowBase + dx]
+                    guard s != 0 else { continue }
+                    let idx = (rowBase + dx) * 4
+                    let left = dx > 0 ? state[rowBase + dx - 1] : 0
+                    let right = dx + 1 < ovW ? state[rowBase + dx + 1] : 0
+                    let up = dy > 0 ? state[rowBase - ovW + dx] : 0
+                    let down = dy + 1 < ovH ? state[rowBase + ovW + dx] : 0
+                    let isEdge = (left != s || right != s || up != s || down != s)
+
+                    switch s {
+                    case 1: // Capture One-style subtle teal/green inclusion zone
+                        if isEdge {
+                            rgba[idx] = 44; rgba[idx + 1] = 228; rgba[idx + 2] = 190; rgba[idx + 3] = 212
+                        } else {
+                            rgba[idx] = 32; rgba[idx + 1] = 196; rgba[idx + 2] = 164; rgba[idx + 3] = 48
+                        }
+                    case 2: // Ruby protect mask
+                        if isEdge {
+                            rgba[idx] = 255; rgba[idx + 1] = 90; rgba[idx + 2] = 122; rgba[idx + 3] = 230
+                        } else {
+                            rgba[idx] = 232; rgba[idx + 1] = 52; rgba[idx + 2] = 88; rgba[idx + 3] = 68
+                        }
+                    case 3: // Highlighted selected zone
+                        if isEdge {
+                            rgba[idx] = 86; rgba[idx + 1] = 245; rgba[idx + 2] = 205; rgba[idx + 3] = 238
+                        } else {
+                            rgba[idx] = 52; rgba[idx + 1] = 216; rgba[idx + 2] = 178; rgba[idx + 3] = 74
+                        }
+                    default:
+                        break
+                    }
+                }
+            }
+
+            let data = Data(rgba)
+            let cgImg: CGImage?
+            if let provider = CGDataProvider(data: data as CFData),
+               let cs = CGColorSpace(name: CGColorSpace.sRGB) {
+                cgImg = CGImage(
+                    width: ovW,
+                    height: ovH,
+                    bitsPerComponent: 8,
+                    bitsPerPixel: 32,
+                    bytesPerRow: ovW * 4,
+                    space: cs,
+                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                    provider: provider,
+                    decode: nil,
+                    shouldInterpolate: false,
+                    intent: .defaultIntent
+                )
+            } else {
+                cgImg = nil
+            }
+
+            await MainActor.run { [weak self] in
+                guard let self, self.zoneOverlayGeneration == gen else { return }
+                self.cachedZoneOverlayImage = cgImg
+                self.needsDisplay = true
+            }
         }
     }
 
@@ -512,6 +692,7 @@ public final class PhotoCanvasAppKitView: NSView {
         case .result:
             drawImageFlippedAware(resImg, in: imgRect, context: ctx)
             drawHighResTileIfApplicable(showOriginal: false, imgRect: imgRect, scale: scale, context: ctx)
+            drawZoneOverlayIfEnabled(in: imgRect, context: ctx)
 
         case .original:
             drawImageFlippedAware(origImg, in: imgRect, context: ctx)
@@ -533,6 +714,7 @@ public final class PhotoCanvasAppKitView: NSView {
             ctx.clip(to: CGRect(x: splitX, y: imgRect.minY, width: max(0, imgRect.maxX - splitX), height: imgRect.height))
             drawImageFlippedAware(resImg, in: imgRect, context: ctx)
             drawHighResTileIfApplicable(showOriginal: false, imgRect: imgRect, scale: scale, context: ctx)
+            drawZoneOverlayIfEnabled(in: imgRect, context: ctx)
             ctx.restoreGState()
 
             drawSplitDivider(at: splitX, imgRect: imgRect, context: ctx)
@@ -540,6 +722,7 @@ public final class PhotoCanvasAppKitView: NSView {
         case .maskOverlay:
             drawImageFlippedAware(resImg, in: imgRect, context: ctx)
             drawHighResTileIfApplicable(showOriginal: false, imgRect: imgRect, scale: scale, context: ctx)
+            drawZoneOverlayIfEnabled(in: imgRect, context: ctx)
             if let overlay = cachedMaskOverlayImage {
                 ctx.saveGState()
                 ctx.interpolationQuality = .none
@@ -557,6 +740,15 @@ public final class PhotoCanvasAppKitView: NSView {
         // Active manual stroke preview & hover brush ring
         drawActiveStrokePreview(imgRect: imgRect, scale: scale, context: ctx)
         drawBrushHoverCursor(scale: scale, context: ctx)
+    }
+
+    private func drawZoneOverlayIfEnabled(in imgRect: CGRect, context ctx: CGContext) {
+        guard (showZoneOverlay || activeTool.isZoneTool),
+              let zoneOverlay = cachedZoneOverlayImage else { return }
+        ctx.saveGState()
+        ctx.interpolationQuality = .high
+        drawImageFlippedAware(zoneOverlay, in: imgRect, context: ctx)
+        ctx.restoreGState()
     }
 
     private func drawImageFlippedAware(_ cgImage: CGImage, in rect: CGRect, context ctx: CGContext) {
@@ -736,6 +928,12 @@ public final class PhotoCanvasAppKitView: NSView {
         let strokeColor: NSColor
         let lineW: CGFloat
         switch activeTool {
+        case .autoMaskBrush:
+            strokeColor = NSColor(srgbRed: 0.14, green: 0.84, blue: 0.68, alpha: 0.62)
+            lineW = max(2.0, CGFloat(autoBrushRadius) * 2.0 * scale)
+        case .protectBrush:
+            strokeColor = NSColor(srgbRed: 0.94, green: 0.23, blue: 0.38, alpha: 0.65)
+            lineW = max(2.0, CGFloat(autoBrushRadius) * 2.0 * scale)
         case .maskBrush:
             strokeColor = NSColor(srgbRed: 0.92, green: 0.23, blue: 0.35, alpha: 0.65)
             lineW = max(2.0, CGFloat(brushRadius) * 2.0 * scale)
@@ -745,7 +943,7 @@ public final class PhotoCanvasAppKitView: NSView {
         case .hairTrace:
             strokeColor = NSColor(srgbRed: 1.0, green: 0.72, blue: 0.0, alpha: 0.85)
             lineW = max(2.0, CGFloat(max(1.5, brushRadius * 0.35)) * scale)
-        default:
+        case .panInspect, .spotHeal, .sam2Click:
             ctx.restoreGState()
             return
         }
@@ -774,13 +972,26 @@ public final class PhotoCanvasAppKitView: NSView {
               bounds.contains(pt) else { return }
 
         let radiusPts: CGFloat
+        let ringColor: NSColor
         switch activeTool {
+        case .autoMaskBrush:
+            radiusPts = max(4.0, CGFloat(autoBrushRadius) * scale)
+            ringColor = NSColor(srgbRed: 0.22, green: 0.92, blue: 0.76, alpha: 0.95)
+        case .protectBrush:
+            radiusPts = max(4.0, CGFloat(autoBrushRadius) * scale)
+            ringColor = NSColor(srgbRed: 1.0, green: 0.35, blue: 0.48, alpha: 0.95)
+        case .sam2Click:
+            radiusPts = 12.0
+            ringColor = NSColor(srgbRed: 0.38, green: 0.82, blue: 1.0, alpha: 0.95)
         case .maskBrush, .maskEraser:
             radiusPts = max(3.0, CGFloat(brushRadius) * scale)
+            ringColor = NSColor.white.withAlphaComponent(0.95)
         case .spotHeal:
             radiusPts = max(6.0, CGFloat(brushRadius) * 1.4 * scale)
+            ringColor = NSColor.white.withAlphaComponent(0.95)
         case .hairTrace:
             radiusPts = max(3.0, CGFloat(max(2.0, brushRadius * 0.5)) * scale)
+            ringColor = NSColor.white.withAlphaComponent(0.95)
         case .panInspect:
             return
         }
@@ -788,11 +999,20 @@ public final class PhotoCanvasAppKitView: NSView {
         let rect = CGRect(x: pt.x - radiusPts, y: pt.y - radiusPts, width: radiusPts * 2, height: radiusPts * 2)
         ctx.saveGState()
         ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.55).cgColor)
-        ctx.setLineWidth(2.2)
+        ctx.setLineWidth(2.4)
         ctx.strokeEllipse(in: rect)
-        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.95).cgColor)
-        ctx.setLineWidth(1.1)
+        ctx.setStrokeColor(ringColor.cgColor)
+        ctx.setLineWidth(1.25)
         ctx.strokeEllipse(in: rect)
+        if activeTool.isZoneTool {
+            ctx.setStrokeColor(ringColor.withAlphaComponent(0.85).cgColor)
+            ctx.setLineWidth(1.0)
+            ctx.move(to: CGPoint(x: pt.x - 4, y: pt.y))
+            ctx.addLine(to: CGPoint(x: pt.x + 4, y: pt.y))
+            ctx.move(to: CGPoint(x: pt.x, y: pt.y - 4))
+            ctx.addLine(to: CGPoint(x: pt.x, y: pt.y + 4))
+            ctx.strokePath()
+        }
         ctx.restoreGState()
     }
 
@@ -841,12 +1061,15 @@ public final class PhotoCanvasAppKitView: NSView {
             return
         }
 
-        // 3. Manual Tools
+        // 3. Manual & Zone Tools
         guard let imgPt = viewPointToImagePoint(pt) else { return }
         switch activeTool {
         case .spotHeal:
             onSpotHeal?(imgPt)
-        case .maskBrush, .maskEraser, .hairTrace:
+        case .sam2Click:
+            let isFg = !event.modifierFlags.contains(.option)
+            onSAM2Click?(imgPt, isFg)
+        case .autoMaskBrush, .protectBrush, .maskBrush, .maskEraser, .hairTrace:
             activeStrokeImagePoints = [imgPt]
             needsDisplay = true
         case .panInspect:
@@ -882,7 +1105,7 @@ public final class PhotoCanvasAppKitView: NSView {
 
         if let imgPt = viewPointToImagePoint(pt) {
             switch activeTool {
-            case .maskBrush, .maskEraser, .hairTrace:
+            case .autoMaskBrush, .protectBrush, .maskBrush, .maskEraser, .hairTrace:
                 if let prev = activeStrokeImagePoints.last {
                     let dist = hypot(imgPt.x - prev.x, imgPt.y - prev.y)
                     if dist >= 0.75 {
@@ -916,14 +1139,19 @@ public final class PhotoCanvasAppKitView: NSView {
         activeStrokeImagePoints.removeAll()
         needsDisplay = true
 
+        let isSubtract = event.modifierFlags.contains(.option)
         switch activeTool {
+        case .autoMaskBrush:
+            onAutoBrushStroke?(points, .autoBrush, isSubtract)
+        case .protectBrush:
+            onAutoBrushStroke?(points, .protect, isSubtract)
         case .maskBrush:
             onBrushStroke?(points)
         case .maskEraser:
             onEraserStroke?(points)
         case .hairTrace:
             onHairTrace?(points)
-        case .spotHeal, .panInspect:
+        case .spotHeal, .sam2Click, .panInspect:
             break
         }
     }

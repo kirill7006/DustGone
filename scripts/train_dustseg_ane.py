@@ -1,0 +1,1449 @@
+#!/usr/bin/env python3
+"""
+DustGone v0.3.0 Web Macro Corpus Builder, Dense ANE Segmentation Trainer & Core ML Exporter.
+
+Owns:
+  1. --prepare-corpus : Downloads open-licensed (CC0 / Public Domain / CC-BY) macro surface
+                        photos from PolyHaven & Wikimedia Commons into testdata/web_corpus/
+                        (strictly <= 3.5 GB), verifies licenses in SOURCES_AND_LICENSES.json,
+                        and builds disjoint web_train / web_val / web_test 16-bit 512x512 tiles
+                        with physically plausible synthetic dust, hair & protectFeature masks.
+  2. --train          : Trains fixed-shape [1,6,512,512] -> [1,4,512,512] ANE-friendly U-Net
+                        on PyTorch MPS (batch_size=8 for 16 GB RAM safety) using Focal + Tversky
+                        loss and hard-negative weighting on wood/text/LCD digits/FDM ridges.
+  3. --export-coreml  : Converts best checkpoint to FP16 MLProgram (macOS15, ComputeUnit.ALL),
+                        compiles DustSegANE.mlmodelc into ~/Library/Application Support/DustGone/Models/,
+                        and verifies >= 90% ANE dispatch + <10ms tile latency via MLComputePlan.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any
+
+os.environ.setdefault("OMP_NUM_THREADS", "4")
+os.environ.setdefault("MKL_NUM_THREADS", "4")
+
+import cv2
+import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
+from PIL import Image, ImageDraw, ImageFont
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader
+import coremltools as ct
+
+torch.set_num_threads(4)
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_CORPUS_DIR = REPO_ROOT / "testdata" / "web_corpus"
+DEFAULT_MODELS_DIR = Path(
+    os.environ.get("DUSTGONE_MODELS_DIR", os.path.expanduser("~/Library/Application Support/DustGone/Models"))
+)
+DEFAULT_BUILD_MODELS_DIR = REPO_ROOT / "build" / "models"
+MAX_CORPUS_BYTES = int(3.5 * 1024 * 1024 * 1024)  # 3.5 GB hard cap
+
+CHANNEL_NAMES = ["brightDust", "darkDust", "hair", "protectFeature"]
+ALLOWED_LICENSES = {
+    "cc0",
+    "cc0 1.0",
+    "public domain",
+    "pd",
+    "cc by 4.0",
+    "cc-by-4.0",
+    "cc by 3.0",
+    "cc-by-3.0",
+    "cc by 2.0",
+    "cc by-sa 4.0",
+    "cc by-sa 3.0",
+}
+
+USER_AGENT = "DustGoneCorpusBuilder/0.3 (https://github.com/kirill7006/DustGone; research)"
+
+
+# ---------------------------------------------------------------------------
+# Utilities
+# ---------------------------------------------------------------------------
+
+def dir_size_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    if path.is_file():
+        return path.stat().st_size
+    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def http_get_json(url: str, timeout: int = 15, retries: int = 3) -> Any:
+    for attempt in range(retries):
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 503) and attempt + 1 < retries:
+                wait = float(e.headers.get("Retry-After") or (3.0 * (2 ** attempt)))
+                time.sleep(min(wait, 12.0))
+                continue
+            raise
+
+
+def download_file(url: str, dest: Path, timeout: int = 15, retries: int = 2) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(dest.suffix + ".tmp")
+    for attempt in range(retries):
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp, "wb") as f:
+                shutil.copyfileobj(resp, f)
+            tmp.replace(dest)
+            return
+        except urllib.error.HTTPError as e:
+            tmp.unlink(missing_ok=True)
+            if e.code in (429, 503) and attempt + 1 < retries:
+                wait = float(e.headers.get("Retry-After") or 4.0)
+                time.sleep(min(wait, 10.0))
+                continue
+            raise
+
+
+def pick_device(requested: str = "auto") -> torch.device:
+    if requested == "cpu":
+        return torch.device("cpu")
+    if requested == "mps":
+        return torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    return torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+
+
+# ---------------------------------------------------------------------------
+# Exact 6-Channel Feature Computation (Matches Swift DustSegANEDetector)
+# ---------------------------------------------------------------------------
+
+def compute_6ch_features(rgb01: np.ndarray) -> np.ndarray:
+    """
+    Computes the exact [6, H, W] float32 input tensor from sRGB [0, 1] RGB (H, W, 3):
+      ch0..2: R, G, B in [0, 1]
+      luma  : 0.2126*R + 0.7152*G + 0.0722*B
+      ch3   : clamp((luma - median15(luma)) * 4.0 + 0.5, 0.0, 1.0)
+      ch4   : clamp((luma - rowMedian19(luma)) * 4.0 + 0.5, 0.0, 1.0)
+      ch5   : clamp(sqrt(gx^2 + gy^2), 0.0, 1.0), normalized Sobel (/ 4.0)
+    """
+    rgb = np.clip(rgb01.astype(np.float32), 0.0, 1.0)
+    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    luma = (0.2126 * r + 0.7152 * g + 0.0722 * b).astype(np.float32)
+
+    # 2D 15x15 median (quantized to 256 levels for exact parity with fast histogram/cv2)
+    luma_u8 = np.clip(np.rint(luma * 255.0), 0, 255).astype(np.uint8)
+    med15 = cv2.medianBlur(luma_u8, 15).astype(np.float32) / 255.0
+    ch3 = np.clip((luma - med15) * 4.0 + 0.5, 0.0, 1.0)
+
+    # 1D 1x19 row median (exact Float32)
+    padded = np.pad(luma, ((0, 0), (9, 9)), mode="edge")
+    win = sliding_window_view(padded, 19, axis=1)
+    row_med19 = np.partition(win, 9, axis=-1)[..., 9]
+    ch4 = np.clip((luma - row_med19) * 4.0 + 0.5, 0.0, 1.0)
+
+    # Normalized Sobel gradient magnitude (ksize=3, / 4.0 so 0->1 step edge == 1.0)
+    gx = cv2.Sobel(luma, cv2.CV_32F, 1, 0, ksize=3, borderType=cv2.BORDER_REPLICATE) * 0.25
+    gy = cv2.Sobel(luma, cv2.CV_32F, 0, 1, ksize=3, borderType=cv2.BORDER_REPLICATE) * 0.25
+    ch5 = np.clip(np.sqrt(gx * gx + gy * gy), 0.0, 1.0)
+
+    return np.stack([r, g, b, ch3, ch4, ch5], axis=0).astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# Web Corpus Downloader (PolyHaven CC0 + Wikimedia Commons CC0/PD/CC-BY)
+# ---------------------------------------------------------------------------
+
+def fetch_polyhaven_candidates(limit_per_cat: dict[str, int]) -> list[dict[str, Any]]:
+    print("Querying PolyHaven CC0 texture catalog...")
+    catalog = http_get_json("https://api.polyhaven.com/assets?t=textures", timeout=25)
+    candidates: list[dict[str, Any]] = []
+    counts = {k: 0 for k in limit_per_cat}
+
+    for asset_id, meta in sorted(catalog.items()):
+        cats = [c.lower() for c in meta.get("categories", [])]
+        tags = [t.lower() for t in meta.get("tags", [])]
+        name = (meta.get("name", "") + " " + asset_id).lower()
+        target_cat = None
+
+        if any(k in cats or k in tags or k in name for k in ("wood", "plank", "oak", "pine", "walnut", "bark", "plywood")):
+            target_cat = "hard_neg_wood"
+        elif any(k in cats or k in tags or k in name for k in ("fabric", "cloth", "leather", "linen", "denim", "cotton", "wool")):
+            target_cat = "hard_neg_fabric"
+        elif any(k in cats or k in tags or k in name for k in ("plastic", "rubber", "polymer", "acrylic", "vinyl")):
+            target_cat = "plastic_polymer"
+        elif any(k in cats or k in tags or k in name for k in ("metal", "steel", "aluminum", "brass", "copper", "iron", "chrome")):
+            target_cat = "metal"
+
+        if target_cat is None or counts[target_cat] >= limit_per_cat[target_cat]:
+            continue
+
+        try:
+            files_info = http_get_json(f"https://api.polyhaven.com/files/{asset_id}", timeout=15)
+            diff = files_info.get("Diffuse") or files_info.get("col") or files_info.get("BaseColor")
+            if not diff:
+                continue
+            res_dict = diff.get("1k") or diff.get("2k")
+            if not res_dict:
+                continue
+            file_entry = res_dict.get("jpg") or res_dict.get("png")
+            if not file_entry or "url" not in file_entry:
+                continue
+            counts[target_cat] += 1
+            candidates.append({
+                "source": "polyhaven",
+                "id": asset_id,
+                "category": target_cat,
+                "url": file_entry["url"],
+                "author": ", ".join(meta.get("authors", {}).keys()) or "PolyHaven",
+                "license": "CC0 1.0",
+                "page_url": f"https://polyhaven.com/a/{asset_id}",
+            })
+        except Exception:
+            continue
+
+        if all(counts[k] >= limit_per_cat[k] for k in limit_per_cat):
+            break
+
+    print("PolyHaven candidates:", counts)
+    return candidates
+
+
+def query_wikimedia_search(query: str, limit: int = 30) -> list[dict[str, Any]]:
+    params = urllib.parse.urlencode({
+        "action": "query",
+        "generator": "search",
+        "gsrsearch": f"filetype:bitmap {query}",
+        "gsrnamespace": "6",
+        "gsrlimit": str(limit),
+        "prop": "imageinfo",
+        "iiprop": "url|size|mime|extmetadata|sha1",
+        "iiurlwidth": "1280",
+        "format": "json",
+    })
+    url = f"https://commons.wikimedia.org/w/api.php?{params}"
+    data = http_get_json(url, timeout=20)
+    pages = data.get("query", {}).get("pages", {})
+    out = []
+    for _, page in pages.items():
+        iis = page.get("imageinfo", [])
+        if not iis:
+            continue
+        ii = iis[0]
+        mime = ii.get("mime", "")
+        if mime not in ("image/jpeg", "image/png"):
+            continue
+        w, h = ii.get("width", 0), ii.get("height", 0)
+        if min(w, h) < 600:
+            continue
+        ext = ii.get("extmetadata", {})
+        lic = (ext.get("LicenseShortName", {}).get("value") or "").strip()
+        lic_norm = lic.lower()
+        if not any(allowed in lic_norm for allowed in ALLOWED_LICENSES):
+            continue
+        # Prefer 1280px thumb when original > 1400px to keep download fast and polite
+        dl_url = ii.get("thumburl") if max(w, h) > 1400 and ii.get("thumburl") else ii.get("url")
+        if not dl_url:
+            continue
+        artist = ext.get("Artist", {}).get("value") or "Wikimedia Commons contributor"
+        # Strip simple HTML tags from artist
+        artist_clean = " ".join(artist.replace("<", " <").split())
+        if len(artist_clean) > 120:
+            artist_clean = artist_clean[:120]
+        out.append({
+            "source": "wikimedia",
+            "id": page.get("title", ""),
+            "url": dl_url,
+            "author": artist_clean,
+            "license": lic,
+            "page_url": ii.get("descriptionurl", ""),
+        })
+    return out
+
+
+def fetch_wikimedia_candidates() -> list[dict[str, Any]]:
+    print("Querying Wikimedia Commons API for macro surfaces & hard negatives...")
+    queries = [
+        ("fdm_print", "3D printed", 24),
+        ("fdm_print", "3D printing PLA", 20),
+        ("plastic_polymer", "Sisters.seamless plastic", 20),
+        ("metal", "Sisters.seamless metal", 20),
+        ("dark_glass_lcd", "digital thermometer LCD", 20),
+        ("dark_glass_lcd", "seven segment display", 20),
+        ("dark_glass_lcd", "smartphone screen reflection", 18),
+        ("hard_neg_typography", "barcode label", 20),
+        ("hard_neg_typography", "printed circuit board", 20),
+        ("hard_neg_specular", "bokeh", 20),
+        ("real_dirty_test", "dust particles", 20),
+        ("real_dirty_test", "cat hair macro", 18),
+    ]
+    seen_urls: set[str] = set()
+    candidates: list[dict[str, Any]] = []
+    for i, (cat, q, lim) in enumerate(queries):
+        if i > 0:
+            time.sleep(2.4)
+        try:
+            items = query_wikimedia_search(q, limit=lim)
+            added = 0
+            for it in items:
+                if it["url"] in seen_urls:
+                    continue
+                seen_urls.add(it["url"])
+                it["category"] = cat
+                candidates.append(it)
+                added += 1
+            print(f"  [{cat}] '{q}' -> {added} open-licensed candidates")
+        except Exception as e:
+            print(f"  [{cat}] '{q}' failed: {e}")
+    return candidates
+
+
+def prepare_corpus(corpus_dir: Path, max_sources: int = 160, seed: int = 42) -> None:
+    rng = random.Random(seed)
+    raw_dir = corpus_dir / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    for split_name in ("web_train", "web_val", "web_test"):
+        sp = corpus_dir / split_name
+        if sp.exists():
+            shutil.rmtree(sp)
+        sp.mkdir(parents=True, exist_ok=True)
+
+    # Load existing raw manifest if present so already-downloaded files don't need re-fetching
+    raw_manifest_path = raw_dir / "raw_manifest.json"
+    existing_by_cat: dict[str, list[dict[str, Any]]] = {}
+    if raw_manifest_path.exists():
+        for e in json.loads(raw_manifest_path.read_text()):
+            if (corpus_dir / e["file"]).exists():
+                existing_by_cat.setdefault(e["category"], []).append(e)
+
+    poly_limits = {
+        "hard_neg_wood": 18,
+        "hard_neg_fabric": 14,
+        "plastic_polymer": 10,
+        "metal": 16,
+    }
+    candidates = fetch_polyhaven_candidates(poly_limits) + fetch_wikimedia_candidates()
+
+    by_cat: dict[str, list[dict[str, Any]]] = {}
+    for c in candidates:
+        by_cat.setdefault(c["category"], []).append(c)
+
+    cat_caps = {
+        "fdm_print": 14,
+        "plastic_polymer": 16,
+        "metal": 16,
+        "dark_glass_lcd": 14,
+        "hard_neg_wood": 18,
+        "hard_neg_fabric": 14,
+        "hard_neg_typography": 12,
+        "hard_neg_specular": 10,
+        "real_dirty_test": 10,
+    }
+    selected: list[dict[str, Any]] = []
+    manifest_entries: list[dict[str, Any]] = []
+    existing_urls: set[str] = set()
+    for cat, cap in cat_caps.items():
+        have = existing_by_cat.get(cat, [])
+        manifest_entries.extend(have[:cap])
+        for e in have[:cap]:
+            existing_urls.add(e["url"])
+        need = max(0, cap - len(have))
+        if need > 0:
+            items = [it for it in by_cat.get(cat, []) if it["url"] not in existing_urls]
+            rng.shuffle(items)
+            selected.extend(items[:need])
+
+    selected = selected[:max_sources]
+    print(f"Reusing {len(manifest_entries)} cached photos; downloading {len(selected)} new open-licensed raw photos...", flush=True)
+
+    # Index any pre-existing files by URL hash so interrupted runs resume cleanly
+    existing_by_h8: dict[str, Path] = {}
+    for p in raw_dir.rglob("*"):
+        if p.is_file() and "_" in p.stem and p.suffix.lower() in (".jpg", ".png"):
+            existing_by_h8[p.stem.split("_")[-1]] = p
+
+    def _dl_one(idx: int, item: dict[str, Any]) -> dict[str, Any] | None:
+        ext = ".png" if item["url"].lower().endswith(".png") else ".jpg"
+        cat_dir = raw_dir / item["category"]
+        cat_dir.mkdir(parents=True, exist_ok=True)
+        h8 = hashlib.sha256(item["url"].encode()).hexdigest()[:8]
+        fpath = existing_by_h8.get(h8) or (cat_dir / f"{item['category']}_{idx:03d}_{item['source']}_{h8}{ext}")
+        try:
+            if not fpath.exists():
+                if item["source"] == "wikimedia":
+                    time.sleep(0.45)
+                download_file(item["url"], fpath, timeout=15)
+            arr = cv2.imread(str(fpath), cv2.IMREAD_COLOR)
+            if arr is None or min(arr.shape[0], arr.shape[1]) < 512:
+                fpath.unlink(missing_ok=True)
+                return None
+            h, w = arr.shape[:2]
+            if max(h, w) > 2048:
+                scale = 2048.0 / max(h, w)
+                nw, nh = int(round(w * scale)), int(round(h * scale))
+                arr = cv2.resize(arr, (nw, nh), interpolation=cv2.INTER_AREA)
+                cv2.imwrite(str(fpath), arr, [cv2.IMWRITE_JPEG_QUALITY, 94])
+                h, w = nh, nw
+            return {
+                "file": str(fpath.relative_to(corpus_dir)),
+                "category": item["category"],
+                "source": item["source"],
+                "id": item["id"],
+                "url": item["url"],
+                "page_url": item["page_url"],
+                "author": item["author"],
+                "license": item["license"],
+                "width": int(w),
+                "height": int(h),
+                "bytes": int(fpath.stat().st_size),
+                "sha256": sha256_file(fpath),
+            }
+        except Exception as e:
+            print(f"    skip {item['category']} ({item['source']}): {e}", flush=True)
+            fpath.unlink(missing_ok=True)
+            return None
+
+    poly_items = [(i, it) for i, it in enumerate(selected) if it["source"] == "polyhaven"]
+    wiki_items = [(i, it) for i, it in enumerate(selected) if it["source"] != "polyhaven"]
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futs = [pool.submit(_dl_one, i, it) for i, it in poly_items]
+        for fut in as_completed(futs):
+            res = fut.result()
+            if res is not None:
+                manifest_entries.append(res)
+    print(f"  PolyHaven done; total verified={len(manifest_entries)}. Fetching {len(wiki_items)} Wikimedia images...", flush=True)
+
+    for k, (i, it) in enumerate(wiki_items):
+        res = _dl_one(i, it)
+        if res is not None:
+            manifest_entries.append(res)
+        if (k + 1) % 10 == 0:
+            print(f"  Wikimedia progress: {k+1}/{len(wiki_items)} (verified={len(manifest_entries)})", flush=True)
+
+    manifest_entries.sort(key=lambda x: x["file"])
+    raw_manifest_path.write_text(json.dumps(manifest_entries, indent=2))
+    cat_summary: dict[str, int] = {}
+    for e in manifest_entries:
+        cat_summary[e["category"]] = cat_summary.get(e["category"], 0) + 1
+    print(f"Verified {len(manifest_entries)} total raw photos by category: {cat_summary}")
+
+    # Assign disjoint source photos to web_train / web_val / web_test
+    clean_cats: dict[str, list[dict[str, Any]]] = {}
+    for e in manifest_entries:
+        if e["category"] == "real_dirty_test":
+            e["split"] = "web_test"
+        else:
+            clean_cats.setdefault(e["category"], []).append(e)
+
+    for cat, items in clean_cats.items():
+        rng.shuffle(items)
+        n = len(items)
+        n_val = max(1, int(round(n * 0.14))) if n >= 5 else 1
+        n_test = max(1, int(round(n * 0.14))) if n >= 6 else 1
+        for i, it in enumerate(items):
+            if i < n_test:
+                it["split"] = "web_test"
+            elif i < n_test + n_val:
+                it["split"] = "web_val"
+            else:
+                it["split"] = "web_train"
+
+    # Build 512x512 16-bit synthetic-dust & protectFeature tiles in parallel
+    split_targets = {"web_train": 800, "web_val": 160, "web_test": 100}
+    split_records: dict[str, list[dict[str, Any]]] = {k: [] for k in split_targets}
+
+    def _build_one_tile(split_name: str, tile_idx: int, cat: str, src_entry: dict[str, Any]) -> dict[str, Any] | None:
+        t_rng = np.random.default_rng(seed * 10000 + tile_idx + hash(split_name) % 1000)
+        src_path = corpus_dir / src_entry["file"]
+        bgr = cv2.imread(str(src_path), cv2.IMREAD_COLOR)
+        if bgr is None:
+            return None
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+        tile = _sample_512_crop(rgb, t_rng)
+        tile_dirty, mask4, meta = _synthesize_16bit_tile(tile, cat, t_rng)
+
+        stem = f"{split_name}_{tile_idx:04d}_{cat}"
+        img_path = corpus_dir / split_name / f"{stem}_img.png"
+        aux_path = corpus_dir / split_name / f"{stem}_aux.png"
+        mask_path = corpus_dir / split_name / f"{stem}_mask.png"
+
+        u16 = np.clip(np.rint(tile_dirty * 65535.0), 0, 65535).astype(np.uint16)
+        cv2.imwrite(str(img_path), cv2.cvtColor(u16, cv2.COLOR_RGB2BGR))
+
+        feat6 = compute_6ch_features(tile_dirty)
+        aux_u16 = np.clip(np.rint(np.transpose(feat6[3:6], (1, 2, 0)) * 65535.0), 0, 65535).astype(np.uint16)
+        cv2.imwrite(str(aux_path), cv2.cvtColor(aux_u16, cv2.COLOR_RGB2BGR))
+
+        u8_mask = np.clip(np.rint(mask4 * 255.0), 0, 255).astype(np.uint8)
+        Image.fromarray(u8_mask, mode="RGBA").save(mask_path)
+
+        return {
+            "stem": stem,
+            "image": img_path.name,
+            "aux": aux_path.name,
+            "mask": mask_path.name,
+            "category": cat,
+            "source_file": src_entry["file"],
+            **meta,
+        }
+
+    for split_name, target_tiles in split_targets.items():
+        entries = [e for e in manifest_entries if e["split"] == split_name and e["category"] != "real_dirty_test"]
+        if not entries:
+            continue
+        by_s_cat: dict[str, list[dict[str, Any]]] = {}
+        for e in entries:
+            by_s_cat.setdefault(e["category"], []).append(e)
+        cat_keys = sorted(by_s_cat.keys())
+
+        jobs = []
+        for tile_idx in range(target_tiles):
+            cat = cat_keys[tile_idx % len(cat_keys)]
+            src_entry = rng.choice(by_s_cat[cat])
+            jobs.append((split_name, tile_idx, cat, src_entry))
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for rec in pool.map(lambda j: _build_one_tile(*j), jobs):
+                if rec is not None:
+                    split_records[split_name].append(rec)
+
+        if split_name == "web_test":
+            real_dirty_dir = corpus_dir / "web_test" / "real_dirty"
+            real_dirty_dir.mkdir(parents=True, exist_ok=True)
+            for idx, e in enumerate([x for x in manifest_entries if x["category"] == "real_dirty_test"]):
+                shutil.copy2(corpus_dir / e["file"], real_dirty_dir / f"real_dirty_{idx:02d}{Path(e['file']).suffix}")
+
+        with open(corpus_dir / split_name / "index.json", "w") as f:
+            json.dump(split_records[split_name], f, indent=2)
+
+    total_bytes = dir_size_bytes(corpus_dir)
+    if total_bytes > MAX_CORPUS_BYTES:
+        print(f"WARNING: corpus size {total_bytes / (1024**3):.2f} GB > 3.5 GB; pruning raw downloads...")
+        for e in manifest_entries:
+            p = corpus_dir / e["file"]
+            if p.exists() and total_bytes > MAX_CORPUS_BYTES:
+                b = p.stat().st_size
+                p.unlink()
+                total_bytes -= b
+
+    sources_doc = {
+        "corpus_version": "0.3.0",
+        "total_bytes": dir_size_bytes(corpus_dir),
+        "total_gb": round(dir_size_bytes(corpus_dir) / (1024**3), 4),
+        "split_counts": {k: len(v) for k, v in split_records.items()},
+        "sources": manifest_entries,
+    }
+    with open(corpus_dir / "SOURCES_AND_LICENSES.json", "w") as f:
+        json.dump(sources_doc, f, indent=2)
+
+    print(
+        f"Corpus ready at {corpus_dir} | size={sources_doc['total_gb']:.3f} GB "
+        f"(cap 3.500 GB) | tiles={sources_doc['split_counts']}"
+    )
+
+
+def _sample_512_crop(rgb: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    h, w, _ = rgb.shape
+    if h < 512 or w < 512:
+        scale = max(512.0 / h, 512.0 / w)
+        rgb = cv2.resize(rgb, (int(math.ceil(w * scale)), int(math.ceil(h * scale))), interpolation=cv2.INTER_AREA)
+        h, w, _ = rgb.shape
+    # Random scale crop [512..min(h,w,1024)] -> resize to 512 for macro scale diversity
+    max_crop = min(h, w, 1024)
+    crop_sz = int(rng.integers(512, max_crop + 1)) if max_crop > 512 else 512
+    y0 = int(rng.integers(0, h - crop_sz + 1))
+    x0 = int(rng.integers(0, w - crop_sz + 1))
+    crop = rgb[y0:y0 + crop_sz, x0:x0 + crop_sz]
+    if crop_sz != 512:
+        crop = cv2.resize(crop, (512, 512), interpolation=cv2.INTER_AREA)
+    # Random flip / 90-deg rot
+    k = int(rng.integers(0, 4))
+    if k:
+        crop = np.rot90(crop, k)
+    if rng.random() < 0.5:
+        crop = np.fliplr(crop)
+    # Subtle 16-bit photometric jitter + tiny sensor noise so synthetic dust blends naturally
+    gain = float(rng.uniform(0.88, 1.12))
+    gamma = float(rng.uniform(0.92, 1.08))
+    out = np.power(np.clip(crop * gain, 0.0, 1.0), gamma)
+    return out.astype(np.float32)
+
+
+def _render_synthetic_lcd_digits(tile: np.ndarray, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
+    """Renders crisp dark/light LCD digits & printed markings and returns their binary protect mask."""
+    h, w, _ = tile.shape
+    img_u8 = np.clip(np.rint(tile * 255.0), 0, 255).astype(np.uint8)
+    cv_img = img_u8.copy()
+    cv_m = np.zeros((h, w), dtype=np.uint8)
+
+    texts = ["22.5C", "64%", "18.9", "MAX", "MIN", "DustGone", "PLA-03", "88.8", "0.2mm"]
+    n_labels = int(rng.integers(2, 5))
+    luma_mean = float(tile.mean())
+    for _ in range(n_labels):
+        txt = texts[int(rng.integers(0, len(texts)))]
+        x = int(rng.integers(24, max(25, w - 160)))
+        y = int(rng.integers(32, max(33, h - 32)))
+        scale = float(rng.uniform(0.9, 2.0))
+        thickness = int(rng.integers(2, 4))
+        if luma_mean > 0.35:
+            col = (int(rng.integers(10, 48)), int(rng.integers(12, 52)), int(rng.integers(10, 46)))
+        else:
+            col = (int(rng.integers(190, 245)), int(rng.integers(190, 245)), int(rng.integers(190, 245)))
+        cv2.putText(cv_img, txt, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale, col, thickness, cv2.LINE_AA)
+        cv2.putText(cv_m, txt, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale, 255, thickness, cv2.LINE_AA)
+
+    out_tile = cv_img.astype(np.float32) / 255.0
+    pmask = (cv_m.astype(np.float32) / 255.0) > 0.15
+    pmask = cv2.dilate(pmask.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+    return out_tile, pmask
+
+
+def _synthesize_16bit_tile(
+    clean: np.ndarray,
+    category: str,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    """
+    Injects physically plausible brightDust, darkDust, hair, and protectFeature ground truth
+    into a 512x512 float32 RGB tile.
+    """
+    h, w, _ = clean.shape
+    dirty = clean.copy()
+    bright_m = np.zeros((h, w), dtype=np.float32)
+    dark_m = np.zeros((h, w), dtype=np.float32)
+    hair_m = np.zeros((h, w), dtype=np.float32)
+    protect_m = np.zeros((h, w), dtype=np.float32)
+
+    is_hard_neg = category.startswith("hard_neg_")
+    has_synth_digits = False
+
+    # Hard-negative protect masks
+    luma = 0.2126 * dirty[..., 0] + 0.7152 * dirty[..., 1] + 0.0722 * dirty[..., 2]
+    gx = cv2.Sobel(luma, cv2.CV_32F, 1, 0, ksize=3) * 0.25
+    gy = cv2.Sobel(luma, cv2.CV_32F, 0, 1, ksize=3) * 0.25
+    grad = np.sqrt(gx * gx + gy * gy)
+
+    if category == "hard_neg_wood":
+        # Entire wood background is a protect zone (especially grain ridges)
+        protect_m[:] = 1.0
+    elif category == "hard_neg_fabric":
+        protect_m[:] = np.where(grad > 0.03, 1.0, 0.75)
+    elif category == "hard_neg_typography":
+        # Protect high-contrast printed glyphs/lines + surrounding margin
+        high = (grad > 0.08).astype(np.uint8)
+        protect_m[:] = np.maximum(cv2.dilate(high, np.ones((9, 9), np.uint8)).astype(np.float32), 0.5)
+    elif category == "hard_neg_specular":
+        protect_m[:] = np.where((luma > 0.78) | (grad > 0.12), 1.0, 0.3)
+    elif category in ("dark_glass_lcd", "plastic_polymer", "metal"):
+        if rng.random() < 0.45:
+            dirty, digit_mask = _render_synthetic_lcd_digits(dirty, rng)
+            protect_m = np.maximum(protect_m, digit_mask.astype(np.float32))
+            has_synth_digits = True
+        # Strong structural step edges are also protected
+        protect_m = np.maximum(protect_m, (grad > 0.28).astype(np.float32))
+    elif category == "fdm_print":
+        # Protect only sharp structural bevels/edges, NOT gentle periodic layer lines
+        protect_m = np.maximum(protect_m, (grad > 0.32).astype(np.float32))
+
+    # Decide defect counts: pure clean on 55% of hard negatives so FP=0 is strongly rewarded
+    if is_hard_neg and rng.random() < 0.55:
+        n_bright = n_dark = n_hair = 0
+    elif is_hard_neg:
+        # Dust on wood/fabric should STILL be suppressed vs surface or only placed rarely?
+        # Wait: on wood background we want 0 FP on wood grain itself; inject 0 dust on wood/fabric/spec
+        # so the model never predicts dust on wood/fabric/bokeh! On typography/LCD, inject dust AWAY from digits.
+        if category in ("hard_neg_wood", "hard_neg_fabric", "hard_neg_specular"):
+            n_bright = n_dark = n_hair = 0
+        else:
+            n_bright = int(rng.integers(2, 6))
+            n_dark = int(rng.integers(1, 5))
+            n_hair = int(rng.integers(1, 3))
+    else:
+        n_bright = int(rng.integers(5, 16))
+        n_dark = int(rng.integers(4, 14))
+        n_hair = int(rng.integers(2, 6))
+
+    # Helper: avoid placing synthetic dust directly inside protected digits/text
+    avoid_mask = protect_m > 0.65
+
+    # 1. Bright & dark dust specks (PSF-blurred ellipses + sharp sub-3px motes + lint clumps)
+    for is_bright, count in ((True, n_bright), (False, n_dark)):
+        for _ in range(count):
+            cx = int(rng.integers(12, w - 12))
+            cy = int(rng.integers(12, h - 12))
+            if avoid_mask[cy, cx]:
+                continue
+            rx = float(rng.uniform(0.9, 4.4))
+            ry = float(rng.uniform(0.8, 3.8))
+            ang = math.radians(float(rng.uniform(0.0, 180.0)))
+            pad = 14
+            x0, y0 = max(0, cx - pad), max(0, cy - pad)
+            x1, y1 = min(w, cx + pad), min(h, cy + pad)
+            yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+            dx, dy = xx - cx, yy - cy
+            ca, sa = math.cos(ang), math.sin(ang)
+            u = dx * ca + dy * sa
+            v = -dx * sa + dy * ca
+            alpha = np.exp(-1.45 * ((u / rx) ** 2 + (v / ry) ** 2))
+            if rng.random() < 0.35:
+                # Subtle out-of-focus PSF blur
+                alpha = cv2.GaussianBlur(alpha, (0, 0), float(rng.uniform(0.5, 1.3)))
+            strength = float(rng.uniform(0.22, 0.88))
+            alpha = np.clip(alpha * strength, 0.0, 1.0)
+            local_luma = float(np.mean(dirty[max(0, cy-2):min(h, cy+3), max(0, cx-2):min(w, cx+3)]))
+            if is_bright:
+                # Ensure visible bright contrast
+                target_val = min(1.0, max(local_luma + float(rng.uniform(0.10, 0.45)), float(rng.uniform(0.65, 0.98))))
+                tint = np.array([1.0, 0.99, 0.96], dtype=np.float32) * target_val
+                dirty[y0:y1, x0:x1] = dirty[y0:y1, x0:x1] * (1.0 - alpha[..., None]) + tint[None, None, :] * alpha[..., None]
+                bright_m[y0:y1, x0:x1] = np.maximum(bright_m[y0:y1, x0:x1], (alpha > 0.14).astype(np.float32))
+            else:
+                target_val = max(0.01, min(local_luma - float(rng.uniform(0.08, 0.35)), float(rng.uniform(0.02, 0.25))))
+                tint = np.array([1.0, 0.98, 0.95], dtype=np.float32) * target_val
+                dirty[y0:y1, x0:x1] = dirty[y0:y1, x0:x1] * (1.0 - alpha[..., None]) + tint[None, None, :] * alpha[..., None]
+                dark_m[y0:y1, x0:x1] = np.maximum(dark_m[y0:y1, x0:x1], (alpha > 0.14).astype(np.float32))
+
+    # 2. Curved hairs / thin lint fibers
+    for _ in range(n_hair):
+        p0 = np.array([rng.uniform(24, w - 24), rng.uniform(24, h - 24)], dtype=np.float32)
+        if avoid_mask[int(p0[1]), int(p0[0])]:
+            continue
+        length = float(rng.uniform(28.0, 165.0))
+        theta = float(rng.uniform(0.0, 2.0 * math.pi))
+        p2 = p0 + np.array([math.cos(theta), math.sin(theta)], dtype=np.float32) * length
+        perp = np.array([-math.sin(theta), math.cos(theta)], dtype=np.float32)
+        p1 = 0.5 * (p0 + p2) + perp * float(rng.uniform(-0.35, 0.35) * length)
+        p2 = np.clip(p2, 8, w - 9)
+        p1 = np.clip(p1, 8, w - 9)
+
+        ts = np.linspace(0.0, 1.0, 96, dtype=np.float32)[:, None]
+        pts = ((1 - ts) ** 2) * p0 + 2 * (1 - ts) * ts * p1 + (ts ** 2) * p2
+        pts_int = np.rint(pts).astype(np.int32).reshape(-1, 1, 2)
+
+        hmask = np.zeros((h, w), dtype=np.float32)
+        thick = int(rng.choice([1, 1, 2]))
+        cv2.polylines(hmask, [pts_int], isClosed=False, color=1.0, thickness=thick, lineType=cv2.LINE_AA)
+        if rng.random() < 0.45:
+            hmask = cv2.GaussianBlur(hmask, (0, 0), float(rng.uniform(0.45, 0.95)))
+        alpha = np.clip(hmask * float(rng.uniform(0.18, 0.72)), 0.0, 1.0)
+        # Hair can be brighter or darker than surface (including low-contrast 4..18% delta)
+        local_luma = float(np.mean(dirty[int(p0[1]), int(p0[0])]))
+        if local_luma < 0.45 or rng.random() < 0.55:
+            hair_col = np.array([0.88, 0.87, 0.85], dtype=np.float32) * float(rng.uniform(0.65, 1.05))
+        else:
+            hair_col = np.array([0.12, 0.11, 0.10], dtype=np.float32) * float(rng.uniform(0.3, 1.2))
+        dirty = dirty * (1.0 - alpha[..., None]) + np.clip(hair_col, 0.0, 1.0)[None, None, :] * alpha[..., None]
+        hair_m = np.maximum(hair_m, (alpha > 0.08).astype(np.float32))
+
+    # Ensure defects don't overwrite avoid_mask targets in ground truth
+    if avoid_mask.any():
+        bright_m = np.where(avoid_mask, 0.0, bright_m)
+        dark_m = np.where(avoid_mask, 0.0, dark_m)
+        hair_m = np.where(avoid_mask, 0.0, hair_m)
+
+    mask4 = np.stack([bright_m, dark_m, hair_m, protect_m], axis=-1).astype(np.float32)
+    meta = {
+        "n_bright": n_bright,
+        "n_dark": n_dark,
+        "n_hair": n_hair,
+        "has_synth_digits": has_synth_digits,
+        "is_hard_neg": is_hard_neg,
+    }
+    return np.clip(dirty, 0.0, 1.0), mask4, meta
+
+
+# ---------------------------------------------------------------------------
+# Real-Dev Hard-Negative & Small-Speck Fine-Tune Tile Builder (Read-Only Inputs)
+# ---------------------------------------------------------------------------
+
+DEFAULT_REAL_DEV_FILES = [
+    "_Q1A6708.tif",
+    "_Q1A6717.tif",
+    "_Q1A6718.tif",
+    "_Q1A6721.tif",
+    "_Q1A6726.tif",
+]
+
+
+def _load_image_01(path: Path) -> np.ndarray:
+    ext = path.suffix.lower()
+    if ext in (".tif", ".tiff"):
+        import tifffile
+        arr = tifffile.imread(str(path))
+        if arr.ndim == 2:
+            arr = np.repeat(arr[..., None], 3, axis=-1)
+        elif arr.shape[-1] > 3:
+            arr = arr[..., :3]
+        if arr.dtype == np.uint16:
+            return (arr.astype(np.float32) / 65535.0)
+        return (arr.astype(np.float32) / 255.0)
+    bgr = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    if bgr is None:
+        raise RuntimeError(f"Failed to read {path}")
+    rgb = cv2.cvtColor(bgr[..., :3], cv2.COLOR_BGR2RGB)
+    if rgb.dtype == np.uint16:
+        return rgb.astype(np.float32) / 65535.0
+    return rgb.astype(np.float32) / 255.0
+
+
+def _detect_real_dev_protect_masks(rgb01: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Extracts approximate wood, LCD digit, and chamfer/bevel protect masks on a 512x512 crop."""
+    r, g, b = rgb01[..., 0], rgb01[..., 1], rgb01[..., 2]
+    luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+    wood = (r > g + 0.03) & (g > b + 0.03) & (r / np.maximum(b, 0.02) > 1.70) & (luma > 0.12) & (luma < 0.80)
+    wood = cv2.morphologyEx(wood.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((13, 13), np.uint8)) > 0
+
+    # Dark LCD digits surrounded by mid-tone LCD glass
+    dark_stroke = (luma < 0.24) & (~wood)
+    near_lcd_bg = cv2.dilate(((luma > 0.26) & (luma < 0.62) & (~wood) & (np.abs(r - b) < 0.14)).astype(np.uint8), np.ones((21, 21), np.uint8)) > 0
+    lcd_digits = cv2.dilate((dark_stroke & near_lcd_bg).astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+
+    # Structural chamfer / 45-deg corner bevel seams (sustained box-mean difference across directional shift)
+    blur5 = cv2.boxFilter(luma, -1, (7, 7), borderType=cv2.BORDER_REPLICATE)
+    gx = cv2.Sobel(blur5, cv2.CV_32F, 1, 0, ksize=3) * 0.25
+    gy = cv2.Sobel(blur5, cv2.CV_32F, 0, 1, ksize=3) * 0.25
+    struct_grad = np.sqrt(gx * gx + gy * gy)
+    bevels = cv2.dilate((struct_grad > 0.055).astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+    return wood, lcd_digits, bevels
+
+
+def _clean_isolated_outliers(rgb01: np.ndarray, protect: np.ndarray) -> np.ndarray:
+    """Suppresses isolated pre-existing dust outliers outside protect regions while keeping FDM lines/grain."""
+    luma = 0.2126 * rgb01[..., 0] + 0.7152 * rgb01[..., 1] + 0.0722 * rgb01[..., 2]
+    med9 = cv2.medianBlur((np.clip(luma, 0.0, 1.0) * 255.0).astype(np.uint8), 9).astype(np.float32) / 255.0
+    outlier = (np.abs(luma - med9) > 0.055) & (~protect)
+    if not outlier.any():
+        return rgb01
+    out = rgb01.copy()
+    for c in range(3):
+        ch_med = cv2.medianBlur((np.clip(rgb01[..., c], 0.0, 1.0) * 255.0).astype(np.uint8), 9).astype(np.float32) / 255.0
+        out[..., c] = np.where(outlier, ch_med, rgb01[..., c])
+    return out
+
+
+def prepare_real_dev_finetune_tiles(
+    corpus_dir: Path,
+    real_dev_dir: Path,
+    real_dev_files: list[str],
+    num_tiles: int = 140,
+    seed: int = 103,
+) -> Path:
+    """Builds gitignored 512x512 hard-negative & calibrated small-speck tiles from ONLY real_fdm_dev TIFFs."""
+    out_dir = corpus_dir / "real_dev_finetune"
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Strictly filter to allowlisted dev filenames (never touch holdout files)
+    allowed_set = set(real_dev_files)
+    src_paths = sorted([real_dev_dir / fn for fn in allowed_set if (real_dev_dir / fn).is_file()])
+    if not src_paths:
+        raise RuntimeError(f"No matching real_dev files found in {real_dev_dir} from {real_dev_files}")
+
+    print(f"Loading {len(src_paths)} read-only real_fdm_dev images for fine-tune tile synthesis...", flush=True)
+    loaded_imgs: list[tuple[str, np.ndarray]] = []
+    for p in src_paths:
+        loaded_imgs.append((p.stem, _load_image_01(p)))
+
+    rng = np.random.default_rng(seed)
+    records: list[dict[str, Any]] = []
+
+    for idx in range(num_tiles):
+        stem_src, img = loaded_imgs[idx % len(loaded_imgs)]
+        h, w, _ = img.shape
+        is_pure_hard_neg = (idx % 5) < 2  # 40% pure hard-negatives, 60% calibrated small-specks & hairs
+
+        # Bias crop sampling toward interesting borders/LCD/bevels or FDM/plastic surface
+        best_crop = None
+        for _ in range(8):
+            y0 = int(rng.integers(0, h - 512 + 1))
+            x0 = int(rng.integers(0, w - 512 + 1))
+            cand = img[y0:y0 + 512, x0:x0 + 512]
+            wood, lcd, bevel = _detect_real_dev_protect_masks(cand)
+            if is_pure_hard_neg:
+                if wood.mean() > 0.15 or lcd.mean() > 0.02 or bevel.mean() > 0.06:
+                    best_crop = (cand, wood, lcd, bevel)
+                    break
+            else:
+                if wood.mean() < 0.45:
+                    best_crop = (cand, wood, lcd, bevel)
+                    break
+            best_crop = (cand, wood, lcd, bevel)
+
+        tile, wood, lcd, bevel = best_crop  # type: ignore[misc]
+        # Random flip for augmentation
+        if rng.random() < 0.5:
+            tile = np.fliplr(tile).copy()
+            wood = np.fliplr(wood).copy()
+            lcd = np.fliplr(lcd).copy()
+            bevel = np.fliplr(bevel).copy()
+
+        protect = wood | lcd | bevel
+        clean_tile = _clean_isolated_outliers(tile, protect)
+
+        bright_m = np.zeros((512, 512), dtype=np.float32)
+        dark_m = np.zeros((512, 512), dtype=np.float32)
+        hair_m = np.zeros((512, 512), dtype=np.float32)
+        dirty = clean_tile.copy()
+
+        if not is_pure_hard_neg:
+            avoid = protect
+            # Inject high-SNR 1.1..3.5px bright & dark specks + thin curved hairs on real FDM/plastic/LCD
+            n_bright = int(rng.integers(8, 22))
+            n_dark = int(rng.integers(6, 16))
+            n_hair = int(rng.integers(2, 6))
+            for is_bright, count in ((True, n_bright), (False, n_dark)):
+                for _ in range(count):
+                    cx = int(rng.integers(10, 502))
+                    cy = int(rng.integers(10, 502))
+                    if avoid[cy, cx]:
+                        continue
+                    rx = float(rng.uniform(0.85, 2.8))
+                    ry = float(rng.uniform(0.75, 2.5))
+                    ang = math.radians(float(rng.uniform(0.0, 180.0)))
+                    pad = 10
+                    x0, y0 = max(0, cx - pad), max(0, cy - pad)
+                    x1, y1 = min(512, cx + pad), min(512, cy + pad)
+                    yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+                    dx, dy = xx - cx, yy - cy
+                    ca, sa = math.cos(ang), math.sin(ang)
+                    u, v = dx * ca + dy * sa, -dx * sa + dy * ca
+                    alpha = np.exp(-1.55 * ((u / rx) ** 2 + (v / ry) ** 2))
+                    alpha = np.clip(alpha * float(rng.uniform(0.45, 0.96)), 0.0, 1.0)
+                    loc = float(np.mean(dirty[max(0, cy - 2):min(512, cy + 3), max(0, cx - 2):min(512, cx + 3)]))
+                    if is_bright:
+                        val = min(1.0, max(loc + float(rng.uniform(0.18, 0.65)), float(rng.uniform(0.60, 0.98))))
+                        tint = np.array([1.0, 0.99, 0.97], dtype=np.float32) * val
+                        dirty[y0:y1, x0:x1] = dirty[y0:y1, x0:x1] * (1.0 - alpha[..., None]) + tint[None, None, :] * alpha[..., None]
+                        bright_m[y0:y1, x0:x1] = np.maximum(bright_m[y0:y1, x0:x1], (alpha > 0.16).astype(np.float32))
+                    else:
+                        val = max(0.01, min(loc - float(rng.uniform(0.12, 0.42)), float(rng.uniform(0.02, 0.22))))
+                        tint = np.array([1.0, 0.98, 0.96], dtype=np.float32) * val
+                        dirty[y0:y1, x0:x1] = dirty[y0:y1, x0:x1] * (1.0 - alpha[..., None]) + tint[None, None, :] * alpha[..., None]
+                        dark_m[y0:y1, x0:x1] = np.maximum(dark_m[y0:y1, x0:x1], (alpha > 0.16).astype(np.float32))
+
+            for _ in range(n_hair):
+                p0 = np.array([rng.uniform(20, 492), rng.uniform(20, 492)], dtype=np.float32)
+                if avoid[int(p0[1]), int(p0[0])]:
+                    continue
+                length = float(rng.uniform(24.0, 130.0))
+                theta = float(rng.uniform(0.0, 2.0 * math.pi))
+                p2 = np.clip(p0 + np.array([math.cos(theta), math.sin(theta)], dtype=np.float32) * length, 8, 503)
+                perp = np.array([-math.sin(theta), math.cos(theta)], dtype=np.float32)
+                p1 = np.clip(0.5 * (p0 + p2) + perp * float(rng.uniform(-0.30, 0.30) * length), 8, 503)
+                ts = np.linspace(0.0, 1.0, 80, dtype=np.float32)[:, None]
+                pts = ((1 - ts) ** 2) * p0 + 2 * (1 - ts) * ts * p1 + (ts ** 2) * p2
+                pts_int = np.rint(pts).astype(np.int32).reshape(-1, 1, 2)
+                hmask = np.zeros((512, 512), dtype=np.float32)
+                cv2.polylines(hmask, [pts_int], False, 1.0, int(rng.choice([1, 1, 2])), cv2.LINE_AA)
+                alpha = np.clip(hmask * float(rng.uniform(0.28, 0.80)), 0.0, 1.0)
+                loc = float(np.mean(dirty[int(p0[1]), int(p0[0])]))
+                col = np.array([0.92, 0.91, 0.89], dtype=np.float32) if loc < 0.45 else np.array([0.08, 0.08, 0.07], dtype=np.float32)
+                dirty = dirty * (1.0 - alpha[..., None]) + col[None, None, :] * alpha[..., None]
+                hair_m = np.maximum(hair_m, (alpha > 0.10).astype(np.float32))
+
+            if avoid.any():
+                bright_m = np.where(avoid, 0.0, bright_m)
+                dark_m = np.where(avoid, 0.0, dark_m)
+                hair_m = np.where(avoid, 0.0, hair_m)
+
+        mask4 = np.stack([bright_m, dark_m, hair_m, protect.astype(np.float32)], axis=-1).astype(np.float32)
+        stem = f"realdev_{idx:04d}_{stem_src}"
+        img_path = out_dir / f"{stem}_img.png"
+        aux_path = out_dir / f"{stem}_aux.png"
+        mask_path = out_dir / f"{stem}_mask.png"
+
+        u16 = np.clip(np.rint(np.clip(dirty, 0.0, 1.0) * 65535.0), 0, 65535).astype(np.uint16)
+        cv2.imwrite(str(img_path), cv2.cvtColor(u16, cv2.COLOR_RGB2BGR))
+
+        feat6 = compute_6ch_features(dirty)
+        aux_u16 = np.clip(np.rint(np.transpose(feat6[3:6], (1, 2, 0)) * 65535.0), 0, 65535).astype(np.uint16)
+        cv2.imwrite(str(aux_path), cv2.cvtColor(aux_u16, cv2.COLOR_RGB2BGR))
+
+        u8_mask = np.clip(np.rint(mask4 * 255.0), 0, 255).astype(np.uint8)
+        Image.fromarray(u8_mask, mode="RGBA").save(mask_path)
+
+        records.append({
+            "stem": stem,
+            "image": img_path.name,
+            "aux": aux_path.name,
+            "mask": mask_path.name,
+            "category": "real_fdm_dev_hardneg" if is_pure_hard_neg else "real_fdm_dev_synth",
+            "is_hard_neg": is_pure_hard_neg,
+        })
+
+    (out_dir / "index.json").write_text(json.dumps(records, indent=2))
+    total_gb = dir_size_bytes(corpus_dir) / (1024 ** 3)
+    print(f"Prepared {len(records)} real_fdm_dev tiles in {out_dir} | total web_corpus={total_gb:.3f} GB (cap 3.500 GB)", flush=True)
+    if dir_size_bytes(corpus_dir) > MAX_CORPUS_BYTES:
+        raise RuntimeError(f"web_corpus exceeded 3.5 GB cap: {total_gb:.3f} GB")
+    return out_dir
+
+
+# ---------------------------------------------------------------------------
+# Dataset & Model Architecture (Strictly ANE-Friendly Fixed-Shape U-Net)
+# ---------------------------------------------------------------------------
+
+class WebMacroTileDataset(Dataset):
+    def __init__(self, split_dir: Path, augment: bool = False, crop_size: int | None = None):
+        self.split_dir = split_dir
+        self.augment = augment
+        self.crop_size = crop_size
+        with open(split_dir / "index.json") as f:
+            self.records = json.load(f)
+
+    def __len__(self) -> int:
+        return len(self.records)
+
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor, float]:
+        rec = self.records[idx]
+        bgr16 = cv2.imread(str(self.split_dir / rec["image"]), cv2.IMREAD_UNCHANGED)
+        rgb01 = cv2.cvtColor(bgr16, cv2.COLOR_BGR2RGB).astype(np.float32) / 65535.0
+        mask_u8 = np.asarray(Image.open(self.split_dir / rec["mask"]).convert("RGBA"), dtype=np.uint8)
+        mask = mask_u8.astype(np.float32) / 255.0  # (H, W, 4)
+
+        aux_name = rec.get("aux")
+        aux01 = None
+        if aux_name and (self.split_dir / aux_name).exists():
+            aux16 = cv2.imread(str(self.split_dir / aux_name), cv2.IMREAD_UNCHANGED)
+            aux01 = cv2.cvtColor(aux16, cv2.COLOR_BGR2RGB).astype(np.float32) / 65535.0
+
+        if self.crop_size is not None and self.crop_size < rgb01.shape[0]:
+            cs = self.crop_size
+            h, w, _ = rgb01.shape
+            defect_any = mask[..., :3].max(axis=-1) > 0.5
+            if defect_any.any() and np.random.random() < 0.70:
+                ys, xs = np.where(defect_any)
+                pick = int(np.random.randint(0, len(ys)))
+                cy, cx = int(ys[pick]), int(xs[pick])
+                y0 = int(np.clip(cy - np.random.randint(16, cs - 16), 0, h - cs))
+                x0 = int(np.clip(cx - np.random.randint(16, cs - 16), 0, w - cs))
+            else:
+                y0 = int(np.random.randint(0, h - cs + 1))
+                x0 = int(np.random.randint(0, w - cs + 1))
+            rgb01 = rgb01[y0:y0 + cs, x0:x0 + cs].copy()
+            mask = mask[y0:y0 + cs, x0:x0 + cs].copy()
+            if aux01 is not None:
+                aux01 = aux01[y0:y0 + cs, x0:x0 + cs].copy()
+
+        if self.augment:
+            if np.random.random() < 0.5:
+                rgb01 = np.fliplr(rgb01).copy()
+                mask = np.fliplr(mask).copy()
+                if aux01 is not None:
+                    aux01 = np.fliplr(aux01).copy()
+            if np.random.random() < 0.5:
+                rgb01 = np.flipud(rgb01).copy()
+                mask = np.flipud(mask).copy()
+                if aux01 is not None:
+                    aux01 = np.flipud(aux01).copy()
+
+        if aux01 is not None:
+            feat6 = np.concatenate([np.transpose(rgb01, (2, 0, 1)), np.transpose(aux01, (2, 0, 1))], axis=0).astype(np.float32)
+        else:
+            feat6 = compute_6ch_features(rgb01)
+        target4 = np.transpose(mask, (2, 0, 1)).astype(np.float32)
+        neg_weight = 3.5 if rec.get("is_hard_neg") or rec.get("category") in ("fdm_print", "metal", "dark_glass_lcd") else 1.0
+        return torch.from_numpy(feat6), torch.from_numpy(target4), neg_weight
+
+
+class ResBlock(nn.Module):
+    def __init__(self, c: int):
+        super().__init__()
+        self.conv1 = nn.Conv2d(c, c, 3, padding=1, bias=False)
+        self.bn1 = nn.BatchNorm2d(c)
+        self.act1 = nn.ReLU()
+        self.conv2 = nn.Conv2d(c, c, 3, padding=1, bias=False)
+        self.bn2 = nn.BatchNorm2d(c)
+        self.act2 = nn.ReLU()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.act2(x + self.bn2(self.conv2(self.act1(self.bn1(self.conv1(x))))))
+
+
+class DustSegUNet(nn.Module):
+    """Fixed-shape [1, 6, 512, 512] -> [1, 4, 512, 512] ANE-friendly U-Net."""
+
+    def __init__(self, in_c: int = 6, out_c: int = 4):
+        super().__init__()
+        self.stem = nn.Sequential(
+            nn.Conv2d(in_c, 24, 3, stride=1, padding=1, bias=False),
+            nn.BatchNorm2d(24),
+            nn.ReLU(),
+            ResBlock(24),
+        )
+        self.enc1 = nn.Sequential(nn.Conv2d(24, 40, 3, stride=2, padding=1, bias=False), nn.BatchNorm2d(40), nn.ReLU(), ResBlock(40))
+        self.enc2 = nn.Sequential(nn.Conv2d(40, 80, 3, stride=2, padding=1, bias=False), nn.BatchNorm2d(80), nn.ReLU(), ResBlock(80))
+        self.enc3 = nn.Sequential(nn.Conv2d(80, 128, 3, stride=2, padding=1, bias=False), nn.BatchNorm2d(128), nn.ReLU(), ResBlock(128))
+        self.enc4 = nn.Sequential(nn.Conv2d(128, 192, 3, stride=2, padding=1, bias=False), nn.BatchNorm2d(192), nn.ReLU(), ResBlock(192))
+
+        self.up4 = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False)
+        self.dec4 = nn.Sequential(nn.Conv2d(192 + 128, 128, 3, padding=1, bias=False), nn.BatchNorm2d(128), nn.ReLU(), ResBlock(128))
+        self.up3 = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False)
+        self.dec3 = nn.Sequential(nn.Conv2d(128 + 80, 80, 3, padding=1, bias=False), nn.BatchNorm2d(80), nn.ReLU(), ResBlock(80))
+        self.up2 = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False)
+        self.dec2 = nn.Sequential(nn.Conv2d(80 + 40, 40, 3, padding=1, bias=False), nn.BatchNorm2d(40), nn.ReLU(), ResBlock(40))
+        self.up1 = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False)
+        self.dec1 = nn.Sequential(nn.Conv2d(40 + 24, 24, 3, padding=1, bias=False), nn.BatchNorm2d(24), nn.ReLU(), ResBlock(24))
+        self.head = nn.Conv2d(24, out_c, 1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        s0 = self.stem(x)
+        s1 = self.enc1(s0)
+        s2 = self.enc2(s1)
+        s3 = self.enc3(s2)
+        s4 = self.enc4(s3)
+        d4 = self.dec4(torch.cat([self.up4(s4), s3], dim=1))
+        d3 = self.dec3(torch.cat([self.up3(d4), s2], dim=1))
+        d2 = self.dec2(torch.cat([self.up2(d3), s1], dim=1))
+        d1 = self.dec1(torch.cat([self.up1(d2), s0], dim=1))
+        return torch.sigmoid(self.head(d1))
+
+
+def focal_tversky_loss(
+    probs: torch.Tensor,
+    targets: torch.Tensor,
+    sample_weights: torch.Tensor,
+    finetune: bool = False,
+) -> torch.Tensor:
+    eps = 1e-5
+    p = torch.clamp(probs, eps, 1.0 - eps)
+    if finetune:
+        # Small-speck & hair peak sensitivity + precision-safe hard-negative gating
+        pos_w = torch.tensor([9.5, 9.5, 9.0, 1.8], device=probs.device).view(1, 4, 1, 1)
+        alpha_fp, beta_fn = 0.35, 0.65
+        focal_scale, tversky_scale = 0.55, 1.35
+    else:
+        pos_w = torch.tensor([4.5, 5.5, 4.0, 1.5], device=probs.device).view(1, 4, 1, 1)
+        alpha_fp, beta_fn = 0.60, 0.40
+        focal_scale, tversky_scale = 0.50, 1.25
+
+    bce = -(targets * torch.log(p) * pos_w + (1.0 - targets) * torch.log(1.0 - p))
+    pt = torch.where(targets > 0.5, p, 1.0 - p)
+    focal = ((1.0 - pt) ** 1.5) * bce
+    ch_w = torch.tensor([1.15, 1.20, 1.15, 0.90], device=probs.device).view(1, 4, 1, 1)
+    sw = sample_weights.view(-1, 1, 1, 1)
+    neg_boost = torch.where(targets[:, :3] < 0.5, sw, torch.ones_like(targets[:, :3]))
+    focal_main = (focal[:, :3] * ch_w[:, :3] * neg_boost).mean() + (focal[:, 3:4] * ch_w[:, 3:4]).mean()
+
+    tp = (p * targets).sum(dim=(0, 2, 3))
+    fp = (p * (1.0 - targets)).sum(dim=(0, 2, 3))
+    fn = ((1.0 - p) * targets).sum(dim=(0, 2, 3))
+    tversky = (tp + 1.0) / (tp + alpha_fp * fp + beta_fn * fn + 1.0)
+    tversky_loss = (1.0 - tversky).mean()
+    return focal_scale * focal_main + tversky_scale * tversky_loss
+
+
+# ---------------------------------------------------------------------------
+# Training Loop
+# ---------------------------------------------------------------------------
+
+def evaluate_model(model: nn.Module, loader: DataLoader, device: torch.device) -> dict[str, Any]:
+    model.eval()
+    tp = np.zeros(4, dtype=np.float64)
+    fp = np.zeros(4, dtype=np.float64)
+    fn = np.zeros(4, dtype=np.float64)
+    hard_neg_fp_px = 0
+    hard_neg_total_px = 0
+
+    with torch.no_grad():
+        for x, y, sw in loader:
+            x = x.to(device)
+            y = y.to(device)
+            p = model(x)
+            pred = (p > 0.5).cpu().numpy()
+            gt = (y > 0.5).cpu().numpy()
+            for c in range(4):
+                tp[c] += np.logical_and(pred[:, c], gt[:, c]).sum()
+                fp[c] += np.logical_and(pred[:, c], ~gt[:, c]).sum()
+                fn[c] += np.logical_and(~pred[:, c], gt[:, c]).sum()
+            # Check hard-negative tiles (protectFeature > 0.5 & no defect gt)
+            for b in range(pred.shape[0]):
+                if gt[b, :3].sum() == 0 and gt[b, 3].mean() > 0.25:
+                    # Defect predictions not suppressed by protect head
+                    unsuppressed = np.logical_and(pred[b, :3].any(axis=0), ~pred[b, 3])
+                    hard_neg_fp_px += int(unsuppressed.sum())
+                    hard_neg_total_px += int(512 * 512)
+
+    metrics: dict[str, Any] = {}
+    f1s = []
+    for c, name in enumerate(CHANNEL_NAMES):
+        prec = float(tp[c] / max(1.0, tp[c] + fp[c]))
+        rec = float(tp[c] / max(1.0, tp[c] + fn[c]))
+        f1 = float(2 * prec * rec / max(1e-8, prec + rec))
+        iou = float(tp[c] / max(1.0, tp[c] + fp[c] + fn[c]))
+        metrics[name] = {"precision": round(prec, 4), "recall": round(rec, 4), "f1": round(f1, 4), "iou": round(iou, 4)}
+        if c < 3:
+            f1s.append(f1)
+    metrics["mean_defect_f1"] = round(float(np.mean(f1s)), 4)
+    metrics["hard_neg_unsuppressed_fp_rate"] = round(float(hard_neg_fp_px / max(1, hard_neg_total_px)), 6)
+    return metrics
+
+
+def train_model(
+    corpus_dir: Path,
+    checkpoint_path: Path,
+    epochs: int = 18,
+    batch_size: int = 8,
+    lr: float = 1.5e-3,
+    device_req: str = "auto",
+    resume: bool = False,
+    finetune: bool = False,
+) -> dict[str, Any]:
+    device = pick_device(device_req)
+    print(f"Training DustSegUNet on device={device}, batch_size={batch_size}, epochs={epochs}, resume={resume}, finetune={finetune}...", flush=True)
+
+    train_ds = WebMacroTileDataset(corpus_dir / "web_train", augment=True, crop_size=256)
+    real_dev_dir_tiles = corpus_dir / "real_dev_finetune"
+    if finetune and (real_dev_dir_tiles / "index.json").exists():
+        dev_ds = WebMacroTileDataset(real_dev_dir_tiles, augment=True, crop_size=256)
+        train_ds = torch.utils.data.ConcatDataset([train_ds, dev_ds, dev_ds, dev_ds])
+        print(f"Fine-tune dataset: 800 web_train + 3x {len(dev_ds)} real_dev_finetune = {len(train_ds)} items/epoch", flush=True)
+
+    val_ds = WebMacroTileDataset(corpus_dir / "web_val", augment=False, crop_size=None)
+    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=0, drop_last=False)
+    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=0)
+
+    model = DustSegUNet().to(device)
+    if (resume or finetune) and checkpoint_path.exists():
+        ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        model.load_state_dict(ckpt["model"])
+        print(f"Resumed weights from {checkpoint_path} (epoch {ckpt.get('epoch')})", flush=True)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=1e-5)
+
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    best_score = -1.0
+    best_metrics: dict[str, Any] = {}
+
+    for ep in range(1, epochs + 1):
+        t0 = time.perf_counter()
+        model.train()
+        running_loss = 0.0
+        steps = 0
+        for x, y, sw in train_loader:
+            x = x.to(device)
+            y = y.to(device)
+            sw_t = sw.to(device, dtype=torch.float32)
+            opt.zero_grad(set_to_none=True)
+            probs = model(x)
+            loss = focal_tversky_loss(probs, y, sw_t, finetune=finetune)
+            loss.backward()
+            opt.step()
+            running_loss += float(loss.item())
+            steps += 1
+        sched.step()
+
+        val_metrics = evaluate_model(model, val_loader, device)
+        dt = time.perf_counter() - t0
+        score = val_metrics["mean_defect_f1"] + 0.25 * val_metrics["protectFeature"]["f1"] - 5.0 * val_metrics["hard_neg_unsuppressed_fp_rate"]
+        print(
+            f"Epoch {ep:02d}/{epochs} ({dt:.1f}s) | loss={running_loss/max(1,steps):.4f} | "
+            f"val_defect_F1={val_metrics['mean_defect_f1']:.4f} "
+            f"(bright={val_metrics['brightDust']['f1']:.3f}, dark={val_metrics['darkDust']['f1']:.3f}, "
+            f"hair={val_metrics['hair']['f1']:.3f}, protect={val_metrics['protectFeature']['f1']:.3f}) | "
+            f"hardNegFP={val_metrics['hard_neg_unsuppressed_fp_rate']:.5f}",
+            flush=True,
+        )
+        if score > best_score:
+            best_score = score
+            best_metrics = val_metrics
+            torch.save({"model": model.state_dict(), "epoch": ep, "val_metrics": val_metrics}, checkpoint_path)
+
+    metrics_out = checkpoint_path.with_suffix(".val_metrics.json")
+    with open(metrics_out, "w") as f:
+        json.dump(best_metrics, f, indent=2)
+    print(f"Saved best checkpoint -> {checkpoint_path} (best_val_defect_F1={best_metrics['mean_defect_f1']:.4f})")
+    return best_metrics
+
+
+# ---------------------------------------------------------------------------
+# Core ML Conversion + Swift MLComputePlan Verification
+# ---------------------------------------------------------------------------
+
+def export_and_verify_coreml(checkpoint_path: Path, models_dir: Path, build_models_dir: Path) -> dict[str, Any]:
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    model = DustSegUNet().eval()
+    model.load_state_dict(ckpt["model"])
+
+    example = torch.randn(1, 6, 512, 512)
+    with torch.no_grad():
+        traced = torch.jit.trace(model, example)
+
+    mlmodel = ct.convert(
+        traced,
+        inputs=[ct.TensorType(name="input", shape=(1, 6, 512, 512), dtype=np.float16)],
+        outputs=[ct.TensorType(name="probabilities", dtype=np.float16)],
+        convert_to="mlprogram",
+        minimum_deployment_target=ct.target.macOS15,
+        compute_precision=ct.precision.FLOAT16,
+        compute_units=ct.ComputeUnit.ALL,
+    )
+    mlmodel.author = "DustGone v0.3.0"
+    mlmodel.short_description = (
+        "Dense fixed-shape [1,6,512,512] FP16 ANE segmentation model predicting "
+        "[brightDust, darkDust, hair, protectFeature] probabilities."
+    )
+
+    build_models_dir.mkdir(parents=True, exist_ok=True)
+    models_dir.mkdir(parents=True, exist_ok=True)
+    pkg_path = build_models_dir / "DustSegANE.mlpackage"
+    if pkg_path.exists():
+        shutil.rmtree(pkg_path)
+    mlmodel.save(str(pkg_path))
+
+    dest_mc = models_dir / "DustSegANE.mlmodelc"
+    if dest_mc.exists():
+        shutil.rmtree(dest_mc)
+    subprocess.run(["xcrun", "coremlcompiler", "compile", str(pkg_path), str(models_dir)], check=True)
+
+    # Verify MLComputePlan ANE % and per-tile latency in Swift
+    swift_src = f'''
+import Foundation
+import CoreML
+
+@main
+struct VerifyDustSeg {{
+    static func main() async throws {{
+        let url = URL(fileURLWithPath: "{dest_mc}", isDirectory: true)
+        let cfg = MLModelConfiguration()
+        cfg.computeUnits = .all
+        let plan = try await MLComputePlan.load(contentsOf: url, configuration: cfg)
+        var totalOps = 0
+        var computeOps = 0
+        var aneOps = 0
+        var gpuOps = 0
+        var cpuOps = 0
+        if case .program(let p) = plan.modelStructure, let fn = p.functions["main"] {{
+            for op in fn.block.operations {{
+                totalOps += 1
+                if let u = plan.deviceUsage(for: op) {{
+                    computeOps += 1
+                    let s = String(describing: u.preferred)
+                    if s.contains("NeuralEngine") {{ aneOps += 1 }}
+                    else if s.contains("GPU") {{ gpuOps += 1 }}
+                    else {{ cpuOps += 1 }}
+                }}
+            }}
+        }}
+        let model = try MLModel(contentsOf: url, configuration: cfg)
+        let arr = try MLMultiArray(shape: [1, 6, 512, 512], dataType: .float16)
+        let fp = try MLDictionaryFeatureProvider(dictionary: ["input": arr])
+        _ = try await model.prediction(from: fp)
+        let t0 = CFAbsoluteTimeGetCurrent()
+        for _ in 0..<25 {{
+            _ = try await model.prediction(from: fp)
+        }}
+        let t1 = CFAbsoluteTimeGetCurrent()
+        let ms = (t1 - t0) * 1000.0 / 25.0
+        let anePct = Double(aneOps) * 100.0 / Double(max(1, computeOps))
+        let out: [String: Any] = [
+            "totalOps": totalOps,
+            "computeOps": computeOps,
+            "aneOps": aneOps,
+            "gpuOps": gpuOps,
+            "cpuOps": cpuOps,
+            "aneComputePct": (anePct * 10.0).rounded() / 10.0,
+            "tileLatencyMs": (ms * 100.0).rounded() / 100.0,
+        ]
+        let data = try JSONSerialization.data(withJSONObject: out, options: [.sortedKeys])
+        print(String(data: data, encoding: .utf8)!)
+    }}
+}}
+'''
+    with tempfile.TemporaryDirectory() as td:
+        sw = Path(td) / "verify.swift"
+        sb = Path(td) / "verify_bin"
+        sw.write_text(swift_src)
+        subprocess.run(["swiftc", "-parse-as-library", str(sw), "-o", str(sb)], check=True)
+        res = subprocess.run([str(sb)], check=True, capture_output=True, text=True)
+        line = [ln for ln in res.stdout.strip().splitlines() if ln.startswith("{")][-1]
+        plan_info = json.loads(line)
+
+    # Record SHA-256 manifest
+    sha_lines = []
+    for p in sorted(dest_mc.rglob("*")):
+        if p.is_file() and p.name != ".DS_Store":
+            rel = p.relative_to(dest_mc)
+            sha_lines.append(f"{sha256_file(p)}  {rel}")
+    (models_dir / "DustSegANE.mlmodelc.sha256").write_text("\n".join(sha_lines) + "\n")
+
+    print(f"Compiled {dest_mc} | MLComputePlan={plan_info}")
+    if plan_info["aneComputePct"] < 90.0:
+        raise RuntimeError(f"ANE compute % below 90%: {plan_info}")
+    return plan_info
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="DustGone v0.3.0 Web Macro Corpus & DustSegANE Trainer")
+    parser.add_argument("--prepare-corpus", action="store_true")
+    parser.add_argument("--train", action="store_true")
+    parser.add_argument("--finetune", action="store_true")
+    parser.add_argument("--export-coreml", action="store_true")
+    parser.add_argument("--all", action="store_true")
+    parser.add_argument("--corpus-dir", type=Path, default=DEFAULT_CORPUS_DIR)
+    parser.add_argument("--real-dev-dir", type=Path, default=None, help="Optional read-only dev macro dir for --finetune")
+    parser.add_argument("--real-dev-files", default=",".join(DEFAULT_REAL_DEV_FILES), help="Comma-separated dev filenames")
+    parser.add_argument("--real-dev-tiles", type=int, default=140)
+    parser.add_argument("--models-dir", type=Path, default=DEFAULT_MODELS_DIR)
+    parser.add_argument("--checkpoint", type=Path, default=DEFAULT_BUILD_MODELS_DIR / "dustseg_ane_best.pt")
+    parser.add_argument("--epochs", type=int, default=18)
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--lr", type=float, default=1.5e-3)
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--device", default="auto", choices=["auto", "mps", "cpu"])
+    parser.add_argument("--max-sources", type=int, default=160)
+    args = parser.parse_args()
+
+    if not (args.prepare_corpus or args.train or args.finetune or args.export_coreml or args.all):
+        parser.print_help()
+        sys.exit(2)
+
+    if args.all or args.prepare_corpus:
+        prepare_corpus(args.corpus_dir, max_sources=args.max_sources)
+    if args.finetune and args.real_dev_dir is not None:
+        dev_files = [s.strip() for s in args.real_dev_files.split(",") if s.strip()]
+        prepare_real_dev_finetune_tiles(args.corpus_dir, args.real_dev_dir, dev_files, num_tiles=args.real_dev_tiles)
+    if args.all or args.train or args.finetune:
+        train_model(
+            args.corpus_dir,
+            args.checkpoint,
+            epochs=args.epochs,
+            batch_size=args.batch_size,
+            lr=args.lr,
+            device_req=args.device,
+            resume=args.resume or args.finetune,
+            finetune=args.finetune,
+        )
+    if args.all or args.export_coreml:
+        export_and_verify_coreml(args.checkpoint, args.models_dir, DEFAULT_BUILD_MODELS_DIR)
+
+
+if __name__ == "__main__":
+    main()

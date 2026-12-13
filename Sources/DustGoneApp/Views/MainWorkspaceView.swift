@@ -216,27 +216,58 @@ public struct MainWorkspaceView: View {
 
     private var canvasToolStrip: some View {
         HStack(spacing: 12) {
-            // Manual & Inspect Tools
+            // Manual, Zone & Inspect Tools
             HStack(spacing: 2) {
                 ForEach(WorkspaceTool.allCases) { tool in
+                    let isSAM2Unavailable = (tool == .sam2Click && !viewModel.isSAM2Available)
+                    let helpText: String = isSAM2Unavailable
+                        ? L("tool.sam2_not_installed_tip")
+                        : "\(tool.localizedTitle) (\(tool.shortcutHint))"
                     Button {
                         viewModel.activeTool = tool
+                        if isSAM2Unavailable {
+                            viewModel.statusMessage = L("status.sam2_not_installed")
+                        }
                     } label: {
                         Image(systemName: tool.systemImage)
-                            .frame(width: 26, height: 22)
+                            .frame(width: 24, height: 22)
+                            .opacity(isSAM2Unavailable ? 0.52 : 1.0)
                     }
                     .buttonStyle(.borderless)
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, 3)
                     .padding(.vertical, 3)
                     .background(
                         RoundedRectangle(cornerRadius: 6)
                             .fill(viewModel.activeTool == tool ? Color.accentColor.opacity(0.22) : Color.clear)
                     )
                     .foregroundStyle(viewModel.activeTool == tool ? Color.accentColor : Color.primary)
-                    .help("\(tool.localizedTitle) (\(tool.shortcutHint))")
+                    .help(helpText)
                     .accessibilityLabel(tool.localizedTitle)
+                    .accessibilityHint(isSAM2Unavailable ? L("status.sam2_not_installed") : "")
                     .accessibilityIdentifier("tool.\(tool.rawValue)")
                 }
+
+                Divider()
+                    .frame(height: 16)
+                    .padding(.horizontal, 2)
+
+                Button {
+                    viewModel.showZoneOverlay.toggle()
+                } label: {
+                    Image(systemName: viewModel.showZoneOverlay ? "eye" : "eye.slash")
+                        .frame(width: 24, height: 22)
+                }
+                .buttonStyle(.borderless)
+                .padding(.horizontal, 3)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(viewModel.showZoneOverlay && !viewModel.zones.isEmpty ? Color.teal.opacity(0.20) : Color.clear)
+                )
+                .foregroundStyle(viewModel.showZoneOverlay && !viewModel.zones.isEmpty ? Color.teal : Color.primary)
+                .help(L("zones.show_overlay"))
+                .accessibilityLabel(L("zones.show_overlay"))
+                .accessibilityIdentifier("canvas.toggle_zone_overlay")
             }
             .padding(3)
             .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
@@ -454,6 +485,8 @@ public struct MainWorkspaceView: View {
 
             Spacer()
 
+            aneStatusPill
+
             if let snap = viewModel.snapshot {
                 Text("\(snap.width) × \(snap.height) px • \(snap.sourceBitDepth)-bit • \(viewModel.imageColorSpaceDescription)")
                     .font(.caption.monospacedDigit())
@@ -465,11 +498,146 @@ public struct MainWorkspaceView: View {
         .background(.bar)
     }
 
+    @State private var isANEStatusPopoverPresented: Bool = false
+
+    private var aneStatusPill: some View {
+        let tel = viewModel.aneTelemetry
+        let isActive = tel.dustSegReport?.isANEActive ?? false
+        let pctText: String = {
+            if let r = tel.dustSegReport {
+                let pct = Double(r.aneFraction) * 100.0
+                if let ms = tel.lastDenseANEElapsedMs {
+                    return String(format: "ANE %.1f%% (%d/%d ops, %.1f ms)", pct, r.anePreferredOps, r.totalOps, ms)
+                }
+                return String(format: "ANE %.1f%% (%d/%d ops)", pct, r.anePreferredOps, r.totalOps)
+            }
+            return L("ane.pill.fallback")
+        }()
+
+        return Button {
+            isANEStatusPopoverPresented.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(isActive ? Color.green : Color.orange)
+                    .frame(width: 6, height: 6)
+                Text(pctText)
+                    .font(.caption2.monospacedDigit().weight(.medium))
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(
+                Capsule().fill((isActive ? Color.green : Color.orange).opacity(0.14))
+            )
+            .foregroundStyle(isActive ? Color.green : Color.orange)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(pctText)
+        .accessibilityIdentifier("status.ane_telemetry_pill")
+        .popover(isPresented: $isANEStatusPopoverPresented, arrowEdge: .top) {
+            aneTelemetryPopoverContent
+        }
+    }
+
+    private var aneTelemetryPopoverContent: some View {
+        let tel = viewModel.aneTelemetry
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Image(systemName: "cpu")
+                    .foregroundStyle(.tint)
+                Text(L("ane.popover.title"))
+                    .font(.headline)
+                Spacer()
+            }
+
+            Divider()
+
+            if let r = tel.dustSegReport {
+                let pct = Double(r.aneFraction) * 100.0
+                LabeledContent(L("ane.popover.dustseg")) {
+                    Text(String(format: "%.1f%% ANE (%d/%d ops)", pct, r.anePreferredOps, r.totalOps))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(r.isANEActive ? .green : .orange)
+                }
+                .font(.caption)
+            } else {
+                LabeledContent(L("ane.popover.dustseg"), value: L("ane.popover.optional_missing"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let c = tel.classifierReport {
+                let pct = Double(c.aneFraction) * 100.0
+                LabeledContent(L("ane.popover.classifier")) {
+                    Text(String(format: "%.1f%% ANE (%d/%d ops)", pct, c.anePreferredOps, c.totalOps))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(c.isANEActive ? .green : .secondary)
+                }
+                .font(.caption)
+            }
+
+            LabeledContent(L("ane.popover.vision")) {
+                Text(L("ane.popover.ready"))
+                    .font(.caption)
+                    .foregroundStyle(.green)
+            }
+            .font(.caption)
+
+            if let s = tel.sam2EncoderReport {
+                let pct = Double(s.aneFraction) * 100.0
+                LabeledContent(L("ane.popover.sam2")) {
+                    Text(String(format: "%.1f%% ANE (%d/%d ops)", pct, s.anePreferredOps, s.totalOps))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.green)
+                }
+                .font(.caption)
+            } else {
+                LabeledContent(L("ane.popover.sam2"), value: L("ane.popover.optional_missing"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let ms = tel.lastDenseANEElapsedMs {
+                LabeledContent(L("summary.elapsed"), value: String(format: "%.1f ms", ms))
+                    .font(.caption)
+            }
+
+            HStack {
+                Spacer()
+                Button(L("ane.popover.refresh")) {
+                    Task { await viewModel.refreshANETelemetry() }
+                }
+                .controlSize(.small)
+                .disabled(tel.isInspecting)
+            }
+        }
+        .padding(14)
+        .frame(width: 340)
+    }
+
     // MARK: - Window Toolbar
 
     @ToolbarContentBuilder
     private var workspaceToolbar: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
+            Button {
+                viewModel.selectSubjectAuto()
+            } label: {
+                Label(L("zones.select_subject"), systemImage: "person.crop.rectangle")
+            }
+            .disabled(viewModel.session == nil || viewModel.isBusy)
+            .help(L("zones.select_subject"))
+            .accessibilityIdentifier("toolbar.select_subject_button")
+
+            Button {
+                viewModel.autoDetectMaterialZones()
+            } label: {
+                Label(L("zones.auto_material"), systemImage: "rectangle.3.group")
+            }
+            .disabled(viewModel.session == nil || viewModel.isBusy)
+            .help(L("zones.auto_material"))
+            .accessibilityIdentifier("toolbar.auto_zones_button")
+
             Button {
                 viewModel.undo()
             } label: {
@@ -531,6 +699,9 @@ public struct MainWorkspaceView: View {
     private var hiddenShortcutButtons: some View {
         Group {
             Button("") { viewModel.activeTool = .panInspect }.keyboardShortcut("v", modifiers: [])
+            Button("") { viewModel.activeTool = .autoMaskBrush }.keyboardShortcut("a", modifiers: [])
+            Button("") { viewModel.activeTool = .protectBrush }.keyboardShortcut("p", modifiers: [])
+            Button("") { viewModel.activeTool = .sam2Click }.keyboardShortcut("s", modifiers: [])
             Button("") { viewModel.activeTool = .maskBrush }.keyboardShortcut("b", modifiers: [])
             Button("") { viewModel.activeTool = .maskEraser }.keyboardShortcut("e", modifiers: [])
             Button("") { viewModel.activeTool = .spotHeal }.keyboardShortcut("j", modifiers: [])
