@@ -4,6 +4,18 @@ All notable changes to **DustGone** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-13
+
+macOS `27.2.1` Trailing Inspector Hit-Testing Fix (`HSplitView`), Strict Production `WindowGroup` Click Verification, and Version Alignment.
+
+### Fixed
+
+- **Trailing Inspector Mouse Hit-Testing on macOS `27.2.1` (`MainWorkspaceView.swift`):**
+  - Replaced SwiftUI `.inspector(isPresented:)` (whose `.fullSizeContentView` coordinate shift on macOS `27.2.1` / `sdk 15.0` caused `NSThemeFrame.hitTest(_:)` to hit `PlatformGroupContainer` instead of inspector controls and swallow real mouse clicks) with a native trailing `HSplitView` inside the `detail` column preserving the `⌥⌘I` toggle and width bounds (`280…380 pt`).
+- **Strict Real `WindowGroup` + `NSThemeFrame` Verification (`GUIRunner.swift`, `DustGoneApp.swift`):**
+  - Upgraded `--gui-functional-test` (`styleMask: .fullSizeContentView`, strict `NSThemeFrame.hitTest(_:)` check, real `NSEvent` `leftMouseDown`/`leftMouseUp` on `NSSegmentedControl`, bordered `NSButton`, `NSSlider`, and `Toggle`) and added `--verify-windowgroup-inspector` inside the production `DustGoneSwiftUIApp` `WindowGroup`.
+- **Version Metadata Alignment (`v0.5.1`):** Updated `Info.plist`, `dustgone --version`, and `MCPServer` `serverInfo`.
+
 ## [0.5.0] - 2026-12-13
 
 Pretrained `ResNet34-UNet + Full-Res 512x512 Detail Stem` `DustSegANE v3` (`98.6%` ANE), ANE-primary `.hybrid` fusion, scale-gated dual-scale context, passive LCD digit protection, sub-millisecond incremental dirty-rect preview, and macOS `27.2.1` non-blocking `.inspector` & canvas stability fixes.

@@ -1,6 +1,6 @@
 # DustGone Project State & Readiness Assessment
 
-**Version:** `0.5.0` | **Platform:** macOS 15.0+ (Apple Silicon `arm64`) | **Build:** Swift 6 Release
+**Version:** `0.5.1` | **Platform:** macOS 15.0+ (Apple Silicon `arm64`) | **Build:** Swift 6 Release
 
 ---
 
@@ -14,7 +14,7 @@
 | **Multi-Material & Defocus Accuracy (`v5_test_bench`, 200 Tiles)** | Significant `v0.5.0` precision/recall jump across FDM, glossy/matte plastic, metal, dark glass, fabric, and defocused buckets | **PASS** | `v050_hybrid`: ObjP **`0.7390`** (`3.35×`), ObjR **`0.5253`** (`4.48×`), PixF1 **`0.2958`** (`7.55×`), wood FP `-96.9%`, PSNR `+8.96 dB` |
 | **Scale-Gated Context & Passive LCD Protection** | Keep `0.5x` bokeh lift active without 24 MP cutout pseudo-dust; shield reflective LCD digits/dots/`%` while unblocking dark FDM/plastic | **PASS** | `ctxScale >= 0.35` gate + `bgMeanL >= 0.14` passive LCD protect (`-64.1%` digit FP vs R4; real LCD digits intact; `V050AccuracyAndReliabilityTests` PASS) |
 | **Sub-30 ms Dirty-Rect Preview (`3840x2560`)** | Incremental `RetouchSession.updateDisplayPreview(in:)` `< 30 ms` and bit-for-bit identical | **PASS** | **`0.21–0.58 ms`** on `3840x2560` Spot Heal + bit-for-bit full-buffer match across heal/undo |
-| **macOS 27.2.1 Non-Blocking `.inspector` & Canvas** | Eliminate idle `updateNSView` storm (`<= 2` calls/500 ms), verify AppKit `hitTest` & live clicks on trailing `.inspector` | **PASS** | `--gui-functional-test` (`passed: true` in `28.16 s`): `idleUpdateNSViewCount=0`, `hitTest` `17/17`, `popUps=3`, `clicked=6`, `debounceCancelNotStuckVerified=true` |
+| **macOS 27.2.1 Non-Blocking `HSplitView` Inspector & Canvas** | Eliminate idle `updateNSView` storm (`<= 2` calls/500 ms), verify strict `NSThemeFrame.hitTest` & real `NSEvent` clicks inside `WindowGroup` | **PASS** | Replace `.inspector` with native `HSplitView`; verify via `--gui-functional-test` and `--verify-windowgroup-inspector` |
 | **GUI Screenshots & Localization** | Crisp Retina screenshots in Light EN, Dark EN, Light RU, Dark RU, Split, and 200% Zoom Before/After using public CC0/PD imagery | **PASS** | 6 visually verified PNGs in `docs/screenshots/` (`ANE 98.6%`, open Right Inspector) |
 | **Resolution Scaling (12–60 MP, `.hybrid` + Auto-Zones)** | 24 MP `< 15s`; bounded scaling up to 60 MP with `0` outside diffs | **PASS** | `12 MP: 7.14s` (`1.65 GB` RSS), `24 MP: 12.52s` (`2.03 GB` RSS), `45 MP: 21.25s` (`2.53 GB` RSS), `60 MP: 28.78s` (`2.74 GB` RSS) |
 | **Batch Throughput (10/20/50 x 12 MP TIFFs)** | 10/20/50 batch stability, `0` failures, `0` lingering processes | **PASS** | `10/0` in `31.54s`, `20/0` in `59.92s`, `50/0` in `147.97s` (`2.959 s/img`), `0` lingering processes |

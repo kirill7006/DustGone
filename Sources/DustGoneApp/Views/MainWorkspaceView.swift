@@ -21,18 +21,23 @@ public struct MainWorkspaceView: View {
                 }
                 .navigationSplitViewColumnWidth(min: 215, ideal: 250, max: 305)
         } detail: {
-            centerCanvasStage
-                .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-                    handleDrop(providers: providers)
+            HSplitView {
+                centerCanvasStage
+                    .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+                        handleDrop(providers: providers)
+                    }
+                    .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
+                    .layoutPriority(1)
+
+                if viewModel.isInspectorPresented {
+                    InspectorView(viewModel: viewModel)
+                        .frame(minWidth: 280, idealWidth: 320, maxWidth: 380, maxHeight: .infinity)
                 }
+            }
         }
         .navigationSplitViewStyle(.balanced)
         .navigationTitle(viewModel.navigationTitleText)
         .navigationSubtitle(viewModel.navigationSubtitleText)
-        .inspector(isPresented: $viewModel.isInspectorPresented) {
-            InspectorView(viewModel: viewModel)
-                .inspectorColumnWidth(min: 280, ideal: 315, max: 370)
-        }
         .toolbar {
             workspaceToolbar
         }

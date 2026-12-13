@@ -58,8 +58,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pendingURLs: [URL] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.regular)
         let args = CommandLine.arguments
+        if args.contains("--verify-windowgroup-inspector") {
+            NSApp.setActivationPolicy(.accessory)
+        } else {
+            NSApp.setActivationPolicy(.regular)
+        }
         if let openIdx = args.firstIndex(of: "--open"), openIdx + 1 < args.count {
             let url = URL(fileURLWithPath: args[openIdx + 1])
             enqueueOrOpen([url])
@@ -107,6 +111,17 @@ struct DustGoneSwiftUIApp: App {
                 .frame(minWidth: 1020, minHeight: 680)
                 .onAppear {
                     appDelegate.attach(viewModel: viewModel)
+                    let args = CommandLine.arguments
+                    if let idx = args.firstIndex(of: "--verify-windowgroup-inspector") {
+                        let reportPath = (idx + 1 < args.count) ? args[idx + 1] : "/tmp/dg_windowgroup_report.json"
+                        Task { @MainActor in
+                            let code = await GUIRunner.runWindowGroupInspectorVerification(
+                                viewModel: viewModel,
+                                reportPath: reportPath
+                            )
+                            exit(code)
+                        }
+                    }
                 }
         }
         .defaultSize(width: 1440, height: 900)

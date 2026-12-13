@@ -75,12 +75,13 @@ enum GUIRunner {
         let vm = AppViewModel()
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1440, height: 900),
-            styleMask: [.titled, .closable, .resizable],
+            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         window.appearance = NSAppearance(named: .aqua)
         window.toolbarStyle = .unified
+        window.toolbar = NSToolbar(identifier: "GUIRunnerToolbar")
         let hostController = NSHostingController(rootView: MainWorkspaceView(viewModel: vm))
         window.contentViewController = hostController
         window.setContentSize(NSSize(width: 1440, height: 900))
@@ -815,7 +816,7 @@ enum GUIRunner {
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1440, height: 900),
-            styleMask: [.titled, .closable, .resizable],
+            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
@@ -939,6 +940,106 @@ enum GUIRunner {
         }
     }
 
+    // MARK: - Production WindowGroup Live Inspector Verification
+
+    struct WindowGroupInspectorReport: Codable {
+        let passed: Bool
+        let windowClass: String
+        let styleMaskRaw: UInt
+        let hitTestedCount: Int
+        let popUpCount: Int
+        let clickedCount: Int
+        let idleUpdateNSViewCount: Int
+        let errors: [String]
+    }
+
+    static func runWindowGroupInspectorVerification(
+        viewModel: AppViewModel,
+        reportPath: String
+    ) async -> Int32 {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("dustgone_wg_test_\(UUID().uuidString)", isDirectory: true)
+        try? fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        var errors: [String] = []
+        do {
+            let sampleURL = try resolve16BitSampleURL(tempDir: tempDir)
+            viewModel.profile = .mattePlastic
+            viewModel.settings = MaterialProfile.mattePlastic.defaultSettings
+            viewModel.isInspectorPresented = true
+            viewModel.openURLs([sampleURL])
+
+            let loaded = await waitUntil(timeout: 25.0) {
+                !viewModel.isBusy && viewModel.session != nil && viewModel.previewResultCGImage != nil
+            }
+            if !loaded {
+                errors.append("Timed out loading 16-bit TIFF sample in WindowGroup")
+            }
+
+            NSApp.activate(ignoringOtherApps: true)
+            await pumpRunLoopWithEvents(seconds: 0.25)
+
+            guard let window = NSApp.windows.first(where: { $0.frame.width >= 600 }) ?? NSApp.windows.first else {
+                errors.append("No WindowGroup NSWindow found")
+                let rep = WindowGroupInspectorReport(
+                    passed: false, windowClass: "nil", styleMaskRaw: 0,
+                    hitTestedCount: 0, popUpCount: 0, clickedCount: 0,
+                    idleUpdateNSViewCount: -1, errors: errors
+                )
+                if let data = try? JSONEncoder().encode(rep) {
+                    try? data.write(to: URL(fileURLWithPath: reportPath))
+                }
+                return 1
+            }
+
+            window.setContentSize(NSSize(width: 1440, height: 900))
+            window.makeKeyAndOrderFront(nil)
+            await pumpRunLoopWithEvents(seconds: 0.30)
+            window.contentView?.layoutSubtreeIfNeeded()
+
+            PhotoCanvasNSView.debugUpdateNSViewCount = 0
+            await pumpRunLoopWithEvents(seconds: 0.50)
+            let idleCount = PhotoCanvasNSView.debugUpdateNSViewCount
+            if idleCount > 2 {
+                errors.append("WindowGroup idle updateNSView storm: \(idleCount) > 2 in 500 ms")
+            }
+
+            let rootView = window.contentView ?? NSView()
+            let diag = await verifyLiveInspectorHitTestAndClicks(window: window, rootView: rootView, vm: viewModel)
+            errors.append(contentsOf: diag.errors)
+
+            let rep = WindowGroupInspectorReport(
+                passed: errors.isEmpty,
+                windowClass: String(describing: type(of: window)),
+                styleMaskRaw: window.styleMask.rawValue,
+                hitTestedCount: diag.hitTestedCount,
+                popUpCount: diag.popUpCount,
+                clickedCount: diag.clickedCount,
+                idleUpdateNSViewCount: idleCount,
+                errors: errors
+            )
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            if let data = try? enc.encode(rep) {
+                try? data.write(to: URL(fileURLWithPath: reportPath))
+            }
+            print("[GUIRunner-WindowGroup] passed=\(rep.passed) hitTested=\(rep.hitTestedCount) popUps=\(rep.popUpCount) clicked=\(rep.clickedCount) idleUpdates=\(rep.idleUpdateNSViewCount) errors=\(rep.errors)")
+            return rep.passed ? 0 : 1
+        } catch {
+            errors.append(error.localizedDescription)
+            let rep = WindowGroupInspectorReport(
+                passed: false, windowClass: "error", styleMaskRaw: 0,
+                hitTestedCount: 0, popUpCount: 0, clickedCount: 0,
+                idleUpdateNSViewCount: -1, errors: errors
+            )
+            if let data = try? JSONEncoder().encode(rep) {
+                try? data.write(to: URL(fileURLWithPath: reportPath))
+            }
+            return 1
+        }
+    }
+
     // MARK: - Live NSWindow Inspector Hit-Test & Click Verification
 
     private struct InspectorLiveDiag {
@@ -954,18 +1055,19 @@ enum GUIRunner {
         vm: AppViewModel
     ) async -> InspectorLiveDiag {
         var diag = InspectorLiveDiag()
-        let thresholdX = window.frame.width - 370.0
-        let contentMaxY = window.contentLayoutRect.maxY
+        let thresholdX = window.frame.width - 390.0
+        let maxInteractY = window.frame.height - 55.0
+        let themeView = window.contentView?.superview ?? rootView
 
         func collectTrailingControls(in view: NSView, into out: inout [NSControl]) {
             if !view.isHidden, view.alphaValue > 0.01 {
                 if let ctrl = view as? NSControl,
-                   (ctrl is NSButton || ctrl is NSPopUpButton || ctrl is NSSegmentedControl) {
-                    let frameInRoot = ctrl.convert(ctrl.bounds, to: rootView)
-                    if frameInRoot.width > 1,
-                       frameInRoot.height > 1,
-                       frameInRoot.midX > thresholdX,
-                       frameInRoot.midY <= contentMaxY {
+                   (ctrl is NSButton || ctrl is NSPopUpButton || ctrl is NSSegmentedControl || ctrl is NSSlider) {
+                    let frameInWindow = ctrl.convert(ctrl.bounds, to: nil)
+                    if frameInWindow.width > 1,
+                       frameInWindow.height > 1,
+                       frameInWindow.midX > thresholdX,
+                       frameInWindow.midY < maxInteractY {
                         out.append(ctrl)
                     }
                 }
@@ -976,26 +1078,25 @@ enum GUIRunner {
         }
 
         var controls: [NSControl] = []
-        collectTrailingControls(in: rootView, into: &controls)
+        collectTrailingControls(in: themeView, into: &controls)
 
         let buttons = controls.compactMap { $0 as? NSButton }.filter { !($0 is NSPopUpButton) }
         let popUps = controls.compactMap { $0 as? NSPopUpButton }
+        let segmentedControls = controls.compactMap { $0 as? NSSegmentedControl }
+        let sliders = controls.compactMap { $0 as? NSSlider }
         diag.popUpCount = popUps.count
 
-        if buttons.isEmpty || popUps.isEmpty {
-            diag.errors.append("Inspector controls missing in trailing pane (buttons=\(buttons.count), popUps=\(popUps.count))")
+        if buttons.isEmpty || popUps.isEmpty || segmentedControls.isEmpty || sliders.isEmpty {
+            diag.errors.append("Inspector controls missing in trailing pane (buttons=\(buttons.count), popUps=\(popUps.count), seg=\(segmentedControls.count), sliders=\(sliders.count))")
             return diag
         }
 
-        // Verify AppKit hitTest reaches each visible trailing inspector control (not blocked by an overlay).
-        // NOTE: NSView.hitTest(_:) takes a point in the receiver's SUPERVIEW coordinate space!
-        // On macOS SwiftUI, Toggle checkboxes/switches create a FocusRingNSButton inside SwiftUI's
-        // PlatformGroupContainer (`ctrl.isDescendant(of: hit)`), because SwiftUI handles Toggle clicks
-        // on the container rather than on the focus-ring NSButton itself.
-        let hitSpaceView = rootView.superview ?? rootView
+        // Strict hitTest from NSThemeFrame (window.contentView.superview):
+        // Every SegmentedControl, NSPopUpButton, NSSlider, and bordered NSButton MUST hit directly!
+        let hitReceiverSuperview = themeView.superview
         for ctrl in controls where ctrl.isEnabled {
-            let ptInHitSpace = hitSpaceView.convert(NSPoint(x: ctrl.bounds.midX, y: ctrl.bounds.midY), from: ctrl)
-            let hit = rootView.hitTest(ptInHitSpace)
+            let ptInHitSpace = ctrl.convert(NSPoint(x: ctrl.bounds.midX, y: ctrl.bounds.midY), to: hitReceiverSuperview)
+            let hit = themeView.hitTest(ptInHitSpace)
             let isFocusRingToggle = String(describing: type(of: ctrl)).contains("FocusRing")
             let isDirectHit = hit.map { $0 === ctrl || $0.isDescendant(of: ctrl) } ?? false
             let isToggleContainerHit = isFocusRingToggle && (hit.map { ctrl.isDescendant(of: $0) } ?? false)
@@ -1005,29 +1106,54 @@ enum GUIRunner {
                 let bTitle = (ctrl as? NSButton)?.title ?? ""
                 let desc = bTitle.isEmpty ? ctrl.accessibilityIdentifier() : bTitle
                 let hitDesc = hit.map { "\(type(of: $0))(\($0.bounds))" } ?? "nil"
-                diag.errors.append("hitTest blocked for inspector control \(type(of: ctrl))[\(desc)] at \(ptInHitSpace): hit=\(hitDesc)")
+                diag.errors.append("Strict NSThemeFrame hitTest blocked for \(type(of: ctrl))[\(desc)] at \(ptInHitSpace): hit=\(hitDesc)")
             }
         }
 
-        // Sort buttons top-to-bottom, left-to-right in root coordinates (isFlipped == true -> smaller minY is higher)
+        // Sort controls top-to-bottom, left-to-right in flipped window/screen feel (higher midY in AppKit coords is higher on screen!)
         let sortedAppKitButtons = buttons
             .filter { $0.isEnabled && !String(describing: type(of: $0)).contains("FocusRing") }
             .sorted {
-                let f0 = $0.convert($0.bounds, to: rootView)
-                let f1 = $1.convert($1.bounds, to: rootView)
-                if abs(f0.minY - f1.minY) > 6 { return f0.minY < f1.minY }
+                let f0 = $0.convert($0.bounds, to: nil)
+                let f1 = $1.convert($1.bounds, to: nil)
+                if abs(f0.maxY - f1.maxY) > 6 { return f0.maxY > f1.maxY }
                 return f0.minX < f1.minX
             }
         let sortedToggleButtons = buttons
             .filter { $0.isEnabled && String(describing: type(of: $0)).contains("FocusRing") }
             .sorted {
-                let f0 = $0.convert($0.bounds, to: rootView)
-                let f1 = $1.convert($1.bounds, to: rootView)
-                if abs(f0.minY - f1.minY) > 6 { return f0.minY < f1.minY }
+                let f0 = $0.convert($0.bounds, to: nil)
+                let f1 = $1.convert($1.bounds, to: nil)
+                if abs(f0.maxY - f1.maxY) > 6 { return f0.maxY > f1.maxY }
                 return f0.minX < f1.minX
             }
+        let sortedSliders = sliders
+            .filter { $0.isEnabled }
+            .sorted { $0.convert($0.bounds, to: nil).maxY > $1.convert($1.bounds, to: nil).maxY }
 
-        // 1. Activate Detector Backend NSPopUpButton & verify AppViewModel.settings.detectorBackend mutates
+        // 1. Click Mode NSSegmentedControl via REAL NSEvent leftMouseDown + leftMouseUp
+        if let modeSeg = segmentedControls.first(where: { $0.isEnabled && $0.segmentCount >= 3 }) {
+            let f = modeSeg.convert(modeSeg.bounds, to: nil)
+            let midPt = NSPoint(x: f.minX + f.width * 0.5, y: f.midY)
+            let prevMode = vm.mode
+            sendWindowClick(at: midPt, in: window)
+            await pumpRunLoopWithEvents(seconds: 0.12)
+            _ = await waitUntil(timeout: 10.0) { !vm.isBusy }
+            if vm.mode != prevMode {
+                diag.clickedCount += 1
+            } else {
+                diag.errors.append("Real NSEvent click on Mode NSSegmentedControl did not mutate AppViewModel.mode")
+            }
+            // Click first segment back to .automatic
+            let autoPt = NSPoint(x: f.minX + f.width * 0.16, y: f.midY)
+            sendWindowClick(at: autoPt, in: window)
+            await pumpRunLoopWithEvents(seconds: 0.10)
+            _ = await waitUntil(timeout: 10.0) { !vm.isBusy }
+        } else {
+            diag.errors.append("Mode NSSegmentedControl not found in inspector")
+        }
+
+        // 2. Activate Detector Backend NSPopUpButton & verify AppViewModel.settings.detectorBackend mutates
         let hybridTitle = L("backend.\(DetectorBackend.hybrid.rawValue)")
         let classicalTitle = L("backend.\(DetectorBackend.classicalPhysics.rawValue)")
         let denseTitle = L("backend.\(DetectorBackend.denseANE.rawValue)")
@@ -1068,7 +1194,7 @@ enum GUIRunner {
             diag.errors.append("Detector Backend NSPopUpButton not found")
         }
 
-        // 2. Activate Zone Material Override NSPopUpButton (if a zone row exists) to verify row tap didn't swallow it
+        // 3. Activate Zone Material Override NSPopUpButton (if a zone row exists)
         if let zoneMatPopUp = popUps.first(where: {
             $0.isEnabled && $0.itemTitles.contains(where: { $0 == L("zones.material_inherit") })
         }), zoneMatPopUp.numberOfItems >= 2, let firstZoneID = vm.zones.first?.id {
@@ -1093,41 +1219,37 @@ enum GUIRunner {
             }
         }
 
-        // 3. Click first bordered action NSButton ("Copy Settings") via performClick
+        // 4. Click first bordered action NSButton ("Copy Settings") via REAL NSEvent leftMouseDown + leftMouseUp
         if let copyBtn = sortedAppKitButtons.first {
             vm.copiedEditClipboard = nil
-            copyBtn.performClick(nil)
-            await pumpRunLoopWithEvents(seconds: 0.10)
+            let f = copyBtn.convert(copyBtn.bounds, to: nil)
+            sendWindowClick(at: NSPoint(x: f.midX, y: f.midY), in: window)
+            await pumpRunLoopWithEvents(seconds: 0.12)
             if vm.copiedEditClipboard != nil {
                 diag.clickedCount += 1
             } else {
-                diag.errors.append("First inspector NSButton performClick did not mutate copiedEditClipboard")
+                diag.errors.append("Real NSEvent click on Copy Settings NSButton did not mutate copiedEditClipboard")
             }
         }
 
-        // 4. Click "Auto Material Zones" action NSButton (4th bordered button: Copy, Apply, Select Subject, Auto Material Zones)
-        if sortedAppKitButtons.count >= 4 {
-            let autoZonesBtn = sortedAppKitButtons[3]
-            let prevZoneIDs = Set(vm.zones.map(\.id))
-            autoZonesBtn.performClick(nil)
-            await pumpRunLoopWithEvents(seconds: 0.15)
-            _ = await waitUntil(timeout: 15.0) { !vm.isBusy }
-            if !vm.zones.isEmpty && (Set(vm.zones.map(\.id)) != prevZoneIDs || !vm.zones.isEmpty) {
+        // 5. Click first NSSlider ("Sensitivity") via REAL NSEvent leftMouseDown + leftMouseUp
+        if let sensSlider = sortedSliders.first {
+            let prevSens = vm.settings.sensitivity
+            let f = sensSlider.convert(sensSlider.bounds, to: nil)
+            let targetX = f.minX + f.width * (prevSens < 0.75 ? 0.85 : 0.25)
+            sendWindowClick(at: NSPoint(x: targetX, y: f.midY), in: window)
+            await pumpRunLoopWithEvents(seconds: 0.25)
+            _ = await waitUntil(timeout: 10.0) { !vm.isBusy }
+            if abs(vm.settings.sensitivity - prevSens) > 0.03 {
                 diag.clickedCount += 1
+                vm.updateSettings({ $0.sensitivity = prevSens }, redetect: true)
+                _ = await waitUntil(timeout: 10.0) { !vm.isBusy }
             } else {
-                diag.errors.append("Auto Material Zones NSButton performClick did not produce zones")
+                diag.errors.append("Real NSEvent click on Sensitivity NSSlider did not mutate settings.sensitivity")
             }
-            let addedIDs = vm.zones.map(\.id).filter { !prevZoneIDs.contains($0) }
-            for addedID in addedIDs {
-                vm.deleteZone(id: addedID)
-            }
-            _ = await waitUntil(timeout: 5.0) {
-                vm.zones.allSatisfy { prevZoneIDs.contains($0.id) }
-            }
-            await pumpRunLoopWithEvents(seconds: 0.08)
         }
 
-        // 5. Click Toggle controls via real NSEvent mouseDown + mouseUp at their NSWindow coordinates
+        // 6. Click Toggle controls via REAL NSEvent mouseDown + mouseUp at their NSWindow coordinates
         var togglesClicked = 0
         for toggleBtn in sortedToggleButtons {
             let ptInWindow = toggleBtn.convert(NSPoint(x: toggleBtn.bounds.midX, y: toggleBtn.bounds.midY), to: nil)
@@ -1166,10 +1288,10 @@ enum GUIRunner {
             if togglesClicked >= 2 { break }
         }
 
-        if diag.clickedCount < 3 {
-            diag.errors.append("Expected >= 3 inspector controls clicked & mutating state, got \(diag.clickedCount)")
+        if diag.clickedCount < 5 {
+            diag.errors.append("Expected >= 5 inspector controls clicked & mutating state, got \(diag.clickedCount)")
         }
-        print("[GUIRunner] Inspector live check: hitTested=\(diag.hitTestedCount)/\(controls.count) popUps=\(diag.popUpCount) clicked=\(diag.clickedCount) errors=\(diag.errors)")
+        print("[GUIRunner] Inspector live check: hitTested=\(diag.hitTestedCount)/\(controls.count) popUps=\(diag.popUpCount) sliders=\(sliders.count) clicked=\(diag.clickedCount) errors=\(diag.errors)")
         return diag
     }
 
