@@ -719,23 +719,21 @@ final class V040UniversalTests: XCTestCase {
         XCTAssertTrue(segReport.isANEActive)
         XCTAssertGreaterThanOrEqual(segANEFrac, 0.90, "DustSegANE v2 must dispatch >= 90% compute ops on ANE")
 
-        guard let microURL = MicroInpaintInpainter.resolveModelURL() else {
-            XCTFail("MicroInpaintANE.mlmodelc not found")
-            return
+        if let microURL = MicroInpaintInpainter.resolveModelURL() {
+            let microReport = try await ANEDiagnostics.inspect(modelURL: microURL, computeUnits: .all)
+            let microComputeOps = microReport.anePreferredOps + microReport.gpuPreferredOps + microReport.cpuPreferredOps
+            let microANEFrac = microComputeOps > 0 ? Float(microReport.anePreferredOps) / Float(microComputeOps) : 0
+            print("[V040 ANE] MicroInpaintANE: \(microReport.summaryDescription), computeOpsANE=\(String(format: "%.1f%%", microANEFrac * 100))")
+            XCTAssertTrue(microReport.isANEActive)
+            XCTAssertGreaterThanOrEqual(microANEFrac, 0.90, "MicroInpaintANE must dispatch >= 90% compute ops on ANE")
+        } else {
+            print("[V040 ANE] MicroInpaintANE not installed (optional, unbundled per A/B)")
         }
-        let microReport = try await ANEDiagnostics.inspect(modelURL: microURL, computeUnits: .all)
-        let microComputeOps = microReport.anePreferredOps + microReport.gpuPreferredOps + microReport.cpuPreferredOps
-        let microANEFrac = microComputeOps > 0 ? Float(microReport.anePreferredOps) / Float(microComputeOps) : 0
-        print("[V040 ANE] MicroInpaintANE: \(microReport.summaryDescription), computeOpsANE=\(String(format: "%.1f%%", microANEFrac * 100))")
-        XCTAssertTrue(microReport.isANEActive)
-        XCTAssertGreaterThanOrEqual(microANEFrac, 0.90, "MicroInpaintANE must dispatch >= 90% compute ops on ANE")
     }
 
     // MARK: - 7. MicroInpaintANE vs PatchMatch v2 Restoration + Strictly Zero Outside-Mask Diffs
 
     func testMicroInpaintANEAndPatchMatchV2ZeroOutsideMaskDiffs() async throws {
-        try XCTSkipUnless(MicroInpaintInpainter.isModelAvailable(), "MicroInpaintANE.mlmodelc not installed")
-
         let w = 160, h = 160
         let clean = makeBuffer16(width: w, height: h) { x, y in
             let fx = Float(x) / Float(w)
@@ -761,22 +759,25 @@ final class V040UniversalTests: XCTestCase {
         let pmROI = pmWork.extractFloat32ROI(rect: PixelRect(x: 0, y: 0, width: w, height: h))
         let pmMaskBool = (0..<(w * h)).map { gtMask[$0 % w, $0 / w] }
         let pmPSNR = psnr16ROI(restored: pmROI, groundTruth: cleanROI, mask: pmMaskBool)
-
-        // Path B: MicroInpaintANE (allowMicroInpaint = true)
-        let miSession = RetouchSession(buffer: dirty, profile: .mattePlastic)
-        _ = try await miSession.detect(includeProtectionMaps: false)
-        let miRest = try await miSession.restore(options: RestorationOptions(allowMicroInpaint: true))
-        let miWork = await miSession.workingBuffer
-        let miOrig = await miSession.originalBuffer
-        assertZeroOutsideMaskDiffs(working: miWork, original: miOrig, changedMask: miRest.changedMask, context: "MicroInpaintANE")
-        let miROI = miWork.extractFloat32ROI(rect: PixelRect(x: 0, y: 0, width: w, height: h))
-        let miPSNR = psnr16ROI(restored: miROI, groundTruth: cleanROI, mask: pmMaskBool)
-
-        print(String(format: "[V040 A/B] PatchMatch v2 PSNR16=%.2f dB, MicroInpaintANE PSNR16=%.2f dB", pmPSNR, miPSNR))
         XCTAssertGreaterThanOrEqual(pmPSNR, 22.0, "PatchMatch v2 should restore smoothly")
-        XCTAssertGreaterThanOrEqual(miPSNR, 22.0, "MicroInpaintANE should restore smoothly")
 
-        await MicroInpaintInpainter.shared.unload()
+        // Path B: MicroInpaintANE (allowMicroInpaint = true, when optional model is installed)
+        if MicroInpaintInpainter.isModelAvailable() {
+            let miSession = RetouchSession(buffer: dirty, profile: .mattePlastic)
+            _ = try await miSession.detect(includeProtectionMaps: false)
+            let miRest = try await miSession.restore(options: RestorationOptions(allowMicroInpaint: true))
+            let miWork = await miSession.workingBuffer
+            let miOrig = await miSession.originalBuffer
+            assertZeroOutsideMaskDiffs(working: miWork, original: miOrig, changedMask: miRest.changedMask, context: "MicroInpaintANE")
+            let miROI = miWork.extractFloat32ROI(rect: PixelRect(x: 0, y: 0, width: w, height: h))
+            let miPSNR = psnr16ROI(restored: miROI, groundTruth: cleanROI, mask: pmMaskBool)
+            print(String(format: "[V040 A/B] PatchMatch v2 PSNR16=%.2f dB, MicroInpaintANE PSNR16=%.2f dB", pmPSNR, miPSNR))
+            XCTAssertGreaterThanOrEqual(miPSNR, 22.0, "MicroInpaintANE should restore smoothly")
+            await MicroInpaintInpainter.shared.unload()
+        } else {
+            print(String(format: "[V040 A/B] PatchMatch v2 PSNR16=%.2f dB (MicroInpaintANE not installed)", pmPSNR))
+        }
+
         let loaded = await MicroInpaintInpainter.shared.isLoaded
         XCTAssertFalse(loaded)
     }

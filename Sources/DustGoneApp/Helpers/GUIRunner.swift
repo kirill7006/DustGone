@@ -744,6 +744,10 @@ enum GUIRunner {
         vm.settings = MaterialProfile.metal.defaultSettings
         vm.openURLs(sampleURLs, autoSelectFirst: true)
 
+        let light = NSAppearance(named: .aqua)!
+        let dark = NSAppearance(named: .darkAqua)!
+        app.appearance = light
+
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1440, height: 900),
             styleMask: [.titled, .closable, .resizable],
@@ -751,10 +755,12 @@ enum GUIRunner {
             defer: false
         )
         window.title = "DustGone — \(primaryURL.lastPathComponent)"
-        window.appearance = NSAppearance(named: .aqua)
-        let host = NSHostingView(rootView: MainWorkspaceView(viewModel: vm))
-        host.frame = NSRect(x: 0, y: 0, width: 1440, height: 900)
-        window.contentView = host
+        window.appearance = light
+        window.backgroundColor = .windowBackgroundColor
+        window.toolbarStyle = .unified
+        let hostController = NSHostingController(rootView: MainWorkspaceView(viewModel: vm))
+        window.contentViewController = hostController
+        window.setContentSize(NSSize(width: 1440, height: 900))
         window.makeKeyAndOrderFront(nil)
 
         let loaded = await waitUntil(timeout: 30.0) {
@@ -772,31 +778,35 @@ enum GUIRunner {
         await pumpRunLoop(seconds: 0.35)
 
         // 1. Light EN (Mask Overlay)
-        window.appearance = NSAppearance(named: .aqua)
+        app.appearance = light
+        window.appearance = light
         vm.setLanguageOverride("en")
-        await pumpRunLoop(seconds: 0.3)
+        await pumpRunLoop(seconds: 0.35)
         if !saveWindowSnapshot(window, to: outDir.appendingPathComponent("dustgone_light_en.png")) {
             return 1
         }
 
         // 2. Dark EN (Mask Overlay)
-        window.appearance = NSAppearance(named: .darkAqua)
+        app.appearance = dark
+        window.appearance = dark
         vm.setLanguageOverride("en")
-        await pumpRunLoop(seconds: 0.3)
+        await pumpRunLoop(seconds: 0.35)
         if !saveWindowSnapshot(window, to: outDir.appendingPathComponent("dustgone_dark_en.png")) {
             return 1
         }
 
         // 3. Dark RU (Mask Overlay)
-        window.appearance = NSAppearance(named: .darkAqua)
+        app.appearance = dark
+        window.appearance = dark
         vm.setLanguageOverride("ru")
-        await pumpRunLoop(seconds: 0.3)
+        await pumpRunLoop(seconds: 0.35)
         if !saveWindowSnapshot(window, to: outDir.appendingPathComponent("dustgone_dark_ru.png")) {
             return 1
         }
 
         // 4. Split Light EN
-        window.appearance = NSAppearance(named: .aqua)
+        app.appearance = light
+        window.appearance = light
         vm.setLanguageOverride("en")
         vm.selectMode(.automatic)
         _ = await waitUntil(timeout: 15.0) { !vm.isBusy }
@@ -804,6 +814,14 @@ enum GUIRunner {
         vm.splitPosition = 0.50
         await pumpRunLoop(seconds: 0.35)
         if !saveWindowSnapshot(window, to: outDir.appendingPathComponent("dustgone_split_light.png")) {
+            return 1
+        }
+
+        // 5. 200% Zoom Light EN (verify zoomed canvas clips cleanly below toolbar)
+        vm.viewMode = .result
+        vm.setZoom(2.0)
+        await pumpRunLoop(seconds: 0.35)
+        if !saveWindowSnapshot(window, to: outDir.appendingPathComponent("dustgone_zoom200_light.png")) {
             return 1
         }
 
@@ -825,7 +843,7 @@ enum GUIRunner {
     }
 
     private static func saveWindowSnapshot(_ window: NSWindow, to url: URL) -> Bool {
-        guard let view = window.contentView else { return false }
+        guard let view = window.contentView?.superview ?? window.contentView else { return false }
         view.layoutSubtreeIfNeeded()
         view.displayIfNeeded()
         let bounds = view.bounds

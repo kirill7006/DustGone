@@ -220,8 +220,8 @@ public struct MainWorkspaceView: View {
                             .font(.caption2.weight(.medium))
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
-                            .background(Color.accentColor.opacity(0.16))
-                            .foregroundStyle(Color.accentColor)
+                            .background(isActive ? Color.white.opacity(0.24) : Color.accentColor.opacity(0.16))
+                            .foregroundStyle(isActive ? Color.white : Color.accentColor)
                             .clipShape(Capsule())
                     }
                     if let exportStatus = item.exportStatus {

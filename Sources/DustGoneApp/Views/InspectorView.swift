@@ -38,6 +38,7 @@ public struct InspectorView: View {
             }
             .padding(14)
         }
+        .background(Color(nsColor: .windowBackgroundColor))
         .accessibilityIdentifier("inspector.root")
     }
 

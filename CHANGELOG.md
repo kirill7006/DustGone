@@ -4,6 +4,33 @@ All notable changes to **DustGone** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-13
+
+Universal multi-material retouching (`0°…180°` `LocalTangentField` + `DefocusMap`), `DustSegANE v2` (94.5% ANE), `autoMaterial` profile, macOS HIG overhaul, Export Recipes & non-blocking Queue, and studio triage shortcuts.
+
+### Added
+
+- **Universal Multi-Material & Defocus Detection (`LocalTangentField`, `DefocusMap`, `DustSegANE v2`)**
+  - `LocalTangentField`: Perceptual CIE `L*` (`[0, 1]` via fast LUTs) + full `0°…180°` structure-tensor unit tangents `(tx, ty)`, orientation coherence, `thetaDeg`, Sobel gradient magnitude, and all-angle 1D tangent median residuals.
+  - `DefocusMap`: Multi-scale gradient-energy blur estimator (`sigmaBlur` in `0.5…10.0`) driving `defocusDustSensitivity` out-of-focus bokeh dust/hair detection and defocus-adaptive `HaloRefiner v2` matting.
+  - `DustSegANE v2`: Retrained `[1,6,512,512] -> [1,4,512,512]` FP16 U-Net on the open-licensed 114-image `v4` multi-material corpus (PolyHaven CC0 + Wikimedia Commons), using CIE `L*` + `0°…180°` tangent residual in channel 4 (`69/73` ops = `94.5%` ANE via `MLComputePlan`; `v4_val` mean defect F1 improved `0.3793 → 0.4261`).
+  - `autoMaterial` profile (`Auto Material by Zone`, `11` total profiles), geodesic hair-tip tracking (`enableHairTipTracking`), and `DefectDetector.sampleDustCalibration` (`Sample Dust` `K`).
+- **`DirectionalLayerInpainter v2`, `HaloRefiner v2`, `PatchMatch v2` & Restoration A/B Audit**
+  - `DirectionalLayerInpainter v2`: Full `0°…180°` CIE `L*` Scharr structure-tensor rotation with exact zero-loss fast paths at `0°/180°` and `90°` and clean-donor Catmull-Rom resampling.
+  - `HaloRefiner v2`: Scales optical PSF halo capture and feathering proportionally to `localDefocusSigma`.
+  - Evaluated `MicroInpaintInpainter` (`MicroInpaintANE.mlmodelc`, 100% ANE) vs `PatchTextureInpainter` (`PatchMatch v2`): `PatchMatch v2` outperformed on `eval_v1` and `test_v2` PSNR, SSIM, $\Delta E_{00}$, and seam jump ratio, so `MicroInpaintANE` was excluded from the default `.app` bundle and kept opt-in only.
+- **macOS HIG Workspace Overhaul, Studio Triage & `ExportRecipe` Queue (`DustGoneApp`, `DustGoneCore`)**
+  - 2-column `NavigationSplitView` + native trailing `.inspector`, `.navigationTitle`/`.navigationSubtitle`, `.principal` toolbar (`Original | Result | Split | Mask`, `Spot Check`), `PhotoCanvasAppKitView` `clipsToBounds` + `clampedPanOffset` zoom clamping (`Fit`–`800%`).
+  - `Spot Check` (`H`) non-destructive preview, `Sample Dust` (`K`), Fast Triage (`N`/`⇧N`/`Return`/`Delete`), hold `\` Before view, `[`/`]` brush sizing, and guarded `WindowKeyMonitorView` (never steals `TextField`/`NSTextView` input).
+  - `ImageEditState` per-image persistence across gallery switching, Copy/Apply Settings & Zones (`⇧⌘C`/`⇧⌘V`), and non-blocking `ExportQueuePanelView` backed by `ExportRecipe` (`{name}`/`{profile}`/`{counter}`, `appendNumericSuffix`/`skipExisting`/`overwritePreviousExport`, `wouldOverwriteSource` refusal).
+- **CLI, MCP, Tests & Release Automation**
+  - CLI & `MCPServer` updated for `autoMaterial`, `--defocus-dust`, `--no-hair-tip-tracking`, and `v0.4.0` diagnostics; added `V040UniversalTests` (`43/43` total tests) and `scripts/benchmark_v4.py`.
+
+### Improved
+
+- **Multi-Material & Defocus Accuracy (`v4_test_multimat`, 162 tiles):** `v040_denseANE` boosted object precision `2.03×` (`0.2726 → 0.5538`), object recall `1.61×` (`0.1615 → 0.2604`), cut object FPs `46.8%` (`1,177 → 626`), and cut protect FPs `72.4%` (`41,393 → 11,407 px`). `v040_hybrid` raised `defocused` object recall `1.79×` (`0.1336 → 0.2397`) and `fabric_leather_ceramic` recall `2.91×` (`0.2334 → 0.6788`), while cutting unseen `real_fdm_holdout` wood FPs `96.1%` (`3,267 → 128 px`).
+- **Release Diagnostics:** `12 MP: 6.56s`, `24 MP: 11.79s`, `45 MP: 19.62s`, `60 MP: 27.26s`; `50 × 12 MP` batch in `142.32s` (`2.846 s/img`, `0` failures); `/usr/bin/leaks --atExit` `0 leaks for 0 total leaked bytes`; `--gui-functional-test` `passed: true` (`23.64 s`).
+
 ## [0.3.0] - 2026-12-13
 
 Major Capture One-style Auto-Zone segmentation, 94.5% ANE dense segmentation (`DustSegANE`), material-specialized 16-bit physics, and directional FDM layer restoration release.

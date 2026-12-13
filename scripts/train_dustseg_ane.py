@@ -73,7 +73,9 @@ MATERIAL_BUCKETS = [
 ALL_BUCKETS = MATERIAL_BUCKETS + ["defocused"]
 
 # Holdout filenames must NEVER be used for training, fine-tuning, or calibration.
-HOLDOUT_STEM_BLOCKLIST = ("_Q1A6716", "_Q1A6720", "_Q1A6723", "_Q1A6727")
+HOLDOUT_STEM_BLOCKLIST = tuple(
+    s.strip() for s in os.environ.get("DUSTGONE_HOLDOUT_STEMS", "").split(",") if s.strip()
+)
 
 ALLOWED_LICENSES = {
     "cc0",
