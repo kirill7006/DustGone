@@ -2,28 +2,29 @@
 
 **Precision-first native macOS (Apple Silicon) utility for non-destructive 16-bit dust, lint, hair, and smudge removal in product and macro photography.**
 
-**DustGone** — нативная утилита для macOS (Apple Silicon, macOS 15+) для неразрушающего удаления пыли, ворсинок, волос и пятен с предметных и макрофотографий в сквозной точности **16 бит** с сохранением ICC-профилей, `98.6%` ANE-нейросетевой сегментацией `ResNet34-UNet` и побитовой неизменностью фона вне масок дефектов.
+**DustGone** — нативная утилита для macOS (Apple Silicon, macOS 15+) для неразрушающего удаления пыли, ворсинок, волос и пятен с предметных и макрофотографий в сквозной точности **16 бит** с сохранением ICC-профилей, `93.1%` ANE-нейросетевой сегментацией `ConvNeXt-Small U-Net` и побитовой неизменностью фона вне масок дефектов.
 
 ![DustGone Light EN Mask Overlay](docs/screenshots/dustgone_light_en.png)
 
 ---
 
-## Key Highlights / Ключевые возможности (`v0.5.0`)
+## Key Highlights / Ключевые возможности (`v0.6.0`)
 
 - **16-bit End-to-End Precision (48-bpp RGB / 64-bpp RGBA):** Lossless decoding and export via `ImageIO` / `CoreGraphics` for 16-bit TIFF (`Uncompressed`, `LZW`, `PackBits`), 16-bit PNG, and 8-bit TIFF/PNG/JPEG without intermediate `uint8` rounding.
-- **100% Bit-Exact Background Invariance:** Pixels where `featherAlpha == 0` remain **bit-for-bit identical** to the original source (`outsideMaskDiffCount == 0`), verified programmatically.
-- **`DustSegANE v3` (`ResNet34-UNet + Full-Res 512x512 Detail Stem`, `98.6%` ANE):**
-  - Bundled FP16 `MLProgram` (`140/142` ops on Apple Neural Engine via `MLComputePlan`, `2` GPU, `0` CPU) combining an ImageNet-pretrained `ResNet34` backbone with a parallel full-resolution `512x512` dilated Detail Stem and CIE `L*` + `0°…180°` `LocalTangentField` features.
-  - On `v5_test_bench` (`200` unseen multi-material & defocused tiles), `v0.5.0` `.hybrid` improves object precision **`3.35×`** (`0.2207 → 0.7390`), object recall **`4.48×`** (`0.1172 → 0.5253`), Pixel F1 **`7.55×`** (`0.0392 → 0.2958`), cuts bare wood-grain FPs **`96.9%`**, and lifts PSNR **`+8.96 dB`** (`17.93 → 26.89 dB`).
+- **100% Bit-Exact Background Invariance:** Pixels where `featherAlpha == 0` remain **bit-for-bit identical** to the original source (`outsideMaskDiffCount == 0`), verified programmatically across every benchmark and resolution (`12–60 MP`).
+- **`DustSegANE` `v0.6.0` (`ConvNeXt_Small_UNet` GroupNorm/LayerNorm, `93.1%` ANE):**
+  - Upgraded from `ResNet34-UNet` (BatchNorm) to a BatchNorm-free **ImageNet-pretrained `convnext_small.fb_in22k_ft_in1k` U-Net** (`107.8 MB` FP16, `637/684` ops = **`93.1%` ANE**, `47` GPU, **`0` CPU** via `MLComputePlan`), trained with multi-corpus real industrial data (`VisA` + `MVTec AD` + CC0/real-sprite surfaces + `Synth-16bit`) via `scripts/train_dustseg_v4.py`.
+  - Paired with diagonal Zhang-Suen foreshortening tolerance and diagonal-span macro-bevel invariants in `DefectDetector.swift`, cutting unseen studio macro dust & hair miss rates by **5.8×** (`Dust Recall 0.0476 → 0.2762`, **3.0×+ hair recall** `0.0 → 0.1304` with `ObjP 0.1351 → 0.2066`, **`-19.6%` fewer forbidden-geometry FPs**, and `outDiffs = 0` vs `v0.5.1`).
+- **Zero-Fuss Daily Studio Workflow (`Phase 4`):**
+  - **Sub-50 ms `QuantizedProbabilityCache` (`4 B/px`):** Stores `UInt8 × 4` probability maps over the active ROI so sensitivity sliders, confidence thresholds, and defect-type toggles update live in **`< 50 ms`** without re-running Core ML/ANE.
+  - **One-Click Series Calibration (`SessionCalibrationAdapter`):** Pure-Swift L2-regularized logistic calibrator (`Calibrate for Series` / `Подстроить под серию`) learns bounded confidence shifts (`[-0.22, +0.22]`) in **`< 15 ms`** from approved uncertain defects, manual brush/spot/hair heals, and rejected false positives, saving cleanly inside `RetouchSettings` (`Copy/Apply Settings`).
+  - **Single-Click Geodesic Smart Hair Trace (`L`):** Bidirectional `+`/`-` tangent ridge trace tracks curved bright, dark, and colored lint along structural ridges (`±140 px`) with a single click.
 - **Scale-Gated Dual-Scale Context & Passive LCD Protection:**
-  - `DustSegANEDetector` applies `0.5x` context defect lifting strictly when `ctxScale >= 0.35` (preventing large-image downsampling artifacts on structural cutouts/vent holes) while keeping global `protect` active at every resolution.
-  - `MaterialZoneClassifier.detectPassiveLCDDigitProtectZone` automatically shields reflective monochrome LCD numerals, decimal points, `%`, and `°` symbols (`bgMeanL >= 0.14`) even under single-material profiles (`fdmPrint`, `mattePlastic`), while keeping dark black FDM/plastic housings unblocked.
-- **Sub-Millisecond Incremental Canvas Preview & Responsive macOS 27.2.1 Inspector:**
-  - `RetouchSession.updateDisplayPreview(in:)` blits only dirty rectangles into the cached display preview (**`0.21–0.58 ms`** on `3840x2560` vs `< 30 ms` target, bit-for-bit identical to full rebuilds).
-  - Non-blocking SwiftUI `.inspector(isPresented:)` + AppKit `PhotoCanvasAppKitView` with `idleUpdateNSViewCount == 0`, `.pickerStyle(.menu)` dropdowns, scoped `.onDrop`, and `17/17` verified `NSView.hitTest(_:)` controls on macOS `27.2.1`.
-- **Universal Multi-Material + Defocus Pipeline & Selective Auto-Zones:**
-  - `LocalTangentField` (`0°…180°`), `DefocusMap` (`defocusDustSensitivity`), `autoMaterial`, Apple Vision `SubjectIsolator` (hole-area + chroma filtered), `Auto Mask` (`A`) & `Protect` (`P`) brushes, and optional `SAM 2.1 Tiny` (`S`).
-  - Scene-linear ROI restoration (`HaloRefiner v2`, `DirectionalLayerInpainter v2`, `PatchMatch v2`, screened `PoissonBlender`, `SensorNoiseModel`), `Spot Check` (`H`), `Sample Dust` (`K`), Fast Triage (`N`/`⇧N`/`Enter`/`Delete`), `ImageEditState`, and non-blocking `Export Queue`.
+  - `DustSegANEDetector` applies `0.5x` context defect lifting strictly when `ctxScale >= 0.35`, and `MaterialZoneClassifier.detectPassiveLCDDigitProtectZone` automatically shields reflective monochrome LCD numerals, decimal points, `%`, and `°` symbols (`bgMeanL >= 0.14`) under all profiles while keeping dark FDM/plastic housings unblocked.
+- **Evidence-Driven 16-bit Restoration (LaMa A/B/C Verified):**
+  - Paired A/B/C evaluation (`eval_v1` + `test_v2`) proved dust/hair/smudge 16-bit scene-linear classical restoration (`Harmonic` + `Directional` + `PatchTexture v2` + Screened Poisson) outperforms forced Core ML `LaMaFP32` (`+0.10…+0.12 dB` PSNR, **`1.5×` faster**, **`1.1 GB` lower Peak RSS**, **`195.4 MB`** saved bundle space), so `LaMaFP32` remains strictly optional (`--allow-ml`).
+- **Native macOS `HSplitView` Inspector & Non-Blocking Concurrency:**
+  - `idleUpdateNSViewCount == 0`, strict `NSThemeFrame.hitTest(_:)` + live `NSEvent` click verification (`23/24` controls in both `GUIRunner` and `WindowGroup`), sub-millisecond dirty-rect display preview (`0.21–0.58 ms` on `3840x2560`), and `0` leaks (`/usr/bin/leaks`).
 - **Wide-Gamut Color & Non-Destructive Guard:** Preserves embedded ICC profiles byte-for-byte (`sRGB`, `Display P3`, `Adobe RGB (1998)`, `ProPhoto / ROMM RGB`), EXIF/TIFF/IPTC/XMP metadata, and refuses to overwrite source files (`cannotOverwriteSource` / `wouldOverwriteSource`).
 
 ---
@@ -73,7 +74,7 @@ open build/Release/DustGone.app
 
 > **Local Ad-Hoc Code Signing Note:** `scripts/build_app.sh` signs `build/Release/DustGone.app` locally with an ad-hoc signature (`codesign --force --deep --sign -`) and verifies it with `codesign --verify --deep --strict`. The app is **not** signed with a Developer ID certificate or Apple-notarized for public Gatekeeper distribution.
 
-> **Rollback Branches:** Previous releases remain preserved on `release/v0.4.0` (`v0.4.0`) and `release/v0.3.0` (`v0.3.0`).
+> **Rollback Branches:** Previous release preserved on `release/v0.5.1` (`v0.5.1`) and earlier tags (`v0.4.0`, `v0.3.0`).
 
 ---
 
@@ -152,7 +153,7 @@ dustgone mcp
 
 ## Optional Core ML Models (`SAM 2.1 Tiny` & `LaMaFP32`)
 
-DustGone runs **100% natively out-of-the-box** with its bundled `DustSegANE.mlmodelc` v3 (`98.6%` ANE) and `DustClassifierANE.mlmodelc`. Optional add-on models install into `~/Library/Application Support/DustGone/Models/`:
+DustGone runs **100% natively out-of-the-box** with its bundled `DustSegANE.mlmodelc` (`ConvNeXt_Small_UNet`, `93.1%` ANE) and `DustClassifierANE.mlmodelc`. Optional add-on models install into `~/Library/Application Support/DustGone/Models/`:
 
 - **SAM 2.1 Tiny (`apple/coreml-sam2.1-tiny`, Apache-2.0)** for interactive `S` click segmentation:
   ```bash
@@ -168,7 +169,7 @@ DustGone runs **100% natively out-of-the-box** with its bundled `DustSegANE.mlmo
 ## Reproducible Benchmarks & Verification
 
 - Full architecture details: [ARCHITECTURE.md](ARCHITECTURE.md)
-- Reproducible `v0.5.0` benchmarks, `v0.3.0` / `v0.4.0` / `v0.5.0` comparisons, `MLComputePlan` telemetry, 12–60 MP scaling, 10/20/50 batch throughput, `leaks` diagnostics, and live GUI verification: [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md)
+- Reproducible `v0.6.0` benchmarks, `v0.5.1` vs `v0.6.0` real-macro holdout gains, `LaMaFP32` Phase 5 A/B/C results, `MLComputePlan` telemetry, 12–60 MP scaling, `leaks` diagnostics, and live GUI verification: [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md)
 - Readiness checklist & known limitations: [PROJECT_STATE.md](PROJECT_STATE.md)
 - Third-party notices & corpus provenance: [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)
 - Capture Light/Dark EN/RU + Split + 200% Zoom UI screenshots: `./scripts/capture_gui_screenshots.sh`

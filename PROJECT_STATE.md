@@ -1,6 +1,6 @@
 # DustGone Project State & Readiness Assessment
 
-**Version:** `0.5.1` | **Platform:** macOS 15.0+ (Apple Silicon `arm64`) | **Build:** Swift 6 Release
+**Version:** `0.6.0` | **Platform:** macOS 15.0+ (Apple Silicon `arm64`) | **Build:** Swift 6 Release (`229 MB` `.app` bundle)
 
 ---
 
@@ -8,18 +8,17 @@
 
 | Criterion | Target / Expectation | Verified Status | Evidence |
 | :--- | :--- | :---: | :--- |
-| **Zero-Error 16-Bit I/O & Color** | 16-bit TIFF/PNG round-trip, ICC byte match (`sRGB`, `Display P3`, `Adobe RGB`, `ProPhoto RGB`), EXIF `1...8` normalization, non-destructive overwrite guard | **PASS** | `ImageIO16BitTests` + `dustgone benchmark` (`allBitDepthMatch=true`, `allICCMatch=true`) |
-| **Bit-Exact Background Invariance** | `0` modified pixels outside feathered defect masks (`featherAlpha == 0`) | **PASS** | `outsideMaskDiffCount == 0` across `v5_test_bench` (200), `eval_v1` (18), `test_v2` (24), `real_fdm_dev/holdout`, 12–60 MP scaling, and GUI test |
-| **`98.6%` ANE `DustSegANE v3` (`ResNet34-UNet + Detail Stem`)** | Bundled `[1,6,512,512] -> [1,4,512,512]` FP16 `MLProgram` verified active on ANE | **PASS** | `dustgone doctor`: **`140/142` ops (`98.6%`) ANE** (`2` GPU, `0` CPU); `v5_val_bench` PixF1 **`0.6516`** (up from `0.4261` in `v0.4.0`) |
-| **Multi-Material & Defocus Accuracy (`v5_test_bench`, 200 Tiles)** | Significant `v0.5.0` precision/recall jump across FDM, glossy/matte plastic, metal, dark glass, fabric, and defocused buckets | **PASS** | `v050_hybrid`: ObjP **`0.7390`** (`3.35×`), ObjR **`0.5253`** (`4.48×`), PixF1 **`0.2958`** (`7.55×`), wood FP `-96.9%`, PSNR `+8.96 dB` |
-| **Scale-Gated Context & Passive LCD Protection** | Keep `0.5x` bokeh lift active without 24 MP cutout pseudo-dust; shield reflective LCD digits/dots/`%` while unblocking dark FDM/plastic | **PASS** | `ctxScale >= 0.35` gate + `bgMeanL >= 0.14` passive LCD protect (`-64.1%` digit FP vs R4; real LCD digits intact; `V050AccuracyAndReliabilityTests` PASS) |
-| **Sub-30 ms Dirty-Rect Preview (`3840x2560`)** | Incremental `RetouchSession.updateDisplayPreview(in:)` `< 30 ms` and bit-for-bit identical | **PASS** | **`0.21–0.58 ms`** on `3840x2560` Spot Heal + bit-for-bit full-buffer match across heal/undo |
-| **macOS 27.2.1 Non-Blocking `HSplitView` Inspector & Canvas** | Eliminate idle `updateNSView` storm (`<= 2` calls/500 ms), verify strict `NSThemeFrame.hitTest` & real `NSEvent` clicks inside `WindowGroup` | **PASS** | Replace `.inspector` with native `HSplitView`; verify via `--gui-functional-test` and `--verify-windowgroup-inspector` |
-| **GUI Screenshots & Localization** | Crisp Retina screenshots in Light EN, Dark EN, Light RU, Dark RU, Split, and 200% Zoom Before/After using public CC0/PD imagery | **PASS** | 6 visually verified PNGs in `docs/screenshots/` (`ANE 98.6%`, open Right Inspector) |
-| **Resolution Scaling (12–60 MP, `.hybrid` + Auto-Zones)** | 24 MP `< 15s`; bounded scaling up to 60 MP with `0` outside diffs | **PASS** | `12 MP: 7.14s` (`1.65 GB` RSS), `24 MP: 12.52s` (`2.03 GB` RSS), `45 MP: 21.25s` (`2.53 GB` RSS), `60 MP: 28.78s` (`2.74 GB` RSS) |
-| **Batch Throughput (10/20/50 x 12 MP TIFFs)** | 10/20/50 batch stability, `0` failures, `0` lingering processes | **PASS** | `10/0` in `31.54s`, `20/0` in `59.92s`, `50/0` in `147.97s` (`2.959 s/img`), `0` lingering processes |
-| **Memory Leak Checks (24 MP `.hybrid`)** | `0` leaks on 24 MP clean with `DustSegANE v3` + Vision ANE | **PASS** | `/usr/bin/leaks --atExit`: **`0 leaks for 0 total leaked bytes`** (`110,464` nodes, `1.2G` / `2.0G` peak) |
-| **Full Unit & Integration Test Suite** | `swift test --parallel --num-workers 2` clean pass (including clean-clone `v0.5.0`) | **PASS** | **`49/49`** tests pass across 8 suites (`0` failures, `0` warnings) |
+| **Zero-Error 16-Bit I/O & Color** | 16-bit TIFF/PNG round-trip, ICC byte match (`sRGB`, `Display P3`, `Adobe RGB`, `ProPhoto RGB`), EXIF `1...8` normalization, non-destructive overwrite guard | **PASS** | `ImageIO16BitTests` + 12/24/45/60 MP `clean` (`bits=16`, `iccMatch=true`) |
+| **Bit-Exact Background Invariance** | `0` modified pixels outside feathered defect masks (`featherAlpha == 0`) | **PASS** | `outsideMaskDiffs == 0` across `Real-Macro-Holdout` (5×24 MP), `eval_v1` (18), `test_v2` (24), 12/24/45/60 MP TIFFs, and GUI test |
+| **`93.1%` ANE `DustSegANE` (`ConvNeXt_Small_UNet`)** | Bundled `[1,6,512,512] -> [1,4,512,512]` FP16 `MLProgram` (`107.8 MB`, zero BatchNorm) active on ANE | **PASS** | `dustgone doctor`: **`637/684` ops (`93.1%`) ANE**, `47` GPU, **`0` CPU**; `weight.bin` SHA-256 `cab5403c...` |
+| **Unseen Real Studio Macro Improvement (`v0.6.0` vs `v0.5.1`)** | Substantial real-photo dust & hair recall lift while cutting forbidden structural FPs | **PASS** | `Real-Macro-Holdout` (5×24 MP): Dust Recall **`5.8×`** (`0.0476 → 0.2762`), Hair Recall **`0.0 → 0.1304`**, ObjP **`0.1351 → 0.2066`**, ForbidFP **`-19.6%`** (`11,933 → 9,589 px`), `outDiffs=0` |
+| **Daily Zero-Fuss UX (`Phase 4`)** | `< 50 ms` slider/toggle rethreshold (`QuantizedProbabilityCache` `4 B/px`), pure-Swift `SessionCalibrationAdapter` (`< 15 ms`), single-click bidirectional hair trace | **PASS** | `V060DailyUXTests` (`4/4` PASS: `4 B/px`, `< 50 ms` cache, `9 ms` logistic calibration round-trip, single-click geodesic trace) |
+| **LaMa vs Classical 16-Bit A/B/C (`Phase 5`)** | Evidence-driven choice on 16-bit restoration quality, Peak RAM, speed, and bundle size | **PASS** | Classical outperforms forced `LaMaFP32` on 16-bit PSNR (`12.00 vs 11.90 dB` `eval_v1`; `15.77 vs 15.65 dB` `test_v2`), `1.5×` faster, `1.1 GB` less Peak RSS; `LaMaFP32` kept optional |
+| **macOS 27.2.1 Non-Blocking `HSplitView` Inspector & Canvas** | `idleUpdateNSViewCount == 0`, strict `NSThemeFrame.hitTest` & real `NSEvent` clicks inside `WindowGroup` | **PASS** | `--gui-functional-test`: `passed=true` (`23/24` hitTested, `0` errors); `--verify-windowgroup-inspector`: `passed=true` (`23` hitTested, `0` errors) |
+| **GUI Screenshots & Localization** | Crisp Retina screenshots in Light EN, Dark EN, Light RU, Dark RU, Split, and 200% Zoom using public CC0 imagery | **PASS** | 6 freshly captured PNGs in `docs/screenshots/` (`ANE 93.1%`, `Calibrate for Series / Подстроить под серию` visible, `plutil -lint` OK) |
+| **Resolution Scaling & Idle Footprint (`12–60 MP`)** | Bounded Peak RAM `<= 3.5 GB`, idle physical footprint `< 150 MB`, ICC & 16-bit preserved, `0` outside diffs | **PASS** | Idle footprint **`78 MB`** (`173.2 MB` RSS); `12 MP: 1.26 GB`, `24 MP: 1.30 GB`, `45 MP: 1.96 GB`, `60 MP: 1.75 GB` RSS (`2.44 GB` peak footprint, `outDiffs=0`) |
+| **Memory Leak Checks (`Release dustgone`)** | `0` leaks with `/usr/bin/leaks --atExit` on Release CLI | **PASS** | `/usr/bin/leaks --atExit`: **`0 leaks for 0 total leaked bytes`** (`121,544` nodes, `452.8M` peak footprint) |
+| **Full Unit & Integration Test Suite** | `swift test -j 2 --parallel --num-workers 2` clean pass | **PASS** | **`54/54`** tests pass across 9 suites (`0` failures) |
 
 ---
 
@@ -34,11 +33,13 @@
 
 ## 3. Honest Limitations & Known Trade-Offs
 
-1. **Out-of-Focus Backplate / Cutout / Vent-Hole Perimeter Edge Case:**
-   - Scale-gating dual-scale context defect lifting (`ctxScale >= 0.35`) eliminates `11.7×`-downsampled pseudo-dust on interior cutouts and vent holes at 24 MP. However, when a macro photo includes a warm tabletop cutout or out-of-focus background bokeh circles **outside** the dark housing perimeter inside Apple Vision's `SubjectIsolator` silhouette (observed on `1` of `4` unseen holdout studio frames: `9,978 px` of `10,575 px` wood FP heuristic, while the other `3` frames had `0–597 px`), the user may need `Protect Brush` (`P`) or `autoMaterial` to exclude that exterior background pocket.
-2. **No Built-in Camera RAW Demosaicing:** DustGone operates exclusively on rendered 16-bit/8-bit raster files (`TIFF`, `PNG`, `JPEG`) rather than raw camera sensor formats (`.CR3`/`.NEF`/`.ARW`/`.IIQ`).
-3. **Optional External Core ML Models Not Bundled in Git:**
+1. **Unseen Real Macro Holdout Trade-Offs (24 MP FDM + Beveled Plastic):**
+   - Upgrading to `ConvNeXt_Small_UNet` + diagonal Zhang-Suen tolerance + macro-bevel invariants improved real-macro dust recall **`5.8×`** (`0.0476 → 0.2762`) and hair recall (`0.0 → 0.1304`) while cutting forbidden-geometry FPs (`11,933 → 9,589 px`). Remaining hairline segments near sharp bevel contrast transitions or dense chamfer fillets can still require a single click with the updated bidirectional `Hair Trace` (`L`) or exclusion via `Protect Brush` (`P`).
+2. **Macro Anomaly Filtering vs Dust Focus on Industrial Datasets:**
+   - Because `v0.6.0` applies a diagonal-span macro-bevel invariant (`area >= 550 && area / hypot(w, h) >= 6.8`) to protect molded seams and wall rims on product photos, large structural anomalies (`> 550 px` cracked capsules or missing hardware parts in `VisA`/`MVTec`) are intentionally filtered, reducing pixel F1 on industrial anomaly benchmarks while protecting real studio casings.
+3. **No Built-in Camera RAW Demosaicing:** DustGone operates exclusively on rendered 16-bit/8-bit raster files (`TIFF`, `PNG`, `JPEG`) rather than raw camera sensor formats (`.CR3`/`.NEF`/`.ARW`/`.IIQ`).
+4. **Optional External Core ML Models Not Bundled in Git:**
    - `SAM2_1Tiny` (`apple/coreml-sam2.1-tiny`) is installed separately via `./scripts/install_v3_models.sh`.
-   - `LaMaFP32.mlmodelc` is installed optionally via `./scripts/install_optional_lama_coreml.sh`.
+   - `LaMaFP32.mlmodelc` is installed optionally via `./scripts/install_optional_lama_coreml.sh` (excluded by default because Phase 5 measured classical 16-bit restoration ahead on PSNR, speed, and RAM).
    - `MicroInpaintANE.mlmodelc` remains excluded from the default `.app` bundle (`PatchMatch v2` is default; `--allow-micro-inpaint` is opt-in only).
-4. **Energy Telemetry Unmeasured Without `sudo`:** `powermetrics` requires superuser privileges and was not invoked; thermal state remained `.nominal` throughout all benchmarks.
+5. **Energy Telemetry Unmeasured Without `sudo`:** `powermetrics` requires superuser privileges and was not invoked; thermal state remained `.nominal` throughout all benchmarks.

@@ -1,4 +1,59 @@
-# DustGone Benchmark & Diagnostics Report (`v0.5.0`)
+# DustGone Benchmark & Diagnostics Report (`v0.6.0`)
+
+## 0. `v0.6.0` Release Summary (`ConvNeXt_Small_UNet` + Phase 4 UX + Phase 5 LaMa A/B/C)
+
+Measured **serially** on final Release `build/Release/DustGone.app` (`0.6.0`, `229 MB`) under throttled execution (`taskpolicy -b -c background nice -n 15`, `OMP_NUM_THREADS=2`, macOS `27.2.1` on Apple M2 Pro / `16.0 GB` RAM):
+
+### 0A. `v0.6.0` `MLComputePlan` Dispatch (`dustgone doctor`)
+
+| Subsystem | `MLComputePlan` Dispatch | Bundle Size | `weight.bin` SHA-256 |
+| :--- | :--- | :---: | :--- |
+| **`DustSegANE.mlmodelc` (`ConvNeXt_Small_UNet`, zero BatchNorm)** | **`637 / 684` ops ANE (`93.1%`)**, `47` GPU, **`0` CPU** (`mlprogram`) | **`107.8 MB`** *(inside 229 MB `.app`)* | `cab5403c3f1203299c236713efa86fa3e47cd9498ff1296df9a30e85a5352651` |
+| **`DustClassifierANE.mlmodelc`** (Bundled Stage 2 patch classifier) | `0 / 61` ops ANE, `0` GPU, `61` CPU (`130.8K` params) | `0.3 MB` | — |
+| **Apple Vision `SubjectIsolator`** | Available (`VNGenerateForegroundInstanceMaskRequest`) | System | — |
+| **`LaMaFP32.mlmodelc`** (Optional via `install_optional_lama_coreml.sh`) | `MLModel` Float32 tensor I/O (`512×512`) | `195.44 MB` *(unbundled)* | Pinned `big-lama.pt`: `344c77bb...` |
+
+### 0B. `v0.6.0` 4-Suite Final Benchmark (`scripts/benchmark_v6.py`, `--backend hybrid`)
+
+| Benchmark Suite | Items | Mean Time | Peak RSS | Metrics | Outside-Mask Diffs |
+| :--- | :---: | :---: | :---: | :--- | :---: |
+| **`Real-Macro-Holdout`** *(5×24 MP unseen studio macro TIFFs)* | 5 | `19.3 s/frame` | `835.4 MB` | **Dust Recall `0.2762`** (`58/210`, **`5.8×`** vs `v0.5.1` `0.0476`), **Hair Recall `0.1304`** (`3/23` vs `0.0`), **ObjP `0.2066`** (vs `0.1351`), ForbidFP `9,589 px` (`-19.6%` vs `11,933 px`) | **0** |
+| **`Synth-16bit-Bench`** *(16-bit synthetic multi-material + hard-neg)* | 180 tiles | `351.6 s` total | `333.2 MB` | `ObjP=0.5176`, `ObjR=0.5698`, `ObjF1=0.5424`, `PixF1=0.2448`, `IoU=0.1395`, `cleanFP=5,752 px` | — |
+| **`VisA-Val`** *(industrial anomalies; `>550 px` macro guard active)* | 264 tiles | `354.0 s` total | `431.0 MB` | `ObjP=0.1939`, `ObjR=0.1802`, `ObjF1=0.1868`, `PixF1=0.0195`, `cleanFP=29,056 px` | — |
+| **`MVTec-Val`** *(multi-material defects; `>550 px` macro guard active)* | 233 tiles | `356.7 s` total | `352.5 MB` | `ObjP=0.1201`, `ObjR=0.2227`, `ObjF1=0.1561`, `PixF1=0.0116`, `cleanFP=85,611 px` | — |
+
+- *(Note: Prior to Phase 3's macro cavity & diagonal-span bevel invariant guards `area >= 550 && thickApprox >= 6.8`, `convnext_ft2` scored `PixF1=0.2706 / ObjR=0.2998` on `VisA-Val` and `PixF1=0.3943 / ObjR=0.5909` on `MVTec-Val`; enabling the macro-bevel invariant specifically rejects large structural industrial defects `> 550 px` so real studio product chamfers and molded seams stay protected.)*
+
+### 0C. Phase 5: Local-ROI `LaMaFP32` vs Classical 16-Bit Restoration A/B/C
+
+Measured via Release `dustgone benchmark` on identical images, ground-truth masks, and detected masks across `eval_v1` (18 frames) and `test_v2` (24 complex ISP frames up to `25,416 px` total defect area):
+
+| Dataset | Config | PSNR (16-bit) | SSIM | $\Delta E_{2000}$ | Sharpness Ratio | Seam Jump | Time | Peak RSS | Outside Diffs |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`eval_v1`** (18) | **A — Classical 16-bit** | **`12.00 dB`** | 0.5357 | **`15.829`** | 19.210 | **8.567** | 124.33 s | **`666.1 MB`** | **0** |
+| **`eval_v1`** (18) | **B — Hybrid (`--allow-ml`)** | **`12.00 dB`** | **0.5359** | 15.830 | 19.209 | 8.569 | **123.58 s** | `1,104.8 MB` | **0** |
+| **`eval_v1`** (18) | **C — Forced `LaMaFP32`** | `11.90 dB` | 0.5338 | 16.016 | 18.199 | 8.698 | 191.13 s | `1,188.6 MB` | **0** |
+| **`test_v2`** (24) | **A — Classical 16-bit** | **`15.77 dB`** | 0.6571 | 8.477 | 7.729 | 1.409 | 164.46 s | `736.1 MB` | **0** |
+| **`test_v2`** (24) | **B — Hybrid (`--allow-ml`)** | **`15.77 dB`** | 0.6571 | 8.476 | 7.731 | 1.408 | **164.44 s** | **`735.6 MB`** | **0** |
+| **`test_v2`** (24) | **C — Forced `LaMaFP32`** | `15.65 dB` | **0.6613** | **8.464** | 7.659 | **1.384** | 248.01 s | `1,853.8 MB` | **0** |
+
+- **Evidence-Driven Decision:** Classical 16-bit scene-linear restoration beats forced `LaMaFP32` on 16-bit PSNR (`+0.10 to +0.12 dB`), runs **`1.51×–1.54×` faster**, avoids **`195.44 MB`** bundle bloat, and saves up to **`1.12 GB` Peak RSS**; `LaMaFP32.mlmodelc` therefore remains an optional lazy-loaded add-on (`scripts/install_optional_lama_coreml.sh`).
+
+### 0D. `v0.6.0` Scaling, Idle Footprint, Leaks, Unit Tests & Live GUI Verification
+
+- **Idle App Memory (`DustGone.app`, 3.5 s post-launch):** Physical footprint **`78 MB`** (`60 MB` dirty; `173.23 MB` RSS including shared system frameworks).
+- **12 / 24 / 45 / 60 MP 16-Bit TIFF Scaling** (`taskpolicy -b -c background nice -n 15` serial Release CLI `clean --backend hybrid --profile autoMaterial`):
+  - **12 MP (`4242×2828`)**: `33.09 s` wall, Peak RSS **`1,257.7 MB`** (`1,728.2 MB` footprint), `bits=16`, `iccMatch=true`, `outsideDiffs=0`.
+  - **24 MP (`6000×4000`)**: `62.84 s` wall, Peak RSS **`1,301.9 MB`** (`2,162.9 MB` footprint), `bits=16`, `iccMatch=true`, `outsideDiffs=0`.
+  - **45 MP (`8256×5504`)**: `95.17 s` wall, Peak RSS **`1,959.2 MB`** (`2,556.1 MB` footprint), `bits=16`, `iccMatch=true`, `outsideDiffs=0`.
+  - **60 MP (`9504×6336`)**: `129.40 s` wall, Peak RSS **`1,747.3 MB`** (`2,435.9 MB` footprint), `bits=16`, `iccMatch=true`, `outsideDiffs=0`.
+- **Memory Leaks (`/usr/bin/leaks --atExit` on Release `dustgone`):** `121,544` nodes malloced, **`0 leaks for 0 total leaked bytes`** (`452.8 MB` peak footprint).
+- **Unit & Integration Tests:** **`54 / 54` PASS** across 9 test suites (`swift test -j 2 --parallel --num-workers 2`, `0` failures).
+- **Live GUI Verification:** `--gui-functional-test` (`35.82 s`, `passed=true`, `hitTested=23/24`, `popUps=3`, `sliders=6`, `clicked=7`, `idleUpdateNSViewCount=0`, `dustSegANEFraction=0.9313`, `exportOutsideMaskDiffCount=0`, `exportICCProfileByteMatch=true`); `--verify-windowgroup-inspector` (`passed=true`, `hitTested=23`, `popUps=3`, `clicked=7`, `idleUpdates=0`).
+
+---
+
+# Historical `v0.5.0` Reference Benchmark Report
 
 ## 1. Test Environment & Reproducibility
 

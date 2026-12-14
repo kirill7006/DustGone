@@ -4,6 +4,33 @@ All notable changes to **DustGone** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-15
+
+ConvNeXt-Small ANE Semantic Detector (`93.1%` ANE, Zero BatchNorm), Sub-50 ms `QuantizedProbabilityCache`, One-Click `SessionCalibrationAdapter` ("Calibrate for Series"), Single-Click Bidirectional Geodesic Hair Trace, and Phase 5 LaMa A/B/C Evaluation.
+
+### Added
+
+- **`DustSegANE` `v0.6.0` (`ConvNeXt_Small_UNet`, `93.1%` ANE, Zero `BatchNorm`):**
+  - Replaced `ResNet34-UNet` with an ImageNet-22K/1K pretrained **`convnext_small.fb_in22k_ft_in1k`** (`timm`) 4-stage hierarchical encoder + `GroupNorm` decoder (`107.8 MB` FP16 `MLProgram`), verified via `MLComputePlan` at **`637 / 684` ops (`93.1%`) on ANE** (`47` GPU, **`0` CPU**).
+  - Trained via `scripts/train_dustseg_v4.py` across a curated multi-domain corpus (`VisA` + `MVTec AD` + CC0 surfaces + hard real studio surfaces + `Synth-16bit`) prepared by `scripts/prepare_v6_corpus.py`.
+- **`QuantizedProbabilityCache` (`4 B/px`) & `< 50 ms` Live Rethresholding (`DefectDetector.swift`, `RetouchSession.swift`, `AppViewModel.swift`):**
+  - Packs `brightDust`/`darkDust`/`hair`/`protect` probabilities into a `UInt8 × 4` cache (`4 bytes/pixel` over `activeRect`) alongside `CachedDetectionCandidate` metadata, allowing sensitivity sliders, `confidenceAutoThreshold`, and defect-type filters to update in **`< 50 ms`** without re-running Core ML/ANE.
+- **One-Click Series Calibration (`SessionCalibrationAdapter.swift`, `InspectorView.swift`, EN/RU `Localizable.strings`):**
+  - Pure-Swift L2-regularized logistic calibrator (`fit < 15 ms`) adapts detection confidence (`[-0.22, +0.22]`) to recurring dust characteristics across a studio photography batch using user approvals/rejections and manual tool strokes, persisted inside `RetouchSettings` (`Copy/Apply Settings`).
+- **Single-Click Bidirectional Geodesic Smart Hair Trace (`MaskProcessor.swift`):**
+  - Single-click `Hair Trace` (`L`) traces bidirectionally (`±140 px`, +/- `HairDetector` orientations with polarity consistency) along curved hairs from one seed click.
+- **New Test Coverage (`Tests/DustGoneTests/V060DailyUXTests.swift`):**
+  - Added 4 targeted unit/integration tests covering `4 B/px` cache sizing & `< 50 ms` rethresholding, `.uncertain` tier band bounds, `SessionCalibrationAdapter` fitting & `Codable` round-trip, and single-click bidirectional hair tracing (**`54/54`** total Swift tests pass).
+
+### Evaluated & Fixed
+
+- **Macro Geometry & Hair Tolerance (`DefectDetector.swift`):**
+  - Added diagonal Zhang-Suen skeleton foreshortening tolerance (`aspectRatio >= 2.3, meanWidth < 6.8, circularity < 0.35`) and universal macro-bevel/seam invariance (`area >= 550 && area / hypot(w, h) >= 6.8`), boosting unseen real-macro `Dust Recall` **`5.8×`** (`0.0476 → 0.2762`), `Hair Recall` (`0.0 → 0.1304`), `ObjP` (`0.1351 → 0.2066`), and cutting forbidden-geometry FPs **`-19.6%`** (`11,933 → 9,589 px`) with `0` outside-mask pixel differences.
+- **Phase 5 LaMa vs Classical 16-Bit A/B/C Evaluation:**
+  - Verified paired 16-bit restoration across `eval_v1` (18 frames) and `test_v2` (24 frames): native 16-bit classical restoration (`Harmonic` + `Directional` + `PatchTexture v2` + Screened Poisson) outperformed forced `LaMaFP32` on 16-bit PSNR (`12.00 vs 11.90 dB` and `15.77 vs 15.65 dB`), ran **`1.5×` faster**, and saved **`~1.1 GB` Peak RSS** + **`195.4 MB`** bundle size; `LaMaFP32` remains strictly optional (`scripts/install_optional_lama_coreml.sh`).
+- **Release `v0.6.0` Verification:**
+  - `DustGone.app` (`229 MB`, ad-hoc signed, `codesign --verify --deep --strict` pass), `78 MB` idle physical footprint (`173.2 MB` RSS), `12–60 MP` 16-bit TIFF Peak RSS `1.26–1.96 GB` (`<= 2.56 GB` peak footprint, `iccMatch=true`, `outsideMaskDiffs=0`), `--gui-functional-test` & `--verify-windowgroup-inspector` `passed: true` (`23/24` hitTested, `0` errors), `/usr/bin/leaks --atExit` **`0 leaks for 0 total leaked bytes`**.
+
 ## [0.5.1] - 2026-12-13
 
 macOS `27.2.1` Trailing Inspector Hit-Testing Fix (`HSplitView`), Strict Production `WindowGroup` Click Verification, and Version Alignment.

@@ -1,4 +1,4 @@
-# DustGone Architecture (`v0.5.0`)
+# DustGone Architecture (`v0.6.0`)
 
 ## 1. High-Level Modular Design
 
@@ -27,10 +27,13 @@ DustGone strictly separates core 16-bit image processing (`DustGoneCore`) from i
 │  │                       MorphologyEngine, HairDetector, ProtectionMaps,│
 │  │                       SpecializedDetectors (FDM/Plastic/Glass 16b),  │
 │  │                       DefectDetector (ANE-primary Hybrid Fusion),    │
-│  │                       DustSegANEDetector (v3 ResNet34-UNet +         │
-│  │                       512x512 Detail Stem, scale-gated context),     │
+│  │                       DustSegANEDetector (ConvNeXt-Small U-Net,      │
+│  │                       GroupNorm/LayerNorm, dual-scale context),      │
+│  │                       QuantizedProbabilityCache (4 B/px <50ms cache),│
+│  │                       SessionCalibrationAdapter (logistic adapter),  │
 │  │                       DustPatchClassifier (Stage 2 ANE Cascade)      │
-│  ├── MaskProcessing/     MaskProcessor (EDT dilation, tools),           │
+│  ├── MaskProcessing/     MaskProcessor (EDT dilation, 1-click hair trace│
+│  │                       along structure-tensor ridges),                │
 │  │                       HaloRefiner v2 (defocus-scaled PSF/USM hull)   │
 │  ├── Restoration/        RestorationRouter, PoissonBlender,             │
 │  │                       DirectionalLayerInpainter v2 (0°…180°),        │
@@ -47,8 +50,8 @@ DustGone strictly separates core 16-bit image processing (`DustGoneCore`) from i
 └───────────────────────────────┬─────────────────────────────────────────┘
                                 │ bundled & optional Core ML resources
 ┌───────────────────────────────▼─────────────────────────────────────────┐
-│ Bundled:   DustSegANE.mlmodelc (v3, 98.6% ANE) + DustClassifierANE      │
-│ Optional:  SAM2_1Tiny/*.mlmodelc, LaMaFP32.mlmodelc, MicroInpaintANE    │
+│ Bundled:   DustSegANE.mlmodelc (ConvNeXt_Small_UNet, 93.1% ANE) + Classifier │
+│ Optional:  SAM2_1Tiny/*.mlmodelc, LaMaFP32.mlmodelc, MicroInpaintANE        │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -89,21 +92,20 @@ All zones are stored as compact `RetouchZone` structs (`ZoneTypes.swift`) holdin
 
 ---
 
-## 4. `v0.5.0` `DustSegANE v3` & ANE-Primary `.hybrid` Detection Pipeline
+## 4. `v0.6.0` `DustSegANE` (`ConvNeXt_Small_UNet`), Fast Caching & Daily Series Calibration
 
-1. **`DustSegANE v3` (`DustSegResNet34UNet + Full-Res 512x512 Detail Stem`, 98.6% ANE):**
-   - Fixed-shape `[1, 6, 512, 512] -> [1, 4, 512, 512]` FP16 `MLProgram` verified at **`140 / 142` ops (`98.6%`) on the Apple Neural Engine** (`2` GPU, `0` CPU via `MLComputePlan`).
-   - **Architecture (`scripts/train_dustseg_v3.py`):**
-     - **Encoder:** ImageNet-pretrained `ResNet34` backbone with `3 -> 6` channel `conv1` expansion (preserving RGB filters in `ch0..2` and luminance-projected edge filters in `ch3..5`).
-     - **Parallel Full-Resolution `512x512` Detail Stem:** `Conv3x3 -> BN -> ReLU -> ResBlock -> DilatedConv3x3(d=2) -> BN -> ReLU` preserving 1–2 px sub-resolution pinpoint specks directly into the final `512x512` merge (`concat([up1, detail512]) -> ResBlock(48) -> Conv1x1(4)`).
-   - **Tensor Contract (`[v4-dustseg-spec]`):** `ch0..2` sRGB R/G/B; `ch3` CIE `L*` 2D local residual; `ch4` CIE `L*` `0°…180°` `LocalTangentField` 1D tangent median residual; `ch5` Sobel gradient magnitude of CIE `L*`.
+1. **`DustSegANE` (`ConvNeXt_Small_UNet` GroupNorm / LayerNorm, `93.1%` ANE):**
+   - Fixed-shape `[1, 6, 512, 512] -> [1, 4, 512, 512]` FP16 `MLProgram` (`107.8 MB`) verified at **`637 / 684` ops (`93.1%`) on the Apple Neural Engine** (`47` GPU, **`0` CPU** via `MLComputePlan`).
+   - **Architecture (`scripts/train_dustseg_v4.py`):**
+     - **Encoder:** ImageNet-22K/1K pretrained **`convnext_small.fb_in22k_ft_in1k`** (`timm`, 4-stage hierarchical ConvNeXt blocks with depthwise `7×7` convolutions and `LayerNorm2d`) expanded cleanly on stem conv (`3 -> 6` channels for CIE `L*` 2D residual, `0°…180°` tangent residual, and Sobel magnitude) with **`GroupNorm` decoder blocks (zero `BatchNorm`)** and a parallel full-resolution `512×512` detail stem.
+   - **Diagonal Hair Tolerance & Macro-Bevel Invariants (`DefectDetector.swift`):**
+     - Zhang-Suen thinning foreshortens `45°` diagonal thin hairs (`aspectRatio >= 2.3`), so thin curvilinear strands (`meanWidth < 6.8 && circularity < 0.35`) retain `.hairOrLint` routing, while non-smudge blobs `>= 550 px` with bounding-diagonal thickness `area / hypot(w, h) >= 6.8 px` are vetoed cleanly as molded seams, wall rims, or corner highlights without touching speckles (`< 550 px`) or curved hairs (`<= 4.9 px`).
    - **Scale-Gated Dual-Scale Context (`DustSegANEDetector.swift`):**
-     - Runs a bounded `0.5x` (`<= 960 px`) global context pass when `max(activeRect.width, activeRect.height) >= 768` (leaving single `512x512` tiles untouched).
-     - In `fuseDualScaleMaps`, computes `ctxScale = min(scaleX, scaleY)`. Context defect lifting (`liftB`, `liftD`, `liftH`) is **strictly gated to `ctxScale >= 0.35`** (true `~0.5x` multi-scale context for bokeh dust and long hairs), while setting `liftB = liftD = liftH = 0` at large-image downsampling (`ctxScale < 0.35`, e.g., `24 MP` `0.085x`) so structural cutouts and vent holes are never misinterpreted as pseudo-dust, while global context `protect` (`outP`, `natDamp`) remains active at all scales. Crisp native specks (`nDef >= 0.50 && nP < 0.25 && cP < 0.78`) resist mild context border spillover (`cProtEff = cP * 0.55`).
-     - Uses a smooth, continuous sensitivity-calibrated `confidence` curve (`adjCore = coreScore + (sens - 0.60) * 0.14`, mapping `>= 0.43 -> 0.78..0.98` and `< 0.43 -> 0.46..0.76`) with zero dead-zone cliff.
-2. **ANE-Primary `.hybrid` Fusion (`DefectDetector.swift`):**
-   - Runs a full 8-connected ANE hysteresis flood-fill over `coreRect` (`aneHystActive`) inside `detectInTile`, skipping legacy classical `dustQueue` growth and 1-px `rim` dilation so `DustSegANE` boundaries remain crisp (`PixF1` `0.296–0.368` on `v5_test_bench`), while preserving `isUltraCleanCompact` (`bgNoise < 0.002`, zero-shield high-contrast micro-specks) and a tight zero-shield high-contrast textured exception.
-   - `finalizeCandidates(useDenseANEFusion: true)` promotes `isConfidentANE` (with periodic-ridge wave rejection) and `isUltraCleanCompactSpeck`, dropping noisy classical leftovers while retaining `LocalTangentField` (`0°…180°`), `DefocusMap`, and `DustClassifierANE` (`130.8K` Stage 2 patch scores).
+     - Runs a bounded `0.5x` (`<= 960 px`) context pass when `max(activeRect.width, activeRect.height) >= 768`; context defect lifting is gated to `ctxScale >= 0.35` so downsampled large-frame cutouts never trigger false specks, while global `protect` operates across all scales.
+2. **`QuantizedProbabilityCache` (`4 B/px`) & `SessionCalibrationAdapter`:**
+   - `QuantizedProbabilityCache` packs `[0, 1]` ANE maps into `4 × [UInt8]` arrays over `activeRect` (`4 bytes/pixel` — 4× smaller than `Float32` maps) while `CachedDetectionCandidate` preserves post-detection feature scalars & halos. Adjusting sensitivity sliders, `confidenceAutoThreshold`, or defect-type toggles runs `RetouchSession.rethresholdFromCache(settings:)` in **`< 50 ms`** with zero ANE re-execution.
+   - `SessionCalibrationAdapter` extracts 10 normalized morphology/ANE/shield features (`CalibrationFeatureVector`) from user-rejected candidates, approved uncertain candidates, and manual tool edits, fitting a lightweight pure-Swift L2-regularized logistic calibration (`SessionCalibrationWeights`, strictly bounded `[-0.22, +0.22]`, `< 15 ms`, serialized in `RetouchSettings`).
+   - `MaskProcessor.hairTraceMask` adds a **single-click bidirectional (`±140 px`) geodesic ridge tracer** along local structure-tensor orientations with polarity consistency so hovering hairs can be traced cleanly from one click.
 
 ---
 
@@ -117,12 +119,10 @@ All zones are stored as compact `RetouchZone` structs (`ZoneTypes.swift`) holdin
 
 ---
 
-## 6. Studio Architecture & Non-Blocking macOS 27.2.1 HIG GUI (`DustGoneApp`)
+## 6. Studio Architecture & Non-Blocking macOS `27.2.1` HIG GUI (`DustGoneApp`)
 
-- **2-Column `NavigationSplitView` + Native `.inspector(isPresented:)` (`MainWorkspaceView`, `InspectorView`):**
-  - Drag-and-drop `.onDrop` modifiers are scoped strictly to `sidebarGallery` and `centerCanvasStage` (never wrapping `.inspector`), ensuring SwiftUI's trailing inspector controls never get occluded on macOS `27.2.1`.
-  - All inspector and batch dropdowns use `.pickerStyle(.menu)` (`NSPopUpButton` backed); `zoneRow` / `candidateRow` selection taps are bound to text/icon areas rather than parent containers so embedded visibility/invert/material controls receive direct AppKit hits (`17/17` verified via `NSView.hitTest(_:)`).
-  - Zone and candidate actions remain enabled during background processing; `scheduleSettingsReapply` avoids setting `isProcessing = true` before its debounce sleep and verifies task generation in `defer` guards so cancelled debounces never wedge `isBusy`.
+- **2-Column `NavigationSplitView` + Trailing `HSplitView` Inspector (`MainWorkspaceView`, `InspectorView`):**
+  - Uses a native trailing `HSplitView` inside the detail column with `⌥⌘I` toggle (`280…380 pt`), drag-and-drop `.onDrop` scoped strictly to `sidebarGallery` and `centerCanvasStage`, `.pickerStyle(.menu)` (`NSPopUpButton` backed) pickers, and one-click **"Calibrate for Series / Подстроить под серию"** workflow controls (`23/24` verified `NSView.hitTest(_:)` controls across both `GUIRunner` and `WindowGroup`).
 - **Zero-Storm `PhotoCanvasNSView` (`PhotoCanvasAppKitView`):**
   - Caches zoom metrics inside `PhotoCanvasAppKitView` and its `Coordinator`, diffs every property in `updateNSView`, and gates `pulseTimer` strictly on active visible uncertain overlays, eliminating idle SwiftUI/AppKit rebuild storms (`idleUpdateNSViewCount == 0` over 500 ms).
   - `clipsToBounds = true`, `layer?.masksToBounds = true`, and `clampedPanOffset(_:scale:)` clamp zoomed frames (`Fit`–`800%`) cleanly inside the canvas stage.
