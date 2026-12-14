@@ -248,7 +248,7 @@ public enum DefectDetector: Sendable {
         let useDenseANEFusion = (effectiveBackend == .hybrid && aneAvailable)
         let highRecallMode = !useDenseANEFusion && effectiveSettings.useANECascade && DustPatchClassifier.isCoreMLAvailable()
         let aneContextMaps: DualScaleContextMaps? = useDenseANEFusion
-            ? try DustSegANEDetector.shared.predictContextMaps(
+            ? try DustSegANEDetector.shared.predictMidScaleMaps(
                 in: buffer,
                 activeRect: activeRect,
                 zones: resolvedZones,
@@ -721,7 +721,8 @@ public enum DefectDetector: Sendable {
                 zones: zones,
                 useZoneMasking: settings.useZoneMasking,
                 precomputedLStar: lStar,
-                contextMaps: aneContextMaps
+                contextMaps: aneContextMaps,
+                defocusLiftStrength: settings.defocusDustSensitivity
             )
             aneElapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         } else {
@@ -1239,14 +1240,17 @@ public enum DefectDetector: Sendable {
                     let aneActive = (hystCls != 0) && (maps.textShield[tIdx] < 0.65 || aneProt < 0.25)
                     let isUltraCleanCompact = (role != 0 && (role & 4) == 0 && bgNoise[tIdx] < 0.002
                         && maps.edgeShield[tIdx] < 0.12 && maps.textShield[tIdx] < 0.12 && maps.textureShield[tIdx] < 0.20
-                        && zBest >= 5.5 && cBest >= 0.12 && aneProt < 0.45)
+                        && zBest >= 5.5 && cBest >= 0.12)
+                    let isUltraCleanHair = ((role & 4) != 0 && bgNoise[tIdx] < 0.002
+                        && maps.edgeShield[tIdx] < 0.20 && maps.textShield[tIdx] < 0.12
+                        && zBest >= 5.5 && cBest >= 0.14)
                     let isZeroShieldTexturedDust = (role != 0 && ((role & 4) == 0 || cBest >= 0.16)
                         && bgNoise[tIdx] < 0.045
                         && maps.edgeShield[tIdx] < 0.05 && maps.textShield[tIdx] < 0.05 && maps.textureShield[tIdx] < 0.05
                         && zBest >= 4.5 && cBest >= 0.08
                         && aneDef >= 0.16 && aneProt < 0.35)
 
-                    if !aneActive && !isUltraCleanCompact && !isZeroShieldTexturedDust {
+                    if !aneActive && !isUltraCleanCompact && !isUltraCleanHair && !isZeroShieldTexturedDust {
                         if role != 0 {
                             suppressedProtectCount += 1
                         }
@@ -2935,7 +2939,7 @@ public enum DefectDetector: Sendable {
             let sens = min(max(settings.sensitivity, 0.0), 1.0)
             let anePromoteGate: Float = max(0.34, min(0.50, 0.48 - 0.14 * sens))
             let aneProtCompGate: Float = max(0.46, 0.58 - 0.08 * settings.textProtectionStrength)
-            let sensShift: Float = (sens - 0.60) * 0.14
+            let sensShift: Float = (sens - 0.60) * 0.16
             let sensPhysShift: Float = (sens - 0.60) * 0.10
 
             for entry in validItems {
@@ -2958,17 +2962,17 @@ public enum DefectDetector: Sendable {
                     continue
                 }
 
-                // Continuous calibrated ANE confidence curve (monotonic across sensitivity, no cliff at 0.43)
+                // Continuous calibrated ANE confidence curve (monotonic across sensitivity, smoothly populates .uncertain)
                 let adjCore = aneCore + sensShift
                 let rawAneConf: Float
-                if adjCore >= 0.43 {
-                    let t = min(1.0, (adjCore - 0.43) / 0.42)
+                if adjCore >= 0.49 {
+                    let t = min(1.0, (adjCore - 0.49) / 0.38)
                     rawAneConf = min(0.99, 0.78 + t * 0.20)
                 } else {
-                    let minFloor: Float = 0.30
-                    let denom = max(0.05, 0.43 - minFloor)
+                    let minFloor: Float = 0.32
+                    let denom = max(0.05, 0.49 - minFloor)
                     let t = max(0.0, (adjCore - minFloor) / denom)
-                    rawAneConf = 0.46 + t * 0.30
+                    rawAneConf = 0.46 + t * 0.31
                 }
                 let aneConf = max(0.0, rawAneConf - (meanText >= 0.22 && aneProtMean >= 0.20 ? 0.35 * (meanText - 0.15) : 0.0))
 
@@ -2988,15 +2992,26 @@ public enum DefectDetector: Sendable {
                 // Guard only against aligned periodic FDM ridge wave artifacts when preservePeriodicRidges is active.
                 let isConfidentANE = (aneCore >= anePromoteGate) && (aneProtMean < aneProtCompGate)
                 if isConfidentANE {
+                    let shapeGeom: ShapeGeometry? = (e.area >= 80)
+                        ? measureShapeGeometry(mask: item.localMask, area: item.area)
+                        : nil
+
                     if item.aneActiveVotes > 0 {
+                        let isElongatedThinHair = e.aspectRatio >= 2.3
+                            && (shapeGeom?.meanWidth ?? 2.0) < 6.8
+                            && (shapeGeom?.circularity ?? 0.1) < 0.35
                         let isCompactRoundBlob = e.aspectRatio < 1.85
                             && max(e.clampedBounds.width, e.clampedBounds.height) < 10
                             && e.area <= 40
-                        if e.defectType == .hairOrLint || (!isCompactRoundBlob && item.aneHairVotes * 3 >= item.aneActiveVotes) {
+                        if (e.defectType == .hairOrLint && (e.area < 80 || isElongatedThinHair))
+                            || (!isCompactRoundBlob && isElongatedThinHair && item.aneHairVotes * 3 >= item.aneActiveVotes)
+                        {
                             finalType = .hairOrLint
                         } else if item.aneBrightVotes > item.aneDarkVotes {
                             finalType = .brightDust
                         } else if item.aneDarkVotes > item.aneBrightVotes {
+                            finalType = .darkDust
+                        } else if e.defectType == .hairOrLint && e.area >= 80 && !isElongatedThinHair {
                             finalType = .darkDust
                         }
                         finalRecAlgo = recommendedAlgorithm(
@@ -3016,14 +3031,74 @@ public enum DefectDetector: Sendable {
                     if isAlignedPeriodicRidgeWave {
                         continue
                     }
-                    if e.passesClassicalGuards && aneProtMean < 0.30 && meanBgNoise < 0.005 {
+                    // Thick-blob macro cavity & bevel-glint guard (leaves specks <= 115 px, clean smooth bright bokeh & thin hairs untouched)
+                    if finalType != .hairOrLint && e.area >= 120 {
+                        let mw = shapeGeom?.meanWidth
+                            ?? Float(e.area) / max(1.0, Float(max(e.clampedBounds.width, e.clampedBounds.height)))
+                        let hasMacroContext = (finalType == .darkDust && (aneProtMean >= 0.08 || meanEdgeBand16 >= 0.16 || meanEdge >= 0.16 || mw >= 5.5))
+                            || (finalType != .darkDust && (aneProtMean >= 0.24 || meanEdgeBand16 >= 0.30 || meanEdge >= 0.24))
+                        if mw >= 4.8 && hasMacroContext {
+                            if e.area >= 220 {
+                                guard aneCore >= 0.92 && aneProtMean < 0.08 && meanEdgeBand16 < 0.16 && meanEdge < 0.16 else { continue }
+                            } else if finalType == .darkDust && e.aspectRatio < 2.2 && mw >= 5.5 && aneCore < 0.95 {
+                                continue
+                            } else {
+                                guard aneCore >= 0.88 && aneProtMean < 0.12 && meanEdgeBand16 < 0.20 && meanEdge < 0.20 else { continue }
+                            }
+                        }
+                    }
+                    // Structural geometry vetoes for dense ANE fusion (keeps compact specks & thin hairs intact)
+                    if finalType != .brightDust
+                        && e.area >= 140
+                        && e.aspectRatio < 2.2
+                        && (aneProtMean >= 0.18 || (meanEdgeBand16 >= 0.35 && e.meanZ < 4.5))
+                    {
+                        continue
+                    }
+                    if e.area >= 280 {
+                        let geomB = shapeGeom ?? measureShapeGeometry(mask: item.localMask, area: item.area)
+                        let isThinCurvilinearHair = (finalType == .hairOrLint && e.aspectRatio >= 3.0 && geomB.meanWidth < 6.8 && geomB.circularity < 0.28)
+                        let protGate: Float = (finalType == .brightDust) ? 0.24 : 0.16
+                        if !isThinCurvilinearHair
+                            && geomB.meanWidth >= 4.8
+                            && (aneProtMean >= protGate || meanEdgeBand16 >= 0.35 || meanEdge >= 0.25)
+                        {
+                            continue
+                        }
+                    }
+                    if e.area >= 500
+                        && max(e.clampedBounds.width, e.clampedBounds.height) >= 120
+                    {
+                        let geomC = shapeGeom ?? measureShapeGeometry(mask: item.localMask, area: item.area)
+                        let isThinCurvilinearHair = (finalType == .hairOrLint && e.aspectRatio >= 3.0 && geomC.meanWidth < 6.8 && geomC.circularity < 0.28)
+                        if (!isThinCurvilinearHair && geomC.meanWidth >= 4.8 && (aneProtMean >= 0.12 || meanEdgeBand16 >= 0.28))
+                            || (e.area >= 800 && aneProtMean >= 0.30)
+                        {
+                            continue
+                        }
+                    }
+                    // Universal macro bevel / casing-seam invariant: non-smudge blobs >= 550 px with thick bounding-diagonal span >= 6.8 px
+                    // are molded seams, corner highlights, or wall rims (real specks < 550 px; thin hairs <= 4.9 px even when curved).
+                    if e.area >= 550 && finalType != .smudge {
+                        let diagSpan = max(1.0, hypot(Float(e.clampedBounds.width), Float(e.clampedBounds.height)))
+                        let thickApprox = Float(e.area) / diagSpan
+                        if thickApprox >= 6.8 {
+                            continue
+                        }
+                    }
+                    if e.passesClassicalGuards
+                        && aneProtMean < 0.28
+                        && meanEdgeBand16 < 0.25
+                        && meanText < 0.15
+                        && (meanBgNoise < 0.005 || (e.meanZ >= 5.0 && e.meanRawContrast >= 0.12 && meanBgNoise < 0.04))
+                    {
                         finalConf = max(aneConf, physConf)
                     } else {
                         finalConf = aneConf
                     }
                 } else {
-                    // Path 2: Strict zero-noise compact micro-pinpoint missed at UNet resolution, or
-                    // zero-shield high-contrast ANE-corroborated speck on clean woven texture.
+                    // Path 2: Strict zero-noise compact micro-pinpoints/hairs missed or masked on synthetic zero-noise tiles,
+                    // or zero-shield high-contrast ANE-corroborated specks on clean woven texture.
                     let minPinpointArea = max(2, settings.minDefectArea)
                     let isUltraCleanCompactSpeck = (e.defectType != .hairOrLint)
                         && (e.area >= minPinpointArea && e.area <= 64)
@@ -3032,7 +3107,14 @@ public enum DefectDetector: Sendable {
                         && (meanEdge < 0.12 && meanEdgeBand16 < 0.25 && meanText < 0.12 && e.meanTexture < 0.20)
                         && (e.meanZ >= 5.5 && e.meanRawContrast >= 0.12)
                         && (meanBilateralSym >= 0.50 && e.passesClassicalGuards)
-                        && (aneProtMean < 0.45)
+
+                    let crossTexFrac2 = item.sumCrossTexture / fArea
+                    let isUltraCleanHairCandidate = (e.defectType == .hairOrLint)
+                        && (meanBgNoise < 0.002)
+                        && (meanEdge < 0.20 && meanText < 0.12)
+                        && (e.meanZ >= 5.5 && e.meanRawContrast >= 0.14)
+                        && (e.meanTexture < 0.25 || (crossTexFrac2 >= 0.25 && e.texAlignDot < 0.88))
+                        && e.passesClassicalGuards
 
                     let isZeroShieldTexturedSpeck = (e.defectType != .hairOrLint)
                         && (e.area >= minPinpointArea && e.area <= 96)
@@ -3043,7 +3125,7 @@ public enum DefectDetector: Sendable {
                         && (aneDefMax >= 0.36 && aneProtMean < 0.35)
                         && e.passesClassicalGuards
 
-                    guard isUltraCleanCompactSpeck || isZeroShieldTexturedSpeck else { continue }
+                    guard isUltraCleanCompactSpeck || isZeroShieldTexturedSpeck || isUltraCleanHairCandidate else { continue }
                     finalConf = physConf
                 }
 

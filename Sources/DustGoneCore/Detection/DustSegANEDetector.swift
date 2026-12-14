@@ -315,7 +315,7 @@ public final class DustSegANEDetector: @unchecked Sendable {
         let sens = min(max(settings.sensitivity, 0.0), 1.0)
         let hSens = min(max(0.65 * settings.hairSensitivity + 0.35 * sens, 0.0), 1.0)
         let seedThresh: Float = max(0.32, 0.58 - 0.26 * sens)
-        let growThresh: Float = max(0.19, 0.34 - 0.15 * sens)
+        let growThresh: Float = max(0.26, 0.42 - 0.15 * sens)
         let hairSeedThresh: Float = max(0.28, 0.54 - 0.24 * hSens)
         let hairGrowThresh: Float = max(0.16, 0.32 - 0.15 * hSens)
         let minCoreScore: Float = max(0.28, seedThresh - 0.08)
@@ -330,37 +330,28 @@ public final class DustSegANEDetector: @unchecked Sendable {
 
     // MARK: - Overlapping 512x512 Tile Inference Over Active ROI
 
-    /// Runs a fast `0.5×` downsampled context pass over `activeRect` (bounded to `<= 512 px` max side
-    /// on large frames so context inference fits in `1` `512×512` ANE tile and stays `<= 80 ms` on 24 MP)
-    /// so `protectFeature` sees wide wood grain / bevel seams / text headers / glares and
-    /// `brightDust`/`darkDust`/`hair` lifts broad bokeh dust & long hairs.
-    public func predictContextMaps(
+    private func buildDownsampledROIAndZone(
         in buffer: ImageBuffer16,
         activeRect: PixelRect,
-        zones: [RetouchZone] = [],
-        useZoneMasking: Bool = true
-    ) throws -> DualScaleContextMaps? {
-        try Task.checkCancellation()
-        guard let modelInfo = ensureModelLoaded() else { return nil }
-
+        scale: Double,
+        zones: [RetouchZone],
+        useZoneMasking: Bool
+    ) -> (width: Int, height: Int, roi: PlanarFloatROI, zoneMask: [UInt8])? {
         let clamped = activeRect.clamped(toWidth: buffer.width, height: buffer.height)
-        guard !clamped.isEmpty, max(clamped.width, clamped.height) >= 768 else { return nil }
+        guard !clamped.isEmpty, scale > 0.0 else { return nil }
         guard buffer.pixels.count >= buffer.width * buffer.height * 3 else { return nil }
 
-        let startTime = CFAbsoluteTimeGetCurrent()
-        let maxSide = max(clamped.width, clamped.height)
-        let scale = min(0.5, 512.0 / Double(maxSide))
-        let ctxW = max(16, Int((Double(clamped.width) * scale).rounded()))
-        let ctxH = max(16, Int((Double(clamped.height) * scale).rounded()))
-        let ctxCount = ctxW * ctxH
-        let stepX = Double(clamped.width) / Double(ctxW)
-        let stepY = Double(clamped.height) / Double(ctxH)
+        let dstW = max(16, Int((Double(clamped.width) * scale).rounded()))
+        let dstH = max(16, Int((Double(clamped.height) * scale).rounded()))
+        let dstCount = dstW * dstH
+        let stepX = Double(clamped.width) / Double(dstW)
+        let stepY = Double(clamped.height) / Double(dstH)
         let imgW = buffer.width
         let imgH = buffer.height
 
-        var red = [Float](repeating: 0, count: ctxCount)
-        var green = [Float](repeating: 0, count: ctxCount)
-        var blue = [Float](repeating: 0, count: ctxCount)
+        var red = [Float](repeating: 0, count: dstCount)
+        var green = [Float](repeating: 0, count: dstCount)
+        var blue = [Float](repeating: 0, count: dstCount)
         let inv65535: Float = 1.0 / 65535.0
 
         buffer.pixels.withUnsafeBufferPointer { pxPtr in
@@ -371,13 +362,13 @@ public final class DustSegANEDetector: @unchecked Sendable {
                         guard let rDst = rPtr.baseAddress,
                               let gDst = gPtr.baseAddress,
                               let bDst = bPtr.baseAddress else { return }
-                        for dy in 0..<ctxH {
+                        for dy in 0..<dstH {
                             let sy0 = min(max(Int(Double(clamped.y) + (Double(dy) + 0.25) * stepY), 0), imgH - 1)
                             let sy1 = min(max(Int(Double(clamped.y) + (Double(dy) + 0.75) * stepY), 0), imgH - 1)
                             let row0 = sy0 * imgW
                             let row1 = sy1 * imgW
-                            let dRow = dy * ctxW
-                            for dx in 0..<ctxW {
+                            let dRow = dy * dstW
+                            for dx in 0..<dstW {
                                 let sx0 = min(max(Int(Double(clamped.x) + (Double(dx) + 0.25) * stepX), 0), imgW - 1)
                                 let sx1 = min(max(Int(Double(clamped.x) + (Double(dx) + 0.75) * stepX), 0), imgW - 1)
                                 let i00 = (row0 + sx0) * 3
@@ -396,36 +387,114 @@ public final class DustSegANEDetector: @unchecked Sendable {
         }
 
         let hasConstraints = !zones.isEmpty && (useZoneMasking || zones.contains { $0.enabled && $0.kind == .protect })
-        var ctxZone = [UInt8](repeating: 255, count: ctxCount)
+        var dstZone = [UInt8](repeating: 255, count: dstCount)
         if hasConstraints {
-            for dy in 0..<ctxH {
-                let sy = min(max(clamped.y + Int((Double(dy) + 0.5) * stepY), 0), imgH - 1)
-                let dRow = dy * ctxW
-                for dx in 0..<ctxW {
-                    let sx = min(max(clamped.x + Int((Double(dx) + 0.5) * stepX), 0), imgW - 1)
-                    if !ZoneMaskCombiner.isPixelAllowed(x: sx, y: sy, zones: zones, useZoneMasking: useZoneMasking) {
-                        ctxZone[dRow + dx] = 0
+            for dy in 0..<dstH {
+                let sy0 = min(max(clamped.y + Int((Double(dy) + 0.25) * stepY), 0), imgH - 1)
+                let sy1 = min(max(clamped.y + Int((Double(dy) + 0.75) * stepY), 0), imgH - 1)
+                let dRow = dy * dstW
+                for dx in 0..<dstW {
+                    let sx0 = min(max(clamped.x + Int((Double(dx) + 0.25) * stepX), 0), imgW - 1)
+                    let sx1 = min(max(clamped.x + Int((Double(dx) + 0.75) * stepX), 0), imgW - 1)
+                    let allowed = ZoneMaskCombiner.isPixelAllowed(x: sx0, y: sy0, zones: zones, useZoneMasking: useZoneMasking)
+                        || ZoneMaskCombiner.isPixelAllowed(x: sx1, y: sy0, zones: zones, useZoneMasking: useZoneMasking)
+                        || ZoneMaskCombiner.isPixelAllowed(x: sx0, y: sy1, zones: zones, useZoneMasking: useZoneMasking)
+                        || ZoneMaskCombiner.isPixelAllowed(x: sx1, y: sy1, zones: zones, useZoneMasking: useZoneMasking)
+                    if !allowed {
+                        dstZone[dRow + dx] = 0
                     }
                 }
             }
         }
 
-        let ctxRect = PixelRect(x: 0, y: 0, width: ctxW, height: ctxH)
-        let ctxROI = PlanarFloatROI(rect: ctxRect, red: red, green: green, blue: blue)
+        let dstRect = PixelRect(x: 0, y: 0, width: dstW, height: dstH)
+        let roi = PlanarFloatROI(rect: dstRect, red: red, green: green, blue: blue)
+        return (dstW, dstH, roi, dstZone)
+    }
+
+    /// Runs a true tiled `0.5×` mid-scale pass (`1024×1024` effective FOV per `512×512` tile, skipping
+    /// empty background tiles) over `activeRect`, activating genuine `0.5×` long-hair/bokeh defect lift
+    /// and mid-scale geometry protection across 12–60 MP images.
+    public func predictMidScaleMaps(
+        in buffer: ImageBuffer16,
+        activeRect: PixelRect,
+        zones: [RetouchZone] = [],
+        useZoneMasking: Bool = true
+    ) throws -> DualScaleContextMaps? {
+        try Task.checkCancellation()
+        guard let modelInfo = ensureModelLoaded() else { return nil }
+
+        let clamped = activeRect.clamped(toWidth: buffer.width, height: buffer.height)
+        let maxSide = max(clamped.width, clamped.height)
+        guard !clamped.isEmpty, maxSide >= 768 else { return nil }
+
+        let startTime = CFAbsoluteTimeGetCurrent()
+        let scale = min(0.5, 2048.0 / Double(maxSide))
+        guard let down = buildDownsampledROIAndZone(
+            in: buffer,
+            activeRect: clamped,
+            scale: scale,
+            zones: zones,
+            useZoneMasking: useZoneMasking
+        ) else { return nil }
+
         guard let maps = try predictMapsForROI(
-            roiRGB: ctxROI,
-            outputRect: ctxRect,
-            effectiveZone: ctxZone,
+            roiRGB: down.roi,
+            outputRect: down.roi.rect,
+            effectiveZone: down.zoneMask,
             modelInfo: modelInfo
-        ) else {
-            return nil
-        }
+        ) else { return nil }
 
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
         return DualScaleContextMaps(
             activeRect: clamped,
-            width: ctxW,
-            height: ctxH,
+            width: down.width,
+            height: down.height,
+            brightDust: maps.brightDust,
+            darkDust: maps.darkDust,
+            hair: maps.hair,
+            protect: maps.protect,
+            tileCount: maps.tileCount,
+            elapsedMs: elapsedMs
+        )
+    }
+
+    /// Runs a compact `<= 512 px` single-tile global context pass over `activeRect`.
+    public func predictContextMaps(
+        in buffer: ImageBuffer16,
+        activeRect: PixelRect,
+        zones: [RetouchZone] = [],
+        useZoneMasking: Bool = true
+    ) throws -> DualScaleContextMaps? {
+        try Task.checkCancellation()
+        guard let modelInfo = ensureModelLoaded() else { return nil }
+
+        let clamped = activeRect.clamped(toWidth: buffer.width, height: buffer.height)
+        let maxSide = max(clamped.width, clamped.height)
+        guard !clamped.isEmpty, maxSide >= 768 else { return nil }
+
+        let startTime = CFAbsoluteTimeGetCurrent()
+        let scale = min(0.5, 512.0 / Double(maxSide))
+        guard let down = buildDownsampledROIAndZone(
+            in: buffer,
+            activeRect: clamped,
+            scale: scale,
+            zones: zones,
+            useZoneMasking: useZoneMasking
+        ) else { return nil }
+
+        guard let maps = try predictMapsForROI(
+            roiRGB: down.roi,
+            outputRect: down.roi.rect,
+            effectiveZone: down.zoneMask,
+            modelInfo: modelInfo
+        ) else { return nil }
+
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
+        return DualScaleContextMaps(
+            activeRect: clamped,
+            width: down.width,
+            height: down.height,
             brightDust: maps.brightDust,
             darkDust: maps.darkDust,
             hair: maps.hair,
@@ -446,7 +515,8 @@ public final class DustSegANEDetector: @unchecked Sendable {
         useZoneMasking: Bool = true,
         precomputedLStar: [Float]? = nil,
         contextMaps: DualScaleContextMaps? = nil,
-        enableDualScaleContext: Bool = true
+        enableDualScaleContext: Bool = true,
+        defocusLiftStrength: Float = 0.58
     ) throws -> DenseANEProbabilityMaps? {
         try Task.checkCancellation()
         guard let modelInfo = ensureModelLoaded() else { return nil }
@@ -458,7 +528,7 @@ public final class DustSegANEDetector: @unchecked Sendable {
         if let contextMaps {
             resolvedContext = contextMaps
         } else if enableDualScaleContext && max(clampedROI.width, clampedROI.height) >= 768 {
-            resolvedContext = try predictContextMaps(
+            resolvedContext = try predictMidScaleMaps(
                 in: buffer,
                 activeRect: clampedROI,
                 zones: zones,
@@ -490,7 +560,8 @@ public final class DustSegANEDetector: @unchecked Sendable {
             return fuseDualScaleMaps(
                 native: nativeMaps,
                 context: ctx,
-                addedContextMs: contextMaps == nil ? ctx.elapsedMs : 0.0
+                addedContextMs: contextMaps == nil ? ctx.elapsedMs : 0.0,
+                defocusLiftStrength: defocusLiftStrength
             )
         }
         return nativeMaps
@@ -499,7 +570,8 @@ public final class DustSegANEDetector: @unchecked Sendable {
     private func fuseDualScaleMaps(
         native: DenseANEProbabilityMaps,
         context ctx: DualScaleContextMaps,
-        addedContextMs: Double
+        addedContextMs: Double,
+        defocusLiftStrength: Float = 0.58
     ) -> DenseANEProbabilityMaps {
         let w = native.rect.width
         let h = native.rect.height
@@ -511,7 +583,8 @@ public final class DustSegANEDetector: @unchecked Sendable {
         let scaleX = Float(cw) / Float(max(1, ctx.activeRect.width))
         let scaleY = Float(ch) / Float(max(1, ctx.activeRect.height))
         let ctxScale = min(scaleX, scaleY)
-        let allowDefectLift = ctxScale >= 0.35
+        let defocusClamped = min(max(defocusLiftStrength, 0.0), 1.0)
+        let allowDefectLift = (ctxScale >= 0.35) && (defocusClamped > 0.01)
         let maxCx = Float(cw - 1)
         let maxCy = Float(ch - 1)
 
@@ -586,24 +659,23 @@ public final class DustSegANEDetector: @unchecked Sendable {
 
                                                 // Context protect vetoes broad wood grain, bevels, text headers & glares;
                                                 // crisp native specks resist mild context border spillover.
-                                                let cProtEff: Float = (nDef >= 0.50 && nP < 0.25 && cP < 0.78) ? (cP * 0.55) : cP
+                                                let cProtEff: Float = (nDef >= 0.65 && nP < 0.20 && cP < 0.72) ? (cP * 0.55) : cP
                                                 let outP = max(nP, cProtEff)
-                                                let ctxProtGate = max(0.0, min(1.0, (cProtEff - 0.52) / 0.30))
-                                                let natDamp = 1.0 - 0.45 * ctxProtGate
+                                                let ctxProtGate = max(0.0, min(1.0, (cProtEff - 0.45) / 0.30))
+                                                let natDamp = 1.0 - 0.78 * ctxProtGate
 
                                                 // Context defect lifts broad out-of-focus bokeh dust & long hairs ONLY at true ~0.5x
-                                                // multi-scale context (ctxScale >= 0.35); at extreme downsampling (e.g. 24 MP -> 0.085x)
-                                                // large structural cutouts/vent holes would look like small dust/hairs.
+                                                // multi-scale context (ctxScale >= 0.35) without overriding clear 1.0x geometry rejections.
                                                 let liftB: Float
                                                 let liftD: Float
                                                 let liftH: Float
                                                 if allowDefectLift {
-                                                    let ctxNotProt = 1.0 - min(1.0, max(0.0, cP - 0.38) / 0.32)
-                                                    let natNotProt = 1.0 - min(1.0, max(0.0, nP - 0.38) / 0.32)
-                                                    let ctxLiftGate = ctxNotProt * natNotProt
-                                                    liftB = cB >= 0.52 ? (0.85 * cB + 0.15 * nB) * ctxLiftGate : 0.0
-                                                    liftD = cD >= 0.52 ? (0.85 * cD + 0.15 * nD) * ctxLiftGate : 0.0
-                                                    liftH = cH >= 0.44 ? (0.85 * cH + 0.15 * nH) * ctxLiftGate : 0.0
+                                                    let ctxNotProt = 1.0 - min(1.0, max(0.0, cP - 0.26) / 0.26)
+                                                    let natNotProt = 1.0 - min(1.0, max(0.0, nP - 0.26) / 0.26)
+                                                    let liftScale = (0.72 + 0.28 * defocusClamped) * ctxNotProt * natNotProt
+                                                    liftB = (cB >= 0.48 && (nB >= 0.06 || cB >= 0.56)) ? (0.82 * cB + 0.18 * nB) * liftScale : 0.0
+                                                    liftD = (cD >= 0.54 && (nD >= 0.10 || cD >= 0.68)) ? (0.72 * cD + 0.28 * nD) * liftScale : 0.0
+                                                    liftH = (cH >= 0.44 && (nH >= 0.10 || cH >= 0.60)) ? (0.78 * cH + 0.22 * nH) * liftScale : 0.0
                                                 } else {
                                                     liftB = 0.0
                                                     liftD = 0.0
@@ -913,7 +985,7 @@ public final class DustSegANEDetector: @unchecked Sendable {
             return ([], diag)
         }
 
-        let contextMaps = try predictContextMaps(
+        let contextMaps = try predictMidScaleMaps(
             in: buffer,
             activeRect: activeRect,
             zones: zones,

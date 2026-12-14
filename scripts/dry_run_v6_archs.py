@@ -296,46 +296,50 @@ def inspect_coreml(name: str, model: nn.Module) -> dict[str, Any]:
         mc = Path(td) / f"{name}.mlmodelc"
         size_mb = sum(p.stat().st_size for p in mc.rglob("*") if p.is_file()) / (1024 * 1024)
 
-        swift_src = f'''
+        swift_src = '''
 import Foundation
 import CoreML
-@main struct Inspect {{
-  static func main() async throws {{
-    let url = URL(fileURLWithPath: "{mc}", isDirectory: true)
+@main struct Inspect {
+  static func benchSync(_ m: MLModel, _ prov: MLDictionaryFeatureProvider) throws -> Double {
+    let opts = MLPredictionOptions()
+    _ = try m.prediction(from: prov, options: opts)
+    var ts: [Double] = []
+    for _ in 0..<5 {
+      let t0 = CFAbsoluteTimeGetCurrent()
+      _ = try m.prediction(from: prov, options: opts)
+      ts.append((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+    }
+    return ts.reduce(0, +) / Double(ts.count)
+  }
+  static func main() async throws {
+    let url = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
     let cfg = MLModelConfiguration(); cfg.computeUnits = .all
     let plan = try await MLComputePlan.load(contentsOf: url, configuration: cfg)
     var comp = 0, ane = 0, gpu = 0, cpu = 0
-    if case .program(let p) = plan.modelStructure, let fn = p.functions["main"] {{
-      for op in fn.block.operations {{
-        if let u = plan.deviceUsage(for: op) {{
+    if case .program(let p) = plan.modelStructure, let fn = p.functions["main"] {
+      for op in fn.block.operations {
+        if let u = plan.deviceUsage(for: op) {
           comp += 1
           let s = String(describing: u.preferred)
-          if s.contains("NeuralEngine") {{ ane += 1 }}
-          else if s.contains("GPU") {{ gpu += 1 }}
-          else {{ cpu += 1 }}
-        }}
-      }}
-    }}
+          if s.contains("NeuralEngine") { ane += 1 }
+          else if s.contains("GPU") { gpu += 1 }
+          else { cpu += 1 }
+        }
+      }
+    }
     let m = try MLModel(contentsOf: url, configuration: cfg)
     let arr = try MLMultiArray(shape: [1, 6, 512, 512], dataType: .float16)
     let prov = try MLDictionaryFeatureProvider(dictionary: ["input": MLFeatureValue(multiArray: arr)])
-    _ = try m.prediction(from: prov)
-    var ts: [Double] = []
-    for _ in 0..<5 {{
-      let t0 = CFAbsoluteTimeGetCurrent()
-      _ = try m.prediction(from: prov)
-      ts.append((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
-    }}
-    let meanMs = ts.reduce(0, +) / Double(ts.count)
+    let meanMs = try benchSync(m, prov)
     let pct = Double(ane) * 100.0 / Double(max(1, comp))
-    print("{{\\"anePct\\": \\(String(format: "%.1f", pct)), \\"ane\\": \\(ane), \\"gpu\\": \\(gpu), \\"cpu\\": \\(cpu), \\"msPerTile\\": \\(String(format: "%.2f", meanMs))}}")
-  }}
-}}'''
+    print("{\\"anePct\\": \\(String(format: "%.1f", pct)), \\"ane\\": \\(ane), \\"gpu\\": \\(gpu), \\"cpu\\": \\(cpu), \\"msPerTile\\": \\(String(format: "%.2f", meanMs))}")
+  }
+}'''
         sw = Path(td) / "inspect.swift"
         sb = Path(td) / "inspect_bin"
         sw.write_text(swift_src)
         subprocess.run(["swiftc", "-parse-as-library", str(sw), "-o", str(sb)], check=True)
-        out = subprocess.run([str(sb)], check=True, capture_output=True, text=True).stdout.strip()
+        out = subprocess.run([str(sb), str(mc)], check=True, capture_output=True, text=True).stdout.strip()
         info = json.loads([l for l in out.splitlines() if l.startswith("{")][-1])
         info["sizeMB"] = round(size_mb, 1)
         info["name"] = name
@@ -343,17 +347,24 @@ import CoreML
 
 
 def main():
+    import gc
     cands = [
-        ("ResNet50_ASPP", DustSegResNet50ASPP("resnet50", pretrained=False)),
-        ("ConvNeXt_Small_UNet", DustSegConvNeXtUNet("convnext_small", pretrained=False)),
-        ("ConvNeXt_Base_UNet", DustSegConvNeXtUNet("convnext_base", pretrained=False)),
-        ("DINOv2_Small_518", DustSegDINOv2Hybrid("vit_small_patch14_dinov2.lvd142m", sem_size=518, pretrained=False)),
-        ("DINOv2_Small_336", DustSegDINOv2Hybrid("vit_small_patch14_dinov2.lvd142m", sem_size=336, pretrained=False)),
-        ("DINOv2_Base_336", DustSegDINOv2Hybrid("vit_base_patch14_dinov2.lvd142m", sem_size=336, pretrained=False)),
+        ("ResNet50_ASPP", lambda: DustSegResNet50ASPP("resnet50", pretrained=False)),
+        ("ConvNeXt_Small_UNet", lambda: DustSegConvNeXtUNet("convnext_small", pretrained=False)),
+        ("ConvNeXt_Base_UNet", lambda: DustSegConvNeXtUNet("convnext_base", pretrained=False)),
+        ("DINOv2_Small_518", lambda: DustSegDINOv2Hybrid("vit_small_patch14_dinov2.lvd142m", sem_size=518, pretrained=False)),
+        ("DINOv2_Small_336", lambda: DustSegDINOv2Hybrid("vit_small_patch14_dinov2.lvd142m", sem_size=336, pretrained=False)),
+        ("DINOv2_Base_336", lambda: DustSegDINOv2Hybrid("vit_base_patch14_dinov2.lvd142m", sem_size=336, pretrained=False)),
     ]
-    for name, mod in cands:
+    for name, ctor in cands:
         try:
+            mod = ctor()
             res = inspect_coreml(name, mod)
+            del mod
+            gc.collect()
+            print("RESULT:", json.dumps(res), flush=True)
+        except Exception as e:
+            print(f"FAILED {name}: {e}", flush=True)
             print("RESULT:", json.dumps(res), flush=True)
         except Exception as e:
             print(f"FAILED {name}: {e}", flush=True)

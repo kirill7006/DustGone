@@ -217,7 +217,17 @@ public enum HaloRefiner: Sendable {
             let isBrightOnDark = (coreSign > 0.0) ? darkGroundFactor : 0.0
             let defocusExtraRadius = min(14.0, 1.85 * excessBlur)
             let darkExtraRadius: Float = 1.5 * isBrightOnDark
-            let maxRadius = strength * (min(10.0, max(2.5, 2.5 + 0.45 * rCore)) + darkExtraRadius + defocusExtraRadius)
+            let rawMaxRadius = strength * (min(10.0, max(2.5, 2.5 + 0.45 * rCore)) + darkExtraRadius + defocusExtraRadius)
+            let sizeCap: Float
+            if coreArea > 400 {
+                sizeCap = 1.25
+            } else if coreArea > 120 {
+                sizeCap = 2.0
+            } else {
+                let defocusCap: Float = excessBlur > 0.5 ? 6.5 : 4.5
+                sizeCap = min(defocusCap, max(2.2, 0.85 * rCore + 1.5))
+            }
+            let maxRadius = min(rawMaxRadius, sizeCap)
             let maxShell = max(1, Int(ceil(maxRadius)))
 
             let baseKThresh = max(1.5, 1.75 - 0.25 * strength)

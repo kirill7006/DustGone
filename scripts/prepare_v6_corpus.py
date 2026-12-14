@@ -446,6 +446,118 @@ def add_targeted_hard_negatives(rgb01: np.ndarray, rng: np.random.Generator, kin
     return out.astype(np.float32), prot.astype(np.float32)
 
 
+def add_hard_real_geometry(rgb01: np.ndarray, rng: np.random.Generator, kind: str) -> tuple[np.ndarray, np.ndarray]:
+    """
+    High-realism studio macro hard negatives matching real plastic/FDM hardware features
+    with exact `protect = 1` masks (defect = 0):
+      - `large_circular_seam` : r=120..360 embossed battery cover circle or sweeping arc
+      - `vent_holes_row`      : 2..5 collinear deeply recessed out-of-focus vent holes
+      - `recessed_slot`       : capsule USB/sensor cutout + bevel + casing parting line
+      - `fdm_wall_rim`        : blurred dark-on-dark foreground FDM wall top lip & chamfer
+    """
+    h, w, _ = rgb01.shape
+    out = rgb01.copy()
+    prot = np.zeros((h, w), dtype=np.float32)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+
+    if kind == "large_circular_seam":
+        cx = float(rng.uniform(-0.15 * w, 1.15 * w))
+        cy = float(rng.uniform(-0.15 * h, 1.15 * h))
+        rad = float(rng.uniform(120.0, 360.0))
+        d = np.hypot(xx - cx, yy - cy) - rad
+        w_ring = float(rng.uniform(2.0, 5.5))
+        # Asymmetric bevel: brighter catchlight on one half-arc, darker groove on opposite side
+        theta = np.arctan2(yy - cy, xx - cx)
+        light_ang = float(rng.uniform(0.0, 2.0 * math.pi))
+        dir_mod = 0.55 + 0.45 * np.cos(theta - light_ang)
+        bright = np.exp(-0.5 * ((d - 0.9) / w_ring) ** 2) * float(rng.uniform(0.09, 0.28)) * (0.4 + 0.8 * dir_mod)
+        dark = np.exp(-0.5 * ((d + 1.3) / (w_ring * 1.15)) ** 2) * float(rng.uniform(0.09, 0.28)) * (0.4 + 0.8 * (1.0 - dir_mod))
+        out = np.clip(out + bright[..., None] - dark[..., None], 0.0, 1.0)
+        if rng.random() < 0.70:
+            blur_s = float(rng.uniform(0.5, 2.6))
+            out = cv2.GaussianBlur(out, (0, 0), blur_s)
+        prot = np.maximum(prot, (np.abs(d) <= max(6.5, w_ring * 2.8)).astype(np.float32))
+
+    elif kind == "vent_holes_row":
+        n = int(rng.integers(2, 6))
+        cx0 = float(rng.uniform(0.22 * w, 0.78 * w))
+        cy0 = float(rng.uniform(0.22 * h, 0.78 * h))
+        ang = math.radians(float(rng.uniform(0.0, 180.0)))
+        spacing = float(rng.uniform(18.0, 52.0))
+        rx = float(rng.uniform(6.0, 18.0))
+        ry = rx * float(rng.uniform(0.65, 1.05))
+        ca, sa = math.cos(ang), math.sin(ang)
+        hole_m = np.zeros((h, w), dtype=np.float32)
+        depth = float(rng.uniform(0.28, 0.68))
+        for k in range(n):
+            hx = cx0 + (k - 0.5 * (n - 1)) * spacing * ca
+            hy = cy0 + (k - 0.5 * (n - 1)) * spacing * sa
+            dx = xx - hx
+            dy = yy - hy
+            u = (dx * ca + dy * sa) / max(1.0, rx)
+            v = (-dx * sa + dy * ca) / max(1.0, ry)
+            r_norm = np.hypot(u, v)
+            hole = np.clip(1.0 - (r_norm ** 2.4), 0.0, 1.0)
+            rim = np.exp(-0.5 * ((r_norm - 1.18) / 0.28) ** 2) * float(rng.uniform(0.05, 0.18))
+            out = np.clip(out * (1.0 - depth * hole[..., None]) + rim[..., None], 0.0, 1.0)
+            hole_m = np.maximum(hole_m, (r_norm <= 1.85).astype(np.float32))
+        blur_sig = float(rng.uniform(1.8, 5.2))
+        out = cv2.GaussianBlur(out, (0, 0), blur_sig)
+        k_dil = int(max(5, round(blur_sig * 2.5)) // 2 * 2 + 1)
+        hole_dil = cv2.dilate((hole_m > 0.2).astype(np.uint8), np.ones((k_dil, k_dil), np.uint8))
+        prot = np.maximum(prot, (hole_dil > 0).astype(np.float32))
+
+    elif kind == "recessed_slot":
+        cx = float(rng.uniform(0.25 * w, 0.75 * w))
+        cy = float(rng.uniform(0.25 * h, 0.75 * h))
+        ang = math.radians(float(rng.uniform(0.0, 180.0)))
+        half_len = float(rng.uniform(14.0, 52.0))
+        rad = float(rng.uniform(3.8, 11.0))
+        ca, sa = math.cos(ang), math.sin(ang)
+        dx = xx - cx
+        dy = yy - cy
+        u = dx * ca + dy * sa
+        v = -dx * sa + dy * ca
+        du = np.maximum(0.0, np.abs(u) - half_len)
+        dist = np.hypot(du, v) - rad
+        cavity = np.clip(1.0 - np.maximum(0.0, dist + 1.2) / 2.2, 0.0, 1.0)
+        deep_k = float(rng.uniform(0.55, 0.88))
+        bevel = np.exp(-0.5 * ((dist - 1.5) / 1.8) ** 2) * float(rng.uniform(0.08, 0.28))
+        out = np.clip(out * (1.0 - deep_k * cavity[..., None]) + bevel[..., None], 0.0, 1.0)
+        slot_mask = (dist <= 6.0).astype(np.float32)
+        if rng.random() < 0.75:
+            # Mold parting line running through casing next to the recessed slot
+            pl_dist = np.abs(v)
+            pl = np.exp(-0.5 * (pl_dist / float(rng.uniform(0.9, 2.2))) ** 2) * float(rng.uniform(0.06, 0.16))
+            out = np.clip(out - pl[..., None], 0.0, 1.0)
+            slot_mask = np.maximum(slot_mask, (pl_dist <= 4.5).astype(np.float32))
+        blur_s = float(rng.uniform(0.5, 3.0))
+        out = cv2.GaussianBlur(out, (0, 0), blur_s)
+        prot = np.maximum(prot, slot_mask)
+
+    elif kind == "fdm_wall_rim":
+        cx = float(rng.uniform(0.20 * w, 0.80 * w))
+        cy = float(rng.uniform(0.20 * h, 0.80 * h))
+        ang = math.radians(float(rng.uniform(0.0, 180.0)))
+        dx, dy = xx - cx, yy - cy
+        para = dx * (-math.sin(ang)) + dy * math.cos(ang)
+        perp = dx * math.cos(ang) + dy * math.sin(ang)
+        curve = float(rng.uniform(-0.0022, 0.0022)) * (para ** 2)
+        signed_d = perp + curve
+        # Foreground wall step (slightly lighter dark grey) meeting darker inner pocket
+        wall_t = 1.0 / (1.0 + np.exp(-signed_d / float(rng.uniform(2.5, 9.0))))
+        wall_delta = float(rng.uniform(0.04, 0.14))
+        rim_w = float(rng.uniform(5.0, 16.0))
+        rim_glint = np.exp(-0.5 * ((signed_d - rim_w * 0.3) / rim_w) ** 2) * float(rng.uniform(0.07, 0.24))
+        step_mod = 0.6 + 0.4 * np.cos(para * float(rng.uniform(0.6, 1.25)))
+        out = np.clip(out * (0.78 + 0.22 * wall_t[..., None]) + wall_delta * wall_t[..., None] + (rim_glint * step_mod)[..., None], 0.01, 0.99)
+        blur_s = float(rng.uniform(1.4, 4.4))
+        out = cv2.GaussianBlur(out, (0, 0), blur_s)
+        prot = np.maximum(prot, (np.abs(signed_d) <= max(14.0, rim_w * 1.8)).astype(np.float32))
+
+    return out.astype(np.float32), prot.astype(np.float32)
+
+
 def extract_real_sprites(
     visa_files: list[Path],
     mvtec_dir: Path | None,
@@ -1076,6 +1188,229 @@ def build_training_shards(
     print(f"Built {len(shard_files)} sequential shards totaling {total_samples} tiles in {shards_dir}", flush=True)
 
 
+def append_hard_real_shard(
+    work_dir: Path,
+    cc0_train: list[Path],
+    sprites_path: Path,
+    rng: np.random.Generator,
+    count: int = 600,
+    shard_name: str = "shard_008_hard_real.npz",
+) -> Path:
+    """Appends a balanced 600-tile hard-real training shard without altering existing shards or touching holdout images."""
+    shards_dir = work_dir / "shards"
+    shards_dir.mkdir(parents=True, exist_ok=True)
+    sprites = dict(np.load(sprites_path)) if sprites_path.exists() else None
+    kinds = ("large_circular_seam", "vent_holes_row", "recessed_slot", "fdm_wall_rim")
+
+    buf_rgb: list[np.ndarray] = []
+    buf_m4: list[np.ndarray] = []
+    buf_cat: list[str] = []
+
+    for i in range(count):
+        src_p = cc0_train[i % len(cc0_train)]
+        raw = np.asarray(Image.open(src_p).convert("RGB"), dtype=np.uint8)
+        scale_mode = "1.0x" if (i % 2 == 0) else "0.5x"
+        c_img, _ = extract_512_crop_around_mask(raw, np.zeros(raw.shape[:2], dtype=bool), rng, scale_mode=scale_mode)
+        surf = c_img.astype(np.float32) / 255.0
+        kind = kinds[i % len(kinds)]
+
+        def _make_base(s0: np.ndarray, k: str) -> tuple[np.ndarray, np.ndarray]:
+            if k == "fdm_wall_rim":
+                s1, p0 = synthesize_fdm_surface(s0, rng, scale_factor=1.0 if scale_mode == "1.0x" else 0.55)
+            else:
+                # Off-white / grey / warm beige / dark matte plastic with subtle radial vignette
+                base_val = float(rng.uniform(0.62, 0.88)) if rng.random() < 0.72 else float(rng.uniform(0.08, 0.35))
+                tint = np.array([base_val, base_val * float(rng.uniform(0.96, 1.02)), base_val * float(rng.uniform(0.90, 1.01))], dtype=np.float32)
+                s1 = np.clip(tint[None, None, :] + 0.06 * (s0 - s0.mean()), 0.03, 0.96).astype(np.float32)
+                p0 = np.zeros((512, 512), dtype=np.float32)
+            s2, p1 = add_hard_real_geometry(s1, rng, k)
+            return s2, np.maximum(p0, p1)
+
+        if i < 180:
+            # 180 pure hard-negative geometry tiles (defect = 0, protect = 1)
+            surf, prot = _make_base(surf, kind)
+            c_out = np.clip(np.rint(surf * 255.0), 0, 255).astype(np.uint8)
+            m4 = np.zeros((512, 512, 4), dtype=np.uint8)
+            m4[..., 3] = np.clip(np.rint(prot * 255.0), 0, 255).astype(np.uint8)
+            cat_name = f"hardreal_geom_{kind}_{scale_mode}"
+        elif i < 420:
+            # 240 mixed tiles: hard-real geometry + pinpoint dust & faint translucent S-hairs nearby
+            surf, prot = _make_base(surf, kind)
+            defocus_s = float(rng.uniform(0.8, 2.6)) if rng.random() < 0.35 else 0.0
+            n_b = int(rng.integers(4, 14))
+            n_d = int(rng.integers(3, 10))
+            n_h = int(rng.integers(2, 6))
+            dirty01, bm, dm, hm = inject_optical_and_real_defects(surf, prot > 0.20, rng, sprites, n_b, n_d, n_h, defocus_sigma=defocus_s)
+            c_out = np.clip(np.rint(dirty01 * 255.0), 0, 255).astype(np.uint8)
+            m4 = np.zeros((512, 512, 4), dtype=np.uint8)
+            m4[..., 0] = bm.astype(np.uint8) * 255
+            m4[..., 1] = dm.astype(np.uint8) * 255
+            m4[..., 2] = hm.astype(np.uint8) * 255
+            m4[..., 3] = np.clip(np.rint(prot * 255.0), 0, 255).astype(np.uint8)
+            cat_name = f"hardreal_mixed_{kind}_{scale_mode}"
+        else:
+            # 180 clean surfaces (matte plastic gradients + clean FDM) with y = 0
+            if rng.random() < 0.45:
+                surf, prot = synthesize_fdm_surface(surf, rng, scale_factor=1.0 if scale_mode == "1.0x" else 0.55)
+            else:
+                base_val = float(rng.uniform(0.06, 0.88))
+                tint = np.array([base_val, base_val * float(rng.uniform(0.97, 1.02)), base_val * float(rng.uniform(0.92, 1.0))], dtype=np.float32)
+                surf = np.clip(tint[None, None, :] + 0.05 * (surf - surf.mean()), 0.03, 0.96).astype(np.float32)
+                prot = np.zeros((512, 512), dtype=np.float32)
+            c_out = np.clip(np.rint(surf * 255.0), 0, 255).astype(np.uint8)
+            m4 = np.zeros((512, 512, 4), dtype=np.uint8)
+            m4[..., 3] = np.clip(np.rint(prot * 255.0), 0, 255).astype(np.uint8)
+            cat_name = f"hardreal_clean_{scale_mode}"
+
+        buf_rgb.append(c_out)
+        buf_m4.append(m4)
+        buf_cat.append(cat_name)
+
+    spath = shards_dir / shard_name
+    np.savez(spath, rgb=np.stack(buf_rgb, axis=0), mask4=np.stack(buf_m4, axis=0), cats=np.array(buf_cat))
+    mpath = shards_dir / "shards_manifest.json"
+    manifest = json.loads(mpath.read_text()) if mpath.exists() else {"total_samples": 0, "shard_size": count, "shards": []}
+    existing = [s for s in manifest.get("shards", []) if s.get("file") != shard_name]
+    existing.append({"file": shard_name, "count": len(buf_rgb)})
+    manifest["shards"] = existing
+    manifest["total_samples"] = sum(int(s["count"]) for s in existing)
+    mpath.write_text(json.dumps(manifest, indent=2))
+    print(f"Appended {shard_name} ({len(buf_rgb)} tiles, {spath.stat().st_size / (1024*1024):.1f} MB) to {mpath}", flush=True)
+    return spath
+
+
+def append_clean_specks_shard(
+    work_dir: Path,
+    cc0_train: list[Path],
+    sprites_path: Path,
+    rng: np.random.Generator,
+    count: int = 240,
+    shard_name: str = "shard_009_clean_specks.npz",
+) -> Path:
+    """
+    Appends 240 balanced tiles of smooth/gradient/grained plastics, brushed metal, and multi-angle
+    (0/35/90/random) dark & light FDM ridges with crisp and defocused bokeh Gaussian dust specks
+    (sigma=0.9..5.5) and fine hairs, strictly labeled protect=0 over all defect regions so the
+    model never confuses clean bright dust with specular glints.
+    """
+    shards_dir = work_dir / "shards"
+    shards_dir.mkdir(parents=True, exist_ok=True)
+    sprites = dict(np.load(sprites_path)) if sprites_path.exists() else None
+    yy, xx = np.mgrid[0:512, 0:512].astype(np.float32)
+
+    buf_rgb: list[np.ndarray] = []
+    buf_m4: list[np.ndarray] = []
+    buf_cat: list[str] = []
+
+    for i in range(count):
+        scale_mode = "1.0x" if (i % 2 == 0) else "0.5x"
+        mode = i % 4
+        prot = np.zeros((512, 512), dtype=np.float32)
+
+        if mode == 0:
+            # Smooth / gradient matte & glossy plastic + optional slight camera noise
+            gx = float(rng.uniform(0.02, 0.24)) * (xx / 512.0)
+            gy = float(rng.uniform(0.01, 0.14)) * (yy / 512.0)
+            base_v = float(rng.uniform(0.10, 0.78))
+            wave = (0.014 * np.sin(xx * 0.7 + yy * 0.35)) if (i % 8 == 0) else 0.0
+            surf = np.stack([
+                np.clip(base_v + gx + gy + wave, 0.03, 0.92),
+                np.clip((base_v + gx + gy + wave) * float(rng.uniform(0.95, 1.02)), 0.03, 0.92),
+                np.clip((base_v + gx + gy + wave) * float(rng.uniform(0.90, 1.02)), 0.03, 0.92),
+            ], axis=-1).astype(np.float32)
+            if rng.random() < 0.55:
+                surf = np.clip(surf + rng.normal(0.0, float(rng.uniform(0.002, 0.015)), surf.shape).astype(np.float32), 0.01, 0.98)
+            mat = "smooth_plastic"
+        elif mode == 1:
+            # Brushed metal horizontal/diagonal streaks
+            sheen = float(rng.uniform(0.32, 0.62)) + float(rng.uniform(0.06, 0.16)) * np.sin(xx / 512.0 * math.pi)
+            streak = 0.022 * np.sin(yy * float(rng.uniform(1.2, 2.2)) + 0.04 * xx) + 0.012 * np.cos(yy * 3.1 - 0.03 * xx)
+            v = np.clip(sheen + streak, 0.05, 0.92)
+            surf = np.stack([v, v * 1.005, v * 1.015], axis=-1).astype(np.float32)
+            mat = "metal"
+        elif mode == 2:
+            # Multi-angle FDM (explicitly covering 0, 35, 90 deg + random dark/light FDM) + concave fillet
+            preset_angles = [0.0, 35.0, 90.0, float(rng.uniform(0.0, 180.0))]
+            ang = math.radians(preset_angles[(i // 4) % 4])
+            coord = xx * (-math.sin(ang)) + yy * math.cos(ang)
+            per = float(rng.uniform(5.0, 11.0)) if scale_mode == "1.0x" else float(rng.uniform(3.2, 6.5))
+            ridge = 0.030 * np.cos(coord / per * 2.0 * math.pi)
+            is_dark = (rng.random() < 0.72)
+            base_v = float(rng.uniform(0.06, 0.15)) if is_dark else float(rng.uniform(0.58, 0.82))
+            v = np.clip(base_v + ridge, 0.02, 0.95)
+            surf = np.stack([v, v, np.clip(v * 1.02, 0.02, 0.95)], axis=-1).astype(np.float32)
+            prot = np.clip((ridge > 0.010).astype(np.float32) * 0.5, 0.0, 0.6)
+            mat = "fdm_angle"
+        else:
+            # Defocused bokeh surface (smooth plastic gradient + blur)
+            src_p = cc0_train[i % len(cc0_train)]
+            raw = np.asarray(Image.open(src_p).convert("RGB"), dtype=np.uint8)
+            c_img, _ = extract_512_crop_around_mask(raw, np.zeros(raw.shape[:2], dtype=bool), rng, scale_mode=scale_mode)
+            s0 = c_img.astype(np.float32) / 255.0
+            base_v = float(rng.uniform(0.14, 0.68))
+            surf = np.clip(base_v + 0.08 * (s0 - s0.mean()), 0.04, 0.90).astype(np.float32)
+            surf = cv2.GaussianBlur(surf, (0, 0), float(rng.uniform(1.5, 3.5)))
+            mat = "bokeh_bg"
+
+        dirty = surf.copy()
+        bm = np.zeros((512, 512), dtype=bool)
+        dm = np.zeros((512, 512), dtype=bool)
+        hm = np.zeros((512, 512), dtype=bool)
+
+        # Paint 3..10 Gaussian specks (both crisp sigma 0.9..2.4 & defocused bokeh sigma 3.0..5.5)
+        n_specks = int(rng.integers(3, 11))
+        for _ in range(n_specks):
+            cx = float(rng.uniform(20.0, 492.0))
+            cy = float(rng.uniform(20.0, 492.0))
+            is_bokeh = (mode == 3) or (rng.random() < 0.30)
+            sig = float(rng.uniform(3.0, 5.6)) if is_bokeh else float(rng.uniform(0.95, 2.5))
+            loc_l = float(dirty[int(cy), int(cx)].mean())
+            is_bright = True if (loc_l < 0.22 or rng.random() < 0.58) else False
+            delta = float(rng.uniform(0.20, 0.55)) if is_bright else -float(rng.uniform(0.18, min(0.50, loc_l * 0.85 + 0.05)))
+            g = np.exp(-0.5 * (((xx - cx) ** 2 + (yy - cy) ** 2) / (sig ** 2)))
+            dirty = np.clip(dirty + (g * delta)[..., None], 0.0, 1.0)
+            m = g > 0.22
+            if is_bright:
+                bm |= m
+            else:
+                dm |= m
+            # Strictly clear protect over defect & halo
+            prot = np.where(g > 0.08, 0.0, prot)
+
+        # Also add optical hairs + sprites on subset
+        n_h = int(rng.integers(1, 4)) if rng.random() < 0.55 else 0
+        if n_h > 0:
+            dirty, bm2, dm2, hm2 = inject_optical_and_real_defects(dirty, np.zeros((512, 512), dtype=bool), rng, sprites if rng.random() < 0.4 else None, 2, 1, n_h, defocus_sigma=0.0)
+            bm |= bm2
+            dm |= dm2
+            hm |= hm2
+
+        def_any = bm | dm | hm
+        prot = np.where(def_any, 0.0, prot)
+        c_out = np.clip(np.rint(dirty * 255.0), 0, 255).astype(np.uint8)
+        m4 = np.zeros((512, 512, 4), dtype=np.uint8)
+        m4[..., 0] = bm.astype(np.uint8) * 255
+        m4[..., 1] = dm.astype(np.uint8) * 255
+        m4[..., 2] = hm.astype(np.uint8) * 255
+        m4[..., 3] = np.clip(np.rint(prot * 255.0), 0, 255).astype(np.uint8)
+
+        buf_rgb.append(c_out)
+        buf_m4.append(m4)
+        buf_cat.append(f"clean_specks_{mat}_{scale_mode}")
+
+    spath = shards_dir / shard_name
+    np.savez(spath, rgb=np.stack(buf_rgb, axis=0), mask4=np.stack(buf_m4, axis=0), cats=np.array(buf_cat))
+    mpath = shards_dir / "shards_manifest.json"
+    manifest = json.loads(mpath.read_text()) if mpath.exists() else {"total_samples": 0, "shard_size": count, "shards": []}
+    existing = [s for s in manifest.get("shards", []) if s.get("file") != shard_name]
+    existing.append({"file": shard_name, "count": len(buf_rgb)})
+    manifest["shards"] = existing
+    manifest["total_samples"] = sum(int(s["count"]) for s in existing)
+    mpath.write_text(json.dumps(manifest, indent=2))
+    print(f"Appended {shard_name} ({len(buf_rgb)} tiles, {spath.stat().st_size / (1024*1024):.1f} MB) to {mpath}", flush=True)
+    return spath
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="DustGone v0.6.0 Corpus, Val Suites, and Sequential Shards")
     parser.add_argument("--work-dir", type=Path, required=True)
@@ -1085,15 +1420,27 @@ def main() -> None:
     parser.add_argument("--train-samples", type=int, default=3600)
     parser.add_argument("--shard-size", type=int, default=450)
     parser.add_argument("--seed", type=int, default=202612)
+    parser.add_argument("--append-hardreal-shard", action="store_true")
+    parser.add_argument("--hardreal-count", type=int, default=600)
+    parser.add_argument("--append-clean-specks-shard", action="store_true")
+    parser.add_argument("--clean-specks-count", type=int, default=240)
     args = parser.parse_args()
 
     rng = np.random.default_rng(args.seed)
+    cc0_train, cc0_val = prepare_cc0_surfaces(args.cc0_dir)
+    sprites_p = args.work_dir / "real_sprites" / "sprites.npz"
+
+    if args.append_hardreal_shard:
+        append_hard_real_shard(args.work_dir, cc0_train, sprites_p, rng, count=args.hardreal_count)
+        return
+    if args.append_clean_specks_shard:
+        append_clean_specks_shard(args.work_dir, cc0_train, sprites_p, rng, count=args.clean_specks_count)
+        return
+
     visa_tests = sorted(args.visa_dir.rglob("*.test-*.parquet"))
     if not visa_tests:
         raise RuntimeError(f"No VisA test parquet files found under {args.visa_dir}")
 
-    cc0_train, cc0_val = prepare_cc0_surfaces(args.cc0_dir)
-    sprites_p = args.work_dir / "real_sprites" / "sprites.npz"
     if not sprites_p.exists():
         extract_real_sprites(visa_tests, args.mvtec_dir, sprites_p)
 
