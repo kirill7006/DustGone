@@ -10,6 +10,8 @@ public struct DetectionResult: Sendable {
     public let protectionMaps: ProtectionMapSet?
     public let defocusMap: DefocusMapResult?
     public let diagnostics: DetectionDiagnostics?
+    public let probabilityCache: QuantizedProbabilityCache?
+    public let cachedCandidates: [CachedDetectionCandidate]
 
     public init(
         width: Int,
@@ -19,7 +21,9 @@ public struct DetectionResult: Sendable {
         uncertainMask: BitMask,
         protectionMaps: ProtectionMapSet? = nil,
         defocusMap: DefocusMapResult? = nil,
-        diagnostics: DetectionDiagnostics? = nil
+        diagnostics: DetectionDiagnostics? = nil,
+        probabilityCache: QuantizedProbabilityCache? = nil,
+        cachedCandidates: [CachedDetectionCandidate] = []
     ) {
         self.width = width
         self.height = height
@@ -29,6 +33,8 @@ public struct DetectionResult: Sendable {
         self.protectionMaps = protectionMaps
         self.defocusMap = defocusMap
         self.diagnostics = diagnostics
+        self.probabilityCache = probabilityCache
+        self.cachedCandidates = cachedCandidates
     }
 
     public var allDetectedMask: BitMask {
@@ -218,13 +224,43 @@ public enum DefectDetector: Sendable {
             let maps: ProtectionMapSet? = (includeProtectionMaps || effectiveSettings.haloRefinementStrength > 0.01)
                 ? ProtectionMaps.compute(from: buffer, rect: activeRect.area <= singleTileMaxPixels ? activeRect : nil, settings: effectiveSettings)
                 : nil
-            var refined = try refineCandidatesWithHaloRefiner(
-                aneOut.candidates,
+            let densePool = aneOut.candidates.map { c in
+                CachedDetectionCandidate(
+                    baseCandidate: c,
+                    featureVector: CalibrationFeatureVector(
+                        aneCore: c.classifierScore ?? c.confidence,
+                        aneProtMean: 0.0,
+                        area: c.area,
+                        aspectRatio: c.aspectRatio,
+                        meanRawContrast: 0.12,
+                        meanChromaContrast: c.chromaContrast,
+                        meanTexture: 0.0,
+                        meanEdgeBand16: 0.0,
+                        defectType: c.type
+                    ),
+                    isHybridANE: false,
+                    isConfidentANEPath: false,
+                    aneCore: c.classifierScore ?? c.confidence,
+                    aneProtMean: 0.0,
+                    meanText: 0.0,
+                    meanRawContrast: 0.12,
+                    basePhysConf: c.confidence,
+                    allowPhysBoost: false,
+                    usesClassicalFallback: true,
+                    baseConfidence: c.confidence
+                )
+            }
+            let refinedPool = try refineCachedCandidates(
+                densePool,
+                activeCandidatesForMask: aneOut.candidates,
                 buffer: buffer,
                 tileMaps: maps,
-                settings: effectiveSettings
+                settings: effectiveSettings,
+                zones: resolvedZones
             )
-            refined = clipCandidatesToZones(refined, zones: resolvedZones, useZoneMasking: effectiveSettings.useZoneMasking)
+            let refined = sortCandidates(
+                refinedPool.compactMap { evaluateCachedCandidate($0, settings: effectiveSettings) }
+            )
             let refineMs = (CFAbsoluteTimeGetCurrent() - refineStart) * 1000.0
 
             var diag = aneOut.diagnostics
@@ -241,7 +277,9 @@ public enum DefectDetector: Sendable {
                 height: height,
                 candidates: refined,
                 protectionMaps: includeProtectionMaps ? maps : nil,
-                diagnostics: diag
+                diagnostics: diag,
+                probabilityCache: nil,
+                cachedCandidates: refinedPool
             )
         }
 
@@ -274,7 +312,7 @@ public enum DefectDetector: Sendable {
             )
 
             let finalizeStart = CFAbsoluteTimeGetCurrent()
-            var finalized = finalizeCandidates(
+            let (preRefinedFinalized, initialPool) = finalizeCandidates(
                 tileOut.candidates,
                 buffer: buffer,
                 imageWidth: width,
@@ -282,13 +320,17 @@ public enum DefectDetector: Sendable {
                 settings: effectiveSettings,
                 useDenseANEFusion: useDenseANEFusion
             )
-            finalized = try refineCandidatesWithHaloRefiner(
-                finalized,
+            let refinedPool = try refineCachedCandidates(
+                initialPool,
+                activeCandidatesForMask: preRefinedFinalized,
                 buffer: buffer,
                 tileMaps: tileOut.protectionMaps,
-                settings: effectiveSettings
+                settings: effectiveSettings,
+                zones: resolvedZones
             )
-            finalized = clipCandidatesToZones(finalized, zones: resolvedZones, useZoneMasking: effectiveSettings.useZoneMasking)
+            let finalized = sortCandidates(
+                refinedPool.compactMap { evaluateCachedCandidate($0, settings: effectiveSettings) }
+            )
             let finalizeMs = (CFAbsoluteTimeGetCurrent() - finalizeStart) * 1000.0
 
             let totalMs = (CFAbsoluteTimeGetCurrent() - totalStart) * 1000.0
@@ -317,7 +359,9 @@ public enum DefectDetector: Sendable {
                 candidates: finalized,
                 protectionMaps: includeProtectionMaps ? tileOut.protectionMaps : nil,
                 defocusMap: tileOut.defocusMap,
-                diagnostics: diag
+                diagnostics: diag,
+                probabilityCache: tileOut.quantizedTileCache,
+                cachedCandidates: refinedPool
             )
         }
 
@@ -399,9 +443,16 @@ public enum DefectDetector: Sendable {
         var totalSuppressedZone = 0
         var totalSuppressedProtect = 0
 
+        var mergedProbCache: QuantizedProbabilityCache? = useDenseANEFusion
+            ? QuantizedProbabilityCache(rect: activeRect)
+            : nil
+
         for outOpt in tileOutputs {
             guard let out = outOpt else { continue }
             rawTileCandidates.append(contentsOf: out.candidates)
+            if let tileCache = out.quantizedTileCache {
+                mergedProbCache?.merge(tileCache)
+            }
             totalSpecMs += out.specializedMs
             totalANEMs += out.aneMs
             totalSuppressedZone += out.suppressedZoneCount
@@ -416,7 +467,7 @@ public enum DefectDetector: Sendable {
             imageHeight: height,
             settings: effectiveSettings
         )
-        var finalized = finalizeCandidates(
+        let (preRefinedFinalized, initialPool) = finalizeCandidates(
             merged,
             buffer: buffer,
             imageWidth: width,
@@ -424,13 +475,17 @@ public enum DefectDetector: Sendable {
             settings: effectiveSettings,
             useDenseANEFusion: useDenseANEFusion
         )
-        finalized = try refineCandidatesWithHaloRefiner(
-            finalized,
+        let refinedPool = try refineCachedCandidates(
+            initialPool,
+            activeCandidatesForMask: preRefinedFinalized,
             buffer: buffer,
             tileMaps: nil,
-            settings: effectiveSettings
+            settings: effectiveSettings,
+            zones: resolvedZones
         )
-        finalized = clipCandidatesToZones(finalized, zones: resolvedZones, useZoneMasking: effectiveSettings.useZoneMasking)
+        let finalized = sortCandidates(
+            refinedPool.compactMap { evaluateCachedCandidate($0, settings: effectiveSettings) }
+        )
         let finalizeMs = (CFAbsoluteTimeGetCurrent() - finalizeStart) * 1000.0
 
         let globalMaps: ProtectionMapSet? = includeProtectionMaps
@@ -463,7 +518,9 @@ public enum DefectDetector: Sendable {
             height: height,
             candidates: finalized,
             protectionMaps: globalMaps,
-            diagnostics: diag
+            diagnostics: diag,
+            probabilityCache: mergedProbCache,
+            cachedCandidates: refinedPool
         )
     }
 
@@ -612,6 +669,7 @@ public enum DefectDetector: Sendable {
         let candidates: [TileCandidate]
         let protectionMaps: ProtectionMapSet?
         let defocusMap: DefocusMapResult?
+        let quantizedTileCache: QuantizedProbabilityCache?
         let specializedMs: Double
         let aneMs: Double
         let suppressedZoneCount: Int
@@ -674,6 +732,7 @@ public enum DefectDetector: Sendable {
                 candidates: [],
                 protectionMaps: nil,
                 defocusMap: nil,
+                quantizedTileCache: nil,
                 specializedMs: 0,
                 aneMs: 0,
                 suppressedZoneCount: coreCount,
@@ -1952,10 +2011,13 @@ public enum DefectDetector: Sendable {
             candidates.removeSubrange(maxProposalsPerTile..<candidates.count)
         }
 
+        let quantizedTileCache = aneMaps.map { QuantizedProbabilityCache(maps: $0, clipRect: coreRect) }
+
         return TileDetectionOutput(
             candidates: candidates,
             protectionMaps: retainProtectionMaps ? maps : nil,
             defocusMap: defocusMap,
+            quantizedTileCache: quantizedTileCache,
             specializedMs: specElapsedMs,
             aneMs: aneElapsedMs,
             suppressedZoneCount: suppressedZoneCount,
@@ -2922,7 +2984,7 @@ public enum DefectDetector: Sendable {
         imageHeight: Int,
         settings: RetouchSettings,
         useDenseANEFusion: Bool = false
-    ) -> [DefectCandidate] {
+    ) -> (candidates: [DefectCandidate], cachedPool: [CachedDetectionCandidate]) {
         var validItems: [(item: TileCandidate, eval: EvaluatedProposal)] = []
         validItems.reserveCapacity(raw.count)
 
@@ -2932,15 +2994,12 @@ public enum DefectDetector: Sendable {
             validItems.append((item, eval))
         }
 
-        var out: [DefectCandidate] = []
-        out.reserveCapacity(validItems.count)
+        var cachedPool: [CachedDetectionCandidate] = []
+        cachedPool.reserveCapacity(validItems.count)
 
         if useDenseANEFusion {
-            let sens = min(max(settings.sensitivity, 0.0), 1.0)
-            let anePromoteGate: Float = max(0.34, min(0.50, 0.48 - 0.14 * sens))
-            let aneProtCompGate: Float = max(0.46, 0.58 - 0.08 * settings.textProtectionStrength)
-            let sensShift: Float = (sens - 0.60) * 0.16
-            let sensPhysShift: Float = (sens - 0.60) * 0.10
+            let minPossiblePromoteGate: Float = 0.34
+            let maxPossibleProtCompGate: Float = 0.58
 
             for entry in validItems {
                 let item = entry.item
@@ -2958,23 +3017,9 @@ public enum DefectDetector: Sendable {
                 let meanBilateralSym = item.sumBilateralSym / fArea
 
                 // Text header / logo shield (strict protectMask & Display Digits Protect already excluded per-pixel)
-                if meanText >= 0.35 && (aneCore < anePromoteGate || aneProtMean >= 0.25) {
+                if meanText >= 0.35 && (aneCore < minPossiblePromoteGate || aneProtMean >= 0.25) {
                     continue
                 }
-
-                // Continuous calibrated ANE confidence curve (monotonic across sensitivity, smoothly populates .uncertain)
-                let adjCore = aneCore + sensShift
-                let rawAneConf: Float
-                if adjCore >= 0.49 {
-                    let t = min(1.0, (adjCore - 0.49) / 0.38)
-                    rawAneConf = min(0.99, 0.78 + t * 0.20)
-                } else {
-                    let minFloor: Float = 0.32
-                    let denom = max(0.05, 0.49 - minFloor)
-                    let t = max(0.0, (adjCore - minFloor) / denom)
-                    rawAneConf = 0.46 + t * 0.31
-                }
-                let aneConf = max(0.0, rawAneConf - (meanText >= 0.22 && aneProtMean >= 0.20 ? 0.35 * (meanText - 0.15) : 0.0))
 
                 let chromaBoost: Float = e.meanChromaContrast >= 0.045
                     ? min(0.18, (e.meanChromaContrast - 0.03) * 1.4)
@@ -2982,16 +3027,16 @@ public enum DefectDetector: Sendable {
                 let tangentBoost: Float = (item.compactTangentVotes > 0 && meanTangentZ >= 4.8 && e.meanRawContrast >= 0.05)
                     ? min(0.14, (meanTangentZ - 4.8) * 0.05)
                     : 0.0
-                let physConf = min(max(e.stage1Confidence + chromaBoost + tangentBoost + sensPhysShift, 0.0), 0.99)
+                let basePhysConf = min(max(e.stage1Confidence + chromaBoost + tangentBoost, 0.0), 0.99)
 
                 var finalType = e.defectType
                 var finalRecAlgo = e.recommendedAlgorithm
-                let finalConf: Float
+                var passesPath1Guards = false
+                var allowPhysBoost = false
 
                 // Path 1: Confident DustSegANE Primary (NEVER dropped by legacy passesClassicalGuards/meanBgNoise/meanEdge vetoes)
                 // Guard only against aligned periodic FDM ridge wave artifacts when preservePeriodicRidges is active.
-                let isConfidentANE = (aneCore >= anePromoteGate) && (aneProtMean < aneProtCompGate)
-                if isConfidentANE {
+                if (aneCore >= minPossiblePromoteGate) && (aneProtMean < maxPossibleProtCompGate) {
                     let shapeGeom: ShapeGeometry? = (e.area >= 80)
                         ? measureShapeGeometry(mask: item.localMask, area: item.area)
                         : nil
@@ -3021,6 +3066,7 @@ public enum DefectDetector: Sendable {
                             settings: settings
                         )
                     }
+
                     let crossTexFrac = item.sumCrossTexture / fArea
                     let isAlignedPeriodicRidgeWave = settings.preservePeriodicRidges
                         && e.meanTexture >= 0.35
@@ -3028,34 +3074,34 @@ public enum DefectDetector: Sendable {
                         && crossTexFrac < 0.15
                         && e.meanRawContrast < 0.08
                         && (finalType != .hairOrLint || e.texAlignDot >= 0.93)
-                    if isAlignedPeriodicRidgeWave {
-                        continue
-                    }
+
+                    var macroOK = !isAlignedPeriodicRidgeWave
                     // Thick-blob macro cavity & bevel-glint guard (leaves specks <= 115 px, clean smooth bright bokeh & thin hairs untouched)
-                    if finalType != .hairOrLint && e.area >= 120 {
+                    if macroOK && finalType != .hairOrLint && e.area >= 120 {
                         let mw = shapeGeom?.meanWidth
                             ?? Float(e.area) / max(1.0, Float(max(e.clampedBounds.width, e.clampedBounds.height)))
                         let hasMacroContext = (finalType == .darkDust && (aneProtMean >= 0.08 || meanEdgeBand16 >= 0.16 || meanEdge >= 0.16 || mw >= 5.5))
                             || (finalType != .darkDust && (aneProtMean >= 0.24 || meanEdgeBand16 >= 0.30 || meanEdge >= 0.24))
                         if mw >= 4.8 && hasMacroContext {
                             if e.area >= 220 {
-                                guard aneCore >= 0.92 && aneProtMean < 0.08 && meanEdgeBand16 < 0.16 && meanEdge < 0.16 else { continue }
+                                macroOK = (aneCore >= 0.92 && aneProtMean < 0.08 && meanEdgeBand16 < 0.16 && meanEdge < 0.16)
                             } else if finalType == .darkDust && e.aspectRatio < 2.2 && mw >= 5.5 && aneCore < 0.95 {
-                                continue
+                                macroOK = false
                             } else {
-                                guard aneCore >= 0.88 && aneProtMean < 0.12 && meanEdgeBand16 < 0.20 && meanEdge < 0.20 else { continue }
+                                macroOK = (aneCore >= 0.88 && aneProtMean < 0.12 && meanEdgeBand16 < 0.20 && meanEdge < 0.20)
                             }
                         }
                     }
                     // Structural geometry vetoes for dense ANE fusion (keeps compact specks & thin hairs intact)
-                    if finalType != .brightDust
+                    if macroOK
+                        && finalType != .brightDust
                         && e.area >= 140
                         && e.aspectRatio < 2.2
                         && (aneProtMean >= 0.18 || (meanEdgeBand16 >= 0.35 && e.meanZ < 4.5))
                     {
-                        continue
+                        macroOK = false
                     }
-                    if e.area >= 280 {
+                    if macroOK && e.area >= 280 {
                         let geomB = shapeGeom ?? measureShapeGeometry(mask: item.localMask, area: item.area)
                         let isThinCurvilinearHair = (finalType == .hairOrLint && e.aspectRatio >= 3.0 && geomB.meanWidth < 6.8 && geomB.circularity < 0.28)
                         let protGate: Float = (finalType == .brightDust) ? 0.24 : 0.16
@@ -3063,10 +3109,10 @@ public enum DefectDetector: Sendable {
                             && geomB.meanWidth >= 4.8
                             && (aneProtMean >= protGate || meanEdgeBand16 >= 0.35 || meanEdge >= 0.25)
                         {
-                            continue
+                            macroOK = false
                         }
                     }
-                    if e.area >= 500
+                    if macroOK && e.area >= 500
                         && max(e.clampedBounds.width, e.clampedBounds.height) >= 120
                     {
                         let geomC = shapeGeom ?? measureShapeGeometry(mask: item.localMask, area: item.area)
@@ -3074,83 +3120,65 @@ public enum DefectDetector: Sendable {
                         if (!isThinCurvilinearHair && geomC.meanWidth >= 4.8 && (aneProtMean >= 0.12 || meanEdgeBand16 >= 0.28))
                             || (e.area >= 800 && aneProtMean >= 0.30)
                         {
-                            continue
+                            macroOK = false
                         }
                     }
                     // Universal macro bevel / casing-seam invariant: non-smudge blobs >= 550 px with thick bounding-diagonal span >= 6.8 px
                     // are molded seams, corner highlights, or wall rims (real specks < 550 px; thin hairs <= 4.9 px even when curved).
-                    if e.area >= 550 && finalType != .smudge {
+                    if macroOK && e.area >= 550 && finalType != .smudge {
                         let diagSpan = max(1.0, hypot(Float(e.clampedBounds.width), Float(e.clampedBounds.height)))
                         let thickApprox = Float(e.area) / diagSpan
                         if thickApprox >= 6.8 {
-                            continue
+                            macroOK = false
                         }
                     }
-                    if e.passesClassicalGuards
-                        && aneProtMean < 0.28
-                        && meanEdgeBand16 < 0.25
-                        && meanText < 0.15
-                        && (meanBgNoise < 0.005 || (e.meanZ >= 5.0 && e.meanRawContrast >= 0.12 && meanBgNoise < 0.04))
-                    {
-                        finalConf = max(aneConf, physConf)
-                    } else {
-                        finalConf = aneConf
+
+                    if macroOK {
+                        passesPath1Guards = true
+                        allowPhysBoost = e.passesClassicalGuards
+                            && aneProtMean < 0.28
+                            && meanEdgeBand16 < 0.25
+                            && meanText < 0.15
+                            && (meanBgNoise < 0.005 || (e.meanZ >= 5.0 && e.meanRawContrast >= 0.12 && meanBgNoise < 0.04))
                     }
-                } else {
-                    // Path 2: Strict zero-noise compact micro-pinpoints/hairs missed or masked on synthetic zero-noise tiles,
-                    // or zero-shield high-contrast ANE-corroborated specks on clean woven texture.
-                    let minPinpointArea = max(2, settings.minDefectArea)
-                    let isUltraCleanCompactSpeck = (e.defectType != .hairOrLint)
-                        && (e.area >= minPinpointArea && e.area <= 64)
-                        && (e.aspectRatio < 2.0)
-                        && (meanBgNoise < 0.002)
-                        && (meanEdge < 0.12 && meanEdgeBand16 < 0.25 && meanText < 0.12 && e.meanTexture < 0.20)
-                        && (e.meanZ >= 5.5 && e.meanRawContrast >= 0.12)
-                        && (meanBilateralSym >= 0.50 && e.passesClassicalGuards)
-
-                    let crossTexFrac2 = item.sumCrossTexture / fArea
-                    let isUltraCleanHairCandidate = (e.defectType == .hairOrLint)
-                        && (meanBgNoise < 0.002)
-                        && (meanEdge < 0.20 && meanText < 0.12)
-                        && (e.meanZ >= 5.5 && e.meanRawContrast >= 0.14)
-                        && (e.meanTexture < 0.25 || (crossTexFrac2 >= 0.25 && e.texAlignDot < 0.88))
-                        && e.passesClassicalGuards
-
-                    let isZeroShieldTexturedSpeck = (e.defectType != .hairOrLint)
-                        && (e.area >= minPinpointArea && e.area <= 96)
-                        && (e.aspectRatio < 1.85)
-                        && (meanBgNoise < 0.045)
-                        && (meanEdge < 0.05 && meanEdgeBand16 < 0.12 && meanText < 0.05 && e.meanTexture < 0.05)
-                        && (e.meanZ >= 5.0 && e.meanRawContrast >= 0.12)
-                        && (aneDefMax >= 0.36 && aneProtMean < 0.35)
-                        && e.passesClassicalGuards
-
-                    guard isUltraCleanCompactSpeck || isZeroShieldTexturedSpeck || isUltraCleanHairCandidate else { continue }
-                    finalConf = physConf
                 }
 
-                // Preserve un-capped confidence on isConfidentANE (>= 0.058); cap only ultra-faint (< 0.058)
-                // specks at 0.83 (above all default profile thresholds 0.75..0.81, below strict >= 0.85).
-                let calibratedConf: Float
-                if isConfidentANE {
-                    calibratedConf = (finalType != .hairOrLint && e.meanRawContrast < 0.058)
-                        ? min(finalConf, 0.83)
-                        : finalConf
-                } else {
-                    let lowContrastCap: Float = min(0.83, 0.67 + 0.26 * sens)
-                    calibratedConf = (finalType != .hairOrLint && e.meanRawContrast < 0.06)
-                        ? min(finalConf, lowContrastCap)
-                        : finalConf
-                }
+                // Path 2: Strict zero-noise compact micro-pinpoints/hairs missed or masked on synthetic zero-noise tiles,
+                // or zero-shield high-contrast ANE-corroborated specks on clean woven texture.
+                let minPinpointArea = max(2, settings.minDefectArea)
+                let isUltraCleanCompactSpeck = (e.defectType != .hairOrLint)
+                    && (e.area >= minPinpointArea && e.area <= 64)
+                    && (e.aspectRatio < 2.0)
+                    && (meanBgNoise < 0.002)
+                    && (meanEdge < 0.12 && meanEdgeBand16 < 0.25 && meanText < 0.12 && e.meanTexture < 0.20)
+                    && (e.meanZ >= 5.5 && e.meanRawContrast >= 0.12)
+                    && (meanBilateralSym >= 0.50 && e.passesClassicalGuards)
 
-                guard calibratedConf >= 0.46 else { continue }
-                let tier: ConfidenceTier = calibratedConf >= settings.confidenceAutoThreshold ? .confirmed : .uncertain
+                let crossTexFrac2 = item.sumCrossTexture / fArea
+                let isUltraCleanHairCandidate = (e.defectType == .hairOrLint)
+                    && (meanBgNoise < 0.002)
+                    && (meanEdge < 0.20 && meanText < 0.12)
+                    && (e.meanZ >= 5.5 && e.meanRawContrast >= 0.14)
+                    && (e.meanTexture < 0.25 || (crossTexFrac2 >= 0.25 && e.texAlignDot < 0.88))
+                    && e.passesClassicalGuards
+
+                let isZeroShieldTexturedSpeck = (e.defectType != .hairOrLint)
+                    && (e.area >= minPinpointArea && e.area <= 96)
+                    && (e.aspectRatio < 1.85)
+                    && (meanBgNoise < 0.045)
+                    && (meanEdge < 0.05 && meanEdgeBand16 < 0.12 && meanText < 0.05 && e.meanTexture < 0.05)
+                    && (e.meanZ >= 5.0 && e.meanRawContrast >= 0.12)
+                    && (aneDefMax >= 0.36 && aneProtMean < 0.35)
+                    && e.passesClassicalGuards
+
+                let passesPath2 = isUltraCleanCompactSpeck || isZeroShieldTexturedSpeck || isUltraCleanHairCandidate
+                guard passesPath1Guards || passesPath2 else { continue }
+
                 let semClass = DustPatchClassifier.semanticClass(from: finalType)
-
-                out.append(DefectCandidate(
+                let baseCand = DefectCandidate(
                     type: finalType,
-                    confidence: calibratedConf,
-                    tier: tier,
+                    confidence: 0.5,
+                    tier: .uncertain,
                     bounds: e.clampedBounds,
                     area: e.area,
                     aspectRatio: e.aspectRatio,
@@ -3161,16 +3189,36 @@ public enum DefectDetector: Sendable {
                     semanticClass: semClass,
                     classifierScore: aneDefMax > 0.01 ? aneCore : nil,
                     chromaContrast: e.meanChromaContrast
+                )
+                let fv = CalibrationFeatureVector(
+                    aneCore: aneCore,
+                    aneProtMean: aneProtMean,
+                    area: e.area,
+                    aspectRatio: e.aspectRatio,
+                    meanRawContrast: e.meanRawContrast,
+                    meanChromaContrast: e.meanChromaContrast,
+                    meanTexture: e.meanTexture,
+                    meanEdgeBand16: meanEdgeBand16,
+                    defectType: finalType
+                )
+                cachedPool.append(CachedDetectionCandidate(
+                    baseCandidate: baseCand,
+                    featureVector: fv,
+                    isHybridANE: true,
+                    isConfidentANEPath: passesPath1Guards,
+                    aneCore: aneCore,
+                    aneProtMean: aneProtMean,
+                    meanText: meanText,
+                    meanRawContrast: e.meanRawContrast,
+                    basePhysConf: basePhysConf,
+                    allowPhysBoost: allowPhysBoost,
+                    usesClassicalFallback: passesPath2,
+                    baseConfidence: 0.0
                 ))
             }
-            out.sort { lhs, rhs in
-                if abs(lhs.confidence - rhs.confidence) > 1e-4 {
-                    return lhs.confidence > rhs.confidence
-                }
-                if lhs.bounds.y != rhs.bounds.y { return lhs.bounds.y < rhs.bounds.y }
-                return lhs.bounds.x < rhs.bounds.x
-            }
-            return out
+
+            let evaluated = sortCandidates(cachedPool.compactMap { evaluateCachedCandidate($0, settings: settings) })
+            return (evaluated, cachedPool)
         }
 
         let useCoreML = settings.useANECascade && DustPatchClassifier.isCoreMLAvailable()
@@ -3237,20 +3285,19 @@ public enum DefectDetector: Sendable {
                     guard pred.isDefect else { continue }
                     let entry = aneItems[start + offset]
                     let finalType = pred.mappedDefectType ?? entry.eval.defectType
-                    let minConfFloor: Float = 0.48
+                    let minConfFloor: Float = 0.46
                     guard pred.confidence >= minConfFloor else { continue }
 
-                    let tier: ConfidenceTier = pred.confidence >= settings.confidenceAutoThreshold ? .confirmed : .uncertain
                     let rec = recommendedAlgorithm(
                         for: finalType,
                         area: entry.eval.area,
                         meanTexture: entry.eval.meanTexture,
                         settings: settings
                     )
-                    out.append(DefectCandidate(
+                    let baseCand = DefectCandidate(
                         type: finalType,
                         confidence: pred.confidence,
-                        tier: tier,
+                        tier: .uncertain,
                         bounds: entry.eval.clampedBounds,
                         area: entry.eval.area,
                         aspectRatio: entry.eval.aspectRatio,
@@ -3261,6 +3308,32 @@ public enum DefectDetector: Sendable {
                         semanticClass: pred.semanticClass,
                         classifierScore: pred.usedCoreML ? pred.confidence : nil,
                         chromaContrast: entry.eval.meanChromaContrast
+                    )
+                    let fArea = Float(max(1, entry.eval.area))
+                    let fv = CalibrationFeatureVector(
+                        aneCore: pred.confidence,
+                        aneProtMean: 0.0,
+                        area: entry.eval.area,
+                        aspectRatio: entry.eval.aspectRatio,
+                        meanRawContrast: entry.eval.meanRawContrast,
+                        meanChromaContrast: entry.eval.meanChromaContrast,
+                        meanTexture: entry.eval.meanTexture,
+                        meanEdgeBand16: entry.item.sumEdgeBand16 / fArea,
+                        defectType: finalType
+                    )
+                    cachedPool.append(CachedDetectionCandidate(
+                        baseCandidate: baseCand,
+                        featureVector: fv,
+                        isHybridANE: false,
+                        isConfidentANEPath: false,
+                        aneCore: pred.confidence,
+                        aneProtMean: 0.0,
+                        meanText: entry.item.sumText / fArea,
+                        meanRawContrast: entry.eval.meanRawContrast,
+                        basePhysConf: entry.eval.stage1Confidence,
+                        allowPhysBoost: false,
+                        usesClassicalFallback: true,
+                        baseConfidence: pred.confidence
                     ))
                 }
                 start = end
@@ -3295,11 +3368,10 @@ public enum DefectDetector: Sendable {
                     semClass = DustPatchClassifier.semanticClass(from: entry.eval.defectType)
                 }
 
-                let tier: ConfidenceTier = finalConf >= settings.confidenceAutoThreshold ? .confirmed : .uncertain
-                out.append(DefectCandidate(
+                let baseCand = DefectCandidate(
                     type: entry.eval.defectType,
                     confidence: finalConf,
-                    tier: tier,
+                    tier: .uncertain,
                     bounds: entry.eval.clampedBounds,
                     area: entry.eval.area,
                     aspectRatio: entry.eval.aspectRatio,
@@ -3310,11 +3382,132 @@ public enum DefectDetector: Sendable {
                     semanticClass: semClass,
                     classifierScore: nil,
                     chromaContrast: entry.eval.meanChromaContrast
+                )
+                let fArea = Float(max(1, entry.eval.area))
+                let fv = CalibrationFeatureVector(
+                    aneCore: finalConf,
+                    aneProtMean: 0.0,
+                    area: entry.eval.area,
+                    aspectRatio: entry.eval.aspectRatio,
+                    meanRawContrast: entry.eval.meanRawContrast,
+                    meanChromaContrast: entry.eval.meanChromaContrast,
+                    meanTexture: entry.eval.meanTexture,
+                    meanEdgeBand16: entry.item.sumEdgeBand16 / fArea,
+                    defectType: entry.eval.defectType
+                )
+                cachedPool.append(CachedDetectionCandidate(
+                    baseCandidate: baseCand,
+                    featureVector: fv,
+                    isHybridANE: false,
+                    isConfidentANEPath: false,
+                    aneCore: finalConf,
+                    aneProtMean: 0.0,
+                    meanText: entry.item.sumText / fArea,
+                    meanRawContrast: entry.eval.meanRawContrast,
+                    basePhysConf: entry.eval.stage1Confidence,
+                    allowPhysBoost: false,
+                    usesClassicalFallback: true,
+                    baseConfidence: finalConf
                 ))
             }
         }
 
-        // Deterministic sort: highest confidence first, then top-left spatial order
+        let evaluated = sortCandidates(cachedPool.compactMap { evaluateCachedCandidate($0, settings: settings) })
+        return (evaluated, cachedPool)
+    }
+
+    public static func evaluateCachedCandidate(
+        _ cached: CachedDetectionCandidate,
+        settings: RetouchSettings
+    ) -> DefectCandidate? {
+        var cand = cached.baseCandidate
+        guard cand.area >= settings.minDefectArea && cand.area <= settings.maxDefectArea else { return nil }
+        if !settings.dustLightDetection && cand.type == .brightDust { return nil }
+        if !settings.dustDarkDetection && cand.type == .darkDust { return nil }
+
+        let baseCalibratedConf: Float
+        if cached.isHybridANE {
+            let sens = min(max(settings.sensitivity, 0.0), 1.0)
+            let anePromoteGate: Float = max(0.34, min(0.50, 0.48 - 0.14 * sens))
+            let aneProtCompGate: Float = max(0.46, 0.58 - 0.08 * settings.textProtectionStrength)
+            let sensShift: Float = (sens - 0.60) * 0.16
+            let sensPhysShift: Float = (sens - 0.60) * 0.10
+
+            if cached.meanText >= 0.35 && (cached.aneCore < anePromoteGate || cached.aneProtMean >= 0.25) {
+                return nil
+            }
+
+            let adjCore = cached.aneCore + sensShift
+            let rawAneConf: Float
+            if adjCore >= 0.49 {
+                let t = min(1.0, (adjCore - 0.49) / 0.38)
+                rawAneConf = min(0.99, 0.78 + t * 0.20)
+            } else {
+                let minFloor: Float = 0.32
+                let denom = max(0.05, 0.49 - minFloor)
+                let t = max(0.0, (adjCore - minFloor) / denom)
+                rawAneConf = 0.46 + t * 0.31
+            }
+            let aneConf = max(0.0, rawAneConf - (cached.meanText >= 0.22 && cached.aneProtMean >= 0.20 ? 0.35 * (cached.meanText - 0.15) : 0.0))
+            let physConf = min(max(cached.basePhysConf + sensPhysShift, 0.0), 0.99)
+
+            let isConfidentANE = cached.isConfidentANEPath
+                && (cached.aneCore >= anePromoteGate)
+                && (cached.aneProtMean < aneProtCompGate)
+            guard isConfidentANE || cached.usesClassicalFallback else { return nil }
+
+            let finalConf: Float
+            if isConfidentANE {
+                finalConf = cached.allowPhysBoost ? max(aneConf, physConf) : aneConf
+                baseCalibratedConf = (cand.type != .hairOrLint && cached.meanRawContrast < 0.058)
+                    ? min(finalConf, 0.83)
+                    : finalConf
+            } else {
+                finalConf = physConf
+                let lowContrastCap: Float = min(0.83, 0.67 + 0.26 * sens)
+                baseCalibratedConf = (cand.type != .hairOrLint && cached.meanRawContrast < 0.06)
+                    ? min(finalConf, lowContrastCap)
+                    : finalConf
+            }
+        } else {
+            baseCalibratedConf = cached.baseConfidence
+        }
+
+        let calDelta = settings.sessionCalibration?.confidenceDelta(for: cached.featureVector) ?? 0.0
+        let adaptedConf = min(max(baseCalibratedConf + calDelta, 0.0), 0.99)
+        let uncertainFloor = max(0.46, min(0.64, settings.confidenceAutoThreshold - 0.22))
+        guard adaptedConf >= uncertainFloor else { return nil }
+
+        cand.confidence = adaptedConf
+        cand.tier = adaptedConf >= settings.confidenceAutoThreshold ? .confirmed : .uncertain
+        return cand
+    }
+
+    public static func rethresholdFromCache(
+        cachedCandidates: [CachedDetectionCandidate],
+        width: Int,
+        height: Int,
+        settings: RetouchSettings,
+        probabilityCache: QuantizedProbabilityCache? = nil,
+        diagnostics: DetectionDiagnostics? = nil
+    ) -> DetectionResult {
+        let reevaluated = sortCandidates(
+            cachedCandidates.compactMap { evaluateCachedCandidate($0, settings: settings) }
+        )
+        return buildResult(
+            width: width,
+            height: height,
+            candidates: reevaluated,
+            protectionMaps: nil,
+            defocusMap: nil,
+            diagnostics: diagnostics,
+            probabilityCache: probabilityCache,
+            cachedCandidates: cachedCandidates
+        )
+    }
+
+    private static func sortCandidates(_ input: [DefectCandidate]) -> [DefectCandidate] {
+        var out = input
         out.sort { lhs, rhs in
             if abs(lhs.confidence - rhs.confidence) > 1e-4 {
                 return lhs.confidence > rhs.confidence
@@ -3499,8 +3692,43 @@ public enum DefectDetector: Sendable {
         return max(1, count)
     }
 
+    private static func refineCachedCandidates(
+        _ pool: [CachedDetectionCandidate],
+        activeCandidatesForMask: [DefectCandidate],
+        buffer: ImageBuffer16,
+        tileMaps: ProtectionMapSet?,
+        settings: RetouchSettings,
+        zones: [RetouchZone]
+    ) throws -> [CachedDetectionCandidate] {
+        guard !pool.isEmpty else { return [] }
+        let refinedCands = try refineCandidatesWithHaloRefiner(
+            pool.map(\.baseCandidate),
+            activeMaskOverride: activeCandidatesForMask,
+            buffer: buffer,
+            tileMaps: tileMaps,
+            settings: settings
+        )
+        let hasConstraints = !zones.isEmpty && (settings.useZoneMasking || zones.contains { $0.enabled && $0.kind == .protect })
+        var out: [CachedDetectionCandidate] = []
+        out.reserveCapacity(pool.count)
+
+        for i in 0..<pool.count {
+            var item = pool[i]
+            var cand = refinedCands[i]
+            if hasConstraints {
+                let clippedList = clipCandidatesToZones([cand], zones: zones, useZoneMasking: settings.useZoneMasking)
+                guard let kept = clippedList.first else { continue }
+                cand = kept
+            }
+            item.baseCandidate = cand
+            out.append(item)
+        }
+        return out
+    }
+
     private static func refineCandidatesWithHaloRefiner(
         _ candidates: [DefectCandidate],
+        activeMaskOverride: [DefectCandidate]? = nil,
         buffer: ImageBuffer16,
         tileMaps: ProtectionMapSet?,
         settings: RetouchSettings
@@ -3512,7 +3740,7 @@ public enum DefectDetector: Sendable {
         let w = buffer.width
         let h = buffer.height
         var allMask = BitMask(width: w, height: h)
-        for c in candidates where c.isEnabled {
+        for c in (activeMaskOverride ?? candidates) where c.isEnabled {
             allMask.union(c.localMask, offsetX: c.bounds.x, offsetY: c.bounds.y)
         }
 
@@ -3747,7 +3975,9 @@ public enum DefectDetector: Sendable {
         candidates: [DefectCandidate],
         protectionMaps: ProtectionMapSet?,
         defocusMap: DefocusMapResult? = nil,
-        diagnostics: DetectionDiagnostics? = nil
+        diagnostics: DetectionDiagnostics? = nil,
+        probabilityCache: QuantizedProbabilityCache? = nil,
+        cachedCandidates: [CachedDetectionCandidate] = []
     ) -> DetectionResult {
         var confirmed = BitMask(width: width, height: height)
         var uncertain = BitMask(width: width, height: height)
@@ -3769,7 +3999,9 @@ public enum DefectDetector: Sendable {
             uncertainMask: uncertain,
             protectionMaps: protectionMaps,
             defocusMap: defocusMap,
-            diagnostics: diagnostics
+            diagnostics: diagnostics,
+            probabilityCache: probabilityCache,
+            cachedCandidates: cachedCandidates
         )
     }
 }

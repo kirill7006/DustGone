@@ -95,6 +95,14 @@ public actor RetouchSession {
     public private(set) var sampleDustSensitivityBoost: Float = 0.0
     private var recordedManualActions: [EditHistoryRecord] = []
 
+    private var lastProbabilityCache: QuantizedProbabilityCache?
+    private var cachedCandidatesPool: [CachedDetectionCandidate] = []
+    private var cachedFeatureByCandidateID: [UUID: CalibrationFeatureVector] = [:]
+    private var cachedDetectionDiagnostics: DetectionDiagnostics?
+    private var hasCachedDetection: Bool = false
+    private var calibrationPositives: [CalibrationFeatureVector] = []
+    private var calibrationNegatives: [CalibrationFeatureVector] = []
+
     private var sessionUndoStack: [SessionUndoAction] = []
     private var sessionRedoStack: [SessionUndoAction] = []
     private let maxUndoEntries: Int
@@ -427,12 +435,21 @@ public actor RetouchSession {
 
     private func recordZoneChange(label: String, before: [RetouchZone]) {
         guard before != zones else { return }
+        invalidateDetectionCache()
         sessionRedoStack.removeAll(keepingCapacity: false)
         sessionUndoStack.append(.zoneChange(label: label, before: before, after: zones))
         if sessionUndoStack.count > maxUndoEntries {
             sessionUndoStack.removeFirst(sessionUndoStack.count - maxUndoEntries)
         }
         bumpRevision()
+    }
+
+    private func invalidateDetectionCache() {
+        lastProbabilityCache = nil
+        cachedCandidatesPool.removeAll(keepingCapacity: false)
+        cachedFeatureByCandidateID.removeAll(keepingCapacity: false)
+        cachedDetectionDiagnostics = nil
+        hasCachedDetection = false
     }
 
     private func recordPixelCommand(_ cmd: EditCommand) {
@@ -482,11 +499,113 @@ public actor RetouchSession {
 
         self.lastDetectionResult = result
         self.candidates = filteredCandidates
+        self.lastProbabilityCache = result.probabilityCache
+        self.cachedCandidatesPool = result.cachedCandidates
+        self.cachedDetectionDiagnostics = result.diagnostics
+        self.hasCachedDetection = true
+        self.cachedFeatureByCandidateID = Dictionary(
+            result.cachedCandidates.map { ($0.baseCandidate.id, $0.featureVector) },
+            uniquingKeysWith: { first, _ in first }
+        )
         applyModeDefaultsToCandidates()
         if cachedDisplayPreview == nil && workingBuffer.width > 0 && workingBuffer.height > 0 {
             rebuildDisplayPreview(maxDimension: 1600)
         }
         return result
+    }
+
+    public var hasProbabilityCache: Bool {
+        hasCachedDetection || lastProbabilityCache != nil
+    }
+
+    public var probabilityCacheByteCount: Int {
+        lastProbabilityCache?.byteCount ?? 0
+    }
+
+    public var calibrationSampleCounts: (positives: Int, negatives: Int) {
+        (calibrationPositives.count, calibrationNegatives.count)
+    }
+
+    /// Re-thresholds cached detections (`< 50 ms`) without re-running ANE or protection maps.
+    @discardableResult
+    public func rethresholdFromCache(settings overrideSettings: RetouchSettings? = nil) -> DetectionResult? {
+        if let overrideSettings {
+            self.settings = overrideSettings
+        }
+        guard hasCachedDetection else { return nil }
+        let result = DefectDetector.rethresholdFromCache(
+            cachedCandidates: cachedCandidatesPool,
+            width: workingBuffer.width,
+            height: workingBuffer.height,
+            settings: self.settings,
+            probabilityCache: lastProbabilityCache,
+            diagnostics: cachedDetectionDiagnostics
+        )
+        let filtered = filterCandidatesByZones(
+            result.candidates,
+            zones: zones,
+            useZoneMasking: self.settings.useZoneMasking
+        )
+        self.lastDetectionResult = result
+        self.candidates = filtered
+        self.cachedFeatureByCandidateID = Dictionary(
+            cachedCandidatesPool.map { ($0.baseCandidate.id, $0.featureVector) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        applyModeDefaultsToCandidates()
+        return result
+    }
+
+    @discardableResult
+    public func fitSessionCalibration() -> SessionCalibrationWeights? {
+        guard let weights = SessionCalibrationAdapter.fit(
+            positiveSamples: calibrationPositives,
+            negativeSamples: calibrationNegatives
+        ) else {
+            return nil
+        }
+        settings.sessionCalibration = weights
+        return weights
+    }
+
+    public func clearSessionCalibration() {
+        settings.sessionCalibration = nil
+        calibrationPositives.removeAll(keepingCapacity: false)
+        calibrationNegatives.removeAll(keepingCapacity: false)
+    }
+
+    private func recordCalibrationSample(positive: Bool, feature: CalibrationFeatureVector) {
+        if positive {
+            calibrationPositives.append(feature)
+            if calibrationPositives.count > 256 {
+                calibrationPositives.removeFirst(calibrationPositives.count - 256)
+            }
+        } else {
+            calibrationNegatives.append(feature)
+            if calibrationNegatives.count > 256 {
+                calibrationNegatives.removeFirst(calibrationNegatives.count - 256)
+            }
+        }
+    }
+
+    private func featureVectorForManualRegion(bounds: PixelRect, mask: BitMask, defectType: DefectType) -> CalibrationFeatureVector {
+        let area = max(1, mask.setPixelCount)
+        let bw = max(1, bounds.width)
+        let bh = max(1, bounds.height)
+        let aspect = Float(max(bw, bh)) / Float(min(bw, bh))
+        let probs = lastProbabilityCache?.meanProbabilities(in: bounds, mask: mask) ?? (bright: 0, dark: 0, hair: 0, protect: 0)
+        let aneCore = max(probs.bright, max(probs.dark, probs.hair))
+        return CalibrationFeatureVector(
+            aneCore: aneCore,
+            aneProtMean: probs.protect,
+            area: area,
+            aspectRatio: aspect,
+            meanRawContrast: 0.14,
+            meanChromaContrast: 0.02,
+            meanTexture: 0.10,
+            meanEdgeBand16: 0.05,
+            defectType: defectType
+        )
     }
 
     private func filterCandidatesByZones(
@@ -540,10 +659,16 @@ public actor RetouchSession {
 
     public func approveCandidate(id candidateID: UUID) {
         setCandidateEnabled(id: candidateID, enabled: true)
+        if let fv = cachedFeatureByCandidateID[candidateID] {
+            recordCalibrationSample(positive: true, feature: fv)
+        }
     }
 
     public func rejectCandidate(id candidateID: UUID) {
         setCandidateEnabled(id: candidateID, enabled: false)
+        if let fv = cachedFeatureByCandidateID[candidateID] {
+            recordCalibrationSample(positive: false, feature: fv)
+        }
     }
 
     public func setCandidateEnabled(id candidateID: UUID, enabled: Bool) {
@@ -556,12 +681,20 @@ public actor RetouchSession {
     public func setCandidateEnabledAndRestore(
         id candidateID: UUID,
         enabled: Bool,
-        options: RestorationOptions = RestorationOptions()
+        options: RestorationOptions = RestorationOptions(),
+        recordFeedback: Bool = true
     ) async throws -> PixelRect {
         try Task.checkCancellation()
         guard let idx = candidates.firstIndex(where: { $0.id == candidateID }) else { return .zero }
         if candidates[idx].isEnabled == enabled {
             return .zero
+        }
+        if recordFeedback, let fv = cachedFeatureByCandidateID[candidateID] {
+            if enabled && candidates[idx].tier == .uncertain {
+                recordCalibrationSample(positive: true, feature: fv)
+            } else if !enabled {
+                recordCalibrationSample(positive: false, feature: fv)
+            }
         }
         return try await applyCandidateEnabledDelta(indices: [idx], enabled: enabled, options: options)
     }
@@ -570,7 +703,8 @@ public actor RetouchSession {
     public func setUncertainCandidatesEnabledAndRestore(
         ids: [UUID]? = nil,
         enabled: Bool,
-        options: RestorationOptions = RestorationOptions()
+        options: RestorationOptions = RestorationOptions(),
+        recordFeedback: Bool = true
     ) async throws -> PixelRect {
         try Task.checkCancellation()
         let filterSet = ids.map(Set.init)
@@ -583,6 +717,13 @@ public actor RetouchSession {
             return true
         }
         guard !targetIndices.isEmpty else { return .zero }
+        if recordFeedback {
+            for i in targetIndices {
+                if let fv = cachedFeatureByCandidateID[candidates[i].id] {
+                    recordCalibrationSample(positive: enabled, feature: fv)
+                }
+            }
+        }
         return try await applyCandidateEnabledDelta(indices: targetIndices, enabled: enabled, options: options)
     }
 
@@ -802,7 +943,8 @@ public actor RetouchSession {
         radius: Float = 6.0,
         algorithm: RestorationAlgorithm? = nil,
         options: RestorationOptions = RestorationOptions(),
-        restoreImmediately: Bool = true
+        restoreImmediately: Bool = true,
+        recordFeedback: Bool = true
     ) async throws -> PixelRect {
         try Task.checkCancellation()
         guard !points.isEmpty else { return .zero }
@@ -855,6 +997,12 @@ public actor RetouchSession {
             algorithm: algorithm ?? .adaptive,
             options: options
         )
+        if recordFeedback {
+            recordCalibrationSample(
+                positive: true,
+                feature: featureVectorForManualRegion(bounds: dirtyRect, mask: localStrokeMask, defectType: defectType)
+            )
+        }
         recordedManualActions.append(EditHistoryRecord(
             kind: .brush,
             xPoints: points.map(\.x),
@@ -953,7 +1101,8 @@ public actor RetouchSession {
         at center: MaskPoint,
         searchRadius: Float = 24.0,
         algorithm: RestorationAlgorithm? = nil,
-        options: RestorationOptions = RestorationOptions()
+        options: RestorationOptions = RestorationOptions(),
+        recordFeedback: Bool = true
     ) async throws -> PixelRect {
         try Task.checkCancellation()
         let spot = MaskProcessor.spotHealMask(
@@ -973,6 +1122,12 @@ public actor RetouchSession {
             algorithm: algorithm ?? .adaptive,
             options: options
         )
+        if recordFeedback {
+            recordCalibrationSample(
+                positive: true,
+                feature: featureVectorForManualRegion(bounds: spot.rect, mask: spot.localMask, defectType: spot.defectType)
+            )
+        }
         recordedManualActions.append(EditHistoryRecord(
             kind: .spotHeal,
             xPoints: [center.x],
@@ -992,7 +1147,8 @@ public actor RetouchSession {
         brushWidth: Float = 2.5,
         snapRadius: Float = 6.0,
         algorithm: RestorationAlgorithm? = nil,
-        options: RestorationOptions = RestorationOptions()
+        options: RestorationOptions = RestorationOptions(),
+        recordFeedback: Bool = true
     ) async throws -> PixelRect {
         try Task.checkCancellation()
         let trace = MaskProcessor.hairTraceMask(
@@ -1012,6 +1168,12 @@ public actor RetouchSession {
             algorithm: algorithm ?? .directional,
             options: options
         )
+        if recordFeedback {
+            recordCalibrationSample(
+                positive: true,
+                feature: featureVectorForManualRegion(bounds: trace.rect, mask: trace.localMask, defectType: .hairOrLint)
+            )
+        }
         recordedManualActions.append(EditHistoryRecord(
             kind: .hairTrace,
             xPoints: guidePoints.map(\.x),
@@ -1298,6 +1460,7 @@ public actor RetouchSession {
         sessionRedoStack.removeAll(keepingCapacity: false)
         if clearZones {
             zones.removeAll()
+            invalidateDetectionCache()
         }
         lastRestorationResult = nil
         rebuildDisplayPreview(maxDimension: cachedDisplayPreview?.maxDim ?? 1600)

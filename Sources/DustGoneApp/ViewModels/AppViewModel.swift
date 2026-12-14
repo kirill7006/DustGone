@@ -443,6 +443,7 @@ public final class AppViewModel {
     public var batchActiveWorkers: Int = 0
     public var batchETASeconds: Double?
     public var batchSummary: BatchSummary?
+    public private(set) var calibrationSampleCount: (positives: Int, negatives: Int) = (0, 0)
 
     // MARK: - Internal Coordination
     private let previewCache = PreviewCache<PreviewCacheKey>()
@@ -459,6 +460,7 @@ public final class AppViewModel {
     private var manualCandidateOverrides: [UUID: Bool] = [:]
     private var recordedManualActions: [RecordedManualAction] = []
     private var cachedNeedsRedetect: Bool = false
+    private var cachedFastRethreshold: Bool = false
 
     private static let recipesDefaultsKey = "DustGone.SavedExportRecipes.v1"
     private static let activeRecipeIDDefaultsKey = "DustGone.ActiveExportRecipeID.v1"
@@ -943,6 +945,7 @@ public final class AppViewModel {
         itemID: UUID,
         generation: UInt64,
         redetect: Bool,
+        fastRethreshold: Bool = false,
         isInitialOpen: Bool = false
     ) async throws {
         try Task.checkCancellation()
@@ -972,6 +975,15 @@ public final class AppViewModel {
         if redetect {
             manualCandidateOverrides.removeAll()
             _ = try await session.detect(includeProtectionMaps: false)
+            try Task.checkCancellation()
+            guard sessionGeneration == generation else { return }
+        } else if fastRethreshold {
+            if await session.hasProbabilityCache {
+                _ = await session.rethresholdFromCache(settings: settings)
+            } else {
+                manualCandidateOverrides.removeAll()
+                _ = try await session.detect(includeProtectionMaps: false)
+            }
             try Task.checkCancellation()
             guard sessionGeneration == generation else { return }
         }
@@ -1031,7 +1043,8 @@ public final class AppViewModel {
                 points: points,
                 radius: radius,
                 algorithm: effectiveManualAlgorithm(),
-                options: opts
+                options: opts,
+                recordFeedback: false
             )
         case let .eraser(points, radius):
             _ = try await session.applyEraserStroke(
@@ -1044,7 +1057,8 @@ public final class AppViewModel {
                 at: center,
                 searchRadius: searchRadius,
                 algorithm: effectiveManualAlgorithm(),
-                options: opts
+                options: opts,
+                recordFeedback: false
             )
         case let .hairTrace(guidePoints, brushWidth):
             _ = try await session.applyHairTrace(
@@ -1052,7 +1066,8 @@ public final class AppViewModel {
                 brushWidth: brushWidth,
                 snapRadius: 6.0,
                 algorithm: .directional,
-                options: opts
+                options: opts,
+                recordFeedback: false
             )
         }
     }
@@ -1077,9 +1092,11 @@ public final class AppViewModel {
             let detResult = await session.lastDetectionResult
             let uMask = detResult?.uncertainMask
             let diag = detResult?.diagnostics
+            let calCounts = await session.calibrationSampleCounts
 
             guard sessionGeneration == generation else { return }
             self.previewResultCGImage = resPreview
+            self.calibrationSampleCount = calCounts
             if isSpotCheckEnabled {
                 self.previewSpotCheckResultCGImage = spotRes
                 self.previewSpotCheckOriginalCGImage = spotOrig
@@ -1142,30 +1159,62 @@ public final class AppViewModel {
         }
     }
 
+    public func setSensitivity(_ value: Float, immediate: Bool = false) {
+        let clamped = min(max(value, 0.10), 1.0)
+        guard abs(settings.sensitivity - clamped) > 0.001 else { return }
+        settings.sensitivity = clamped
+        scheduleSettingsReapply(redetect: false, fastRethreshold: true, immediate: immediate)
+    }
+
+    public func setConfidenceAutoThreshold(_ value: Float, immediate: Bool = false) {
+        let clamped = min(max(value, 0.40), 0.95)
+        guard abs(settings.confidenceAutoThreshold - clamped) > 0.001 else { return }
+        settings.confidenceAutoThreshold = clamped
+        scheduleSettingsReapply(redetect: false, fastRethreshold: true, immediate: immediate)
+    }
+
+    @MainActor
+    public func calibrateForSeries() {
+        guard let session else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            guard let weights = await session.fitSessionCalibration() else { return }
+            self.settings.sessionCalibration = weights
+            self.calibrationSampleCount = await session.calibrationSampleCounts
+            self.statusMessage = L("calibration.active_badge")
+            self.scheduleSettingsReapply(redetect: false, fastRethreshold: true, immediate: true)
+        }
+    }
+
+    @MainActor
+    public func resetSeriesCalibration() {
+        guard let session else { return }
+        settings.sessionCalibration = nil
+        Task { [weak self] in
+            guard let self else { return }
+            await session.clearSessionCalibration()
+            self.calibrationSampleCount = await session.calibrationSampleCounts
+            self.scheduleSettingsReapply(redetect: false, fastRethreshold: true, immediate: true)
+        }
+    }
+
     public func setDefectTypeFilter(
         brightDust: Bool? = nil,
         darkDust: Bool? = nil,
         hairs: Bool? = nil,
         smudges: Bool? = nil
     ) {
-        var needsRedetect = false
         if let brightDust {
             detectBrightDust = brightDust
-            if settings.dustLightDetection != brightDust {
-                settings.dustLightDetection = brightDust
-                needsRedetect = true
-            }
+            settings.dustLightDetection = brightDust
         }
         if let darkDust {
             detectDarkDust = darkDust
-            if settings.dustDarkDetection != darkDust {
-                settings.dustDarkDetection = darkDust
-                needsRedetect = true
-            }
+            settings.dustDarkDetection = darkDust
         }
         if let hairs { detectHairs = hairs }
         if let smudges { detectSmudges = smudges }
-        scheduleSettingsReapply(redetect: needsRedetect, immediate: true)
+        scheduleSettingsReapply(redetect: false, fastRethreshold: true, immediate: true)
     }
 
     public func setDetectorBackend(_ backend: DetectorBackend, immediate: Bool = true) {
@@ -1184,14 +1233,14 @@ public final class AppViewModel {
         detectBrightDust = enabled
         guard settings.dustLightDetection != enabled else { return }
         settings.dustLightDetection = enabled
-        scheduleSettingsReapply(redetect: true, immediate: immediate)
+        scheduleSettingsReapply(redetect: false, fastRethreshold: true, immediate: immediate)
     }
 
     public func setDustDarkDetection(_ enabled: Bool, immediate: Bool = true) {
         detectDarkDust = enabled
         guard settings.dustDarkDetection != enabled else { return }
         settings.dustDarkDetection = enabled
-        scheduleSettingsReapply(redetect: true, immediate: immediate)
+        scheduleSettingsReapply(redetect: false, fastRethreshold: true, immediate: immediate)
     }
 
     public func setTextProtectionStrength(_ value: Float, immediate: Bool = false) {
@@ -1269,14 +1318,21 @@ public final class AppViewModel {
         }
     }
 
-    private func scheduleSettingsReapply(redetect: Bool, immediate: Bool) {
+    private func scheduleSettingsReapply(
+        redetect: Bool,
+        fastRethreshold: Bool = false,
+        immediate: Bool
+    ) {
         cachedNeedsRedetect = cachedNeedsRedetect || redetect
+        cachedFastRethreshold = cachedFastRethreshold || fastRethreshold
         settingsDebounceTask?.cancel()
         guard let session, let itemID = activeItemID else { return }
 
         if immediate {
             let needsDetect = cachedNeedsRedetect
+            let needsFastRethreshold = !needsDetect && cachedFastRethreshold
             cachedNeedsRedetect = false
+            cachedFastRethreshold = false
             activeTask?.cancel()
             sessionGeneration &+= 1
             let gen = sessionGeneration
@@ -1295,7 +1351,8 @@ public final class AppViewModel {
                         on: session,
                         itemID: itemID,
                         generation: gen,
-                        redetect: needsDetect
+                        redetect: needsDetect,
+                        fastRethreshold: needsFastRethreshold
                     )
                 } catch is CancellationError {
                     if self.sessionGeneration == gen {
@@ -1314,7 +1371,9 @@ public final class AppViewModel {
             try? await Task.sleep(nanoseconds: 140_000_000)
             guard let self, !Task.isCancelled, self.session === session, self.activeItemID == itemID else { return }
             let needsDetect = self.cachedNeedsRedetect
+            let needsFastRethreshold = !needsDetect && self.cachedFastRethreshold
             self.cachedNeedsRedetect = false
+            self.cachedFastRethreshold = false
             self.activeTask?.cancel()
             self.sessionGeneration &+= 1
             let gen = self.sessionGeneration
@@ -1333,7 +1392,8 @@ public final class AppViewModel {
                         on: session,
                         itemID: itemID,
                         generation: gen,
-                        redetect: needsDetect
+                        redetect: needsDetect,
+                        fastRethreshold: needsFastRethreshold
                     )
                 } catch is CancellationError {
                     if self.sessionGeneration == gen {

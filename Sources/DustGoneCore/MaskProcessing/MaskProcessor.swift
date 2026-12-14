@@ -617,7 +617,12 @@ public enum MaskProcessor: Sendable {
             maxY = max(maxY, pt.y)
         }
 
-        let pad = Int(ceil(snapRadius + brushWidth)) + 10
+        let pad: Int
+        if guidePoints.count == 1 {
+            pad = Int(ceil(snapRadius + brushWidth)) + 140
+        } else {
+            pad = Int(ceil(snapRadius + brushWidth)) + 10
+        }
         let roiRect = PixelRect(
             x: Int(floor(minX)) - pad,
             y: Int(floor(minY)) - pad,
@@ -638,48 +643,194 @@ public enum MaskProcessor: Sendable {
             sensitivity: 0.75
         )
 
-        // Resample guide points every ~1.5 px and snap perpendicularly to the strongest ridge peak
         var snapped: [MaskPoint] = []
         let w = roiRect.width
         let h = roiRect.height
         let sRad = max(0.0, snapRadius)
 
-        for i in 0..<guidePoints.count {
-            let p0 = guidePoints[i]
-            let p1 = i + 1 < guidePoints.count ? guidePoints[i + 1] : p0
-            let dx = p1.x - p0.x
-            let dy = p1.y - p0.y
-            let dist = hypot(dx, dy)
-            let steps = max(1, Int(ceil(dist / 1.5)))
-            let nx = dist > 1e-4 ? -dy / dist : 0.0
-            let ny = dist > 1e-4 ? dx / dist : 1.0
-
-            for s in 0...steps {
-                let t = Float(s) / Float(steps)
-                let gx = p0.x + t * dx
-                let gy = p0.y + t * dy
-                let lx = gx - Float(roiRect.x)
-                let ly = gy - Float(roiRect.y)
-
-                var bestX = lx
-                var bestY = ly
-                var bestScore: Float = 1.2 // require meaningful ridge to pull off guide
-                let searchSteps = Int(ceil(sRad * 2.0))
-                if searchSteps > 0 {
-                    for k in -searchSteps...searchSteps {
-                        let off = Float(k) * 0.5
-                        let cx = Int((lx + off * nx).rounded())
-                        let cy = Int((ly + off * ny).rounded())
-                        guard cx >= 0, cx < w, cy >= 0, cy < h else { continue }
-                        let score = hair.ridgeStrength[cy * w + cx] - 0.12 * abs(off)
-                        if score > bestScore {
-                            bestScore = score
-                            bestX = Float(cx)
-                            bestY = Float(cy)
-                        }
+        if guidePoints.count == 1 {
+            // Single-click Bidirectional Geodesic Ridge Trace along +/- Hessian tangent
+            let clickLX = guidePoints[0].x - Float(roiRect.x)
+            let clickLY = guidePoints[0].y - Float(roiRect.y)
+            var seedX = min(max(clickLX, 0.0), Float(w - 1))
+            var seedY = min(max(clickLY, 0.0), Float(h - 1))
+            var bestSeedScore: Float = -Float.greatestFiniteMagnitude
+            let searchR = Int(ceil(max(2.0, sRad)))
+            let sx0 = max(0, Int(floor(clickLX)) - searchR)
+            let sx1 = min(w - 1, Int(ceil(clickLX)) + searchR)
+            let sy0 = max(0, Int(floor(clickLY)) - searchR)
+            let sy1 = min(h - 1, Int(ceil(clickLY)) + searchR)
+            for y in sy0...sy1 {
+                for x in sx0...sx1 {
+                    let dist = hypot(Float(x) - clickLX, Float(y) - clickLY)
+                    guard dist <= max(2.0, sRad + 1.0) else { continue }
+                    let r = hair.ridgeStrength[y * w + x]
+                    let score = r - 0.10 * dist
+                    if score > bestSeedScore {
+                        bestSeedScore = score
+                        seedX = Float(x)
+                        seedY = Float(y)
                     }
                 }
-                snapped.append(MaskPoint(x: bestX, y: bestY))
+            }
+
+            let sIdx = min(max(Int(seedY.rounded()), 0), h - 1) * w + min(max(Int(seedX.rounded()), 0), w - 1)
+            let seedRidge = hair.ridgeStrength[sIdx]
+            let seedPol = hair.polarity[sIdx]
+            let ox = hair.orientationX[sIdx]
+            let oy = hair.orientationY[sIdx]
+            let oMag = hypot(ox, oy)
+            let tx0: Float = oMag > 1e-4 ? ox / oMag : 1.0
+            let ty0: Float = oMag > 1e-4 ? oy / oMag : 0.0
+            let stopFloor = max(1.15, seedRidge * 0.22)
+
+            func traceArm(startX: Float, startY: Float, dirX0: Float, dirY0: Float) -> [MaskPoint] {
+                var arm: [MaskPoint] = []
+                var cx = startX
+                var cy = startY
+                var dx = dirX0
+                var dy = dirY0
+                let stepLen: Float = 1.5
+                let angleOffsets: [Float] = [-0.56, -0.35, -0.18, 0.0, 0.18, 0.35, 0.56]
+                var visited = Set<Int>()
+                visited.insert(min(max(Int(cy.rounded()), 0), h - 1) * w + min(max(Int(cx.rounded()), 0), w - 1))
+
+                for _ in 0..<160 {
+                    let baseAngle = atan2f(dy, dx)
+                    var bestNextX = cx + dx * stepLen
+                    var bestNextY = cy + dy * stepLen
+                    var bestCost: Float = -1.0
+                    var bestRawRidge: Float = 0.0
+                    var bestDX = dx
+                    var bestDY = dy
+
+                    for aOff in angleOffsets {
+                        let ang = baseAngle + aOff
+                        let ndx = cosf(ang)
+                        let ndy = sinf(ang)
+                        let px = cx + ndx * stepLen
+                        let py = cy + ndy * stepLen
+                        let ix = Int(px.rounded())
+                        let iy = Int(py.rounded())
+                        guard ix >= 1, ix < w - 1, iy >= 1, iy < h - 1 else { continue }
+                        let idx = iy * w + ix
+                        if seedPol != 0 && hair.polarity[idx] != 0 && hair.polarity[idx] != seedPol {
+                            continue
+                        }
+                        let r = hair.ridgeStrength[idx]
+                        let turnPenalty = 1.0 - 0.18 * (aOff * aOff)
+                        let sc = r * turnPenalty
+                        if sc > bestCost {
+                            bestCost = sc
+                            bestRawRidge = r
+                            bestNextX = px
+                            bestNextY = py
+                            bestDX = ndx
+                            bestDY = ndy
+                        }
+                    }
+
+                    guard bestRawRidge >= stopFloor else { break }
+                    let ix = Int(bestNextX.rounded())
+                    let iy = Int(bestNextY.rounded())
+                    let key = iy * w + ix
+                    if !visited.insert(key).inserted { break }
+
+                    // Snap slightly perpendicular to peak ridge centerline & blend Hessian tangent momentum
+                    let nrmX = -bestDY
+                    let nrmY = bestDX
+                    var snappedX = bestNextX
+                    var snappedY = bestNextY
+                    var centerRidge = bestRawRidge
+                    for off in [-0.75 as Float, 0.75 as Float] {
+                        let sx = Int((bestNextX + off * nrmX).rounded())
+                        let sy = Int((bestNextY + off * nrmY).rounded())
+                        guard sx >= 0, sx < w, sy >= 0, sy < h else { continue }
+                        let r = hair.ridgeStrength[sy * w + sx]
+                        if r > centerRidge {
+                            centerRidge = r
+                            snappedX = bestNextX + off * nrmX
+                            snappedY = bestNextY + off * nrmY
+                        }
+                    }
+
+                    let kIdx = min(max(Int(snappedY.rounded()), 0), h - 1) * w + min(max(Int(snappedX.rounded()), 0), w - 1)
+                    var ltx = hair.orientationX[kIdx]
+                    var lty = hair.orientationY[kIdx]
+                    let lm = hypot(ltx, lty)
+                    if lm > 1e-4 {
+                        ltx /= lm
+                        lty /= lm
+                        if ltx * bestDX + lty * bestDY < 0 {
+                            ltx = -ltx
+                            lty = -lty
+                        }
+                        let mx = 0.62 * bestDX + 0.38 * ltx
+                        let my = 0.62 * bestDY + 0.38 * lty
+                        let mm = hypot(mx, my)
+                        if mm > 1e-4 {
+                            dx = mx / mm
+                            dy = my / mm
+                        }
+                    } else {
+                        dx = bestDX
+                        dy = bestDY
+                    }
+                    cx = snappedX
+                    cy = snappedY
+                    arm.append(MaskPoint(x: cx, y: cy))
+                }
+                return arm
+            }
+
+            if seedRidge >= 1.15 {
+                let backArm = traceArm(startX: seedX, startY: seedY, dirX0: -tx0, dirY0: -ty0)
+                let fwdArm = traceArm(startX: seedX, startY: seedY, dirX0: tx0, dirY0: ty0)
+                snapped.append(contentsOf: backArm.reversed())
+                snapped.append(MaskPoint(x: seedX, y: seedY))
+                snapped.append(contentsOf: fwdArm)
+            } else {
+                snapped.append(MaskPoint(x: clickLX, y: clickLY))
+            }
+        } else {
+            // Resample guide points every ~1.5 px and snap perpendicularly to the strongest ridge peak
+            for i in 0..<guidePoints.count {
+                let p0 = guidePoints[i]
+                let p1 = i + 1 < guidePoints.count ? guidePoints[i + 1] : p0
+                let dx = p1.x - p0.x
+                let dy = p1.y - p0.y
+                let dist = hypot(dx, dy)
+                let steps = max(1, Int(ceil(dist / 1.5)))
+                let nx = dist > 1e-4 ? -dy / dist : 0.0
+                let ny = dist > 1e-4 ? dx / dist : 1.0
+
+                for s in 0...steps {
+                    let t = Float(s) / Float(steps)
+                    let gx = p0.x + t * dx
+                    let gy = p0.y + t * dy
+                    let lx = gx - Float(roiRect.x)
+                    let ly = gy - Float(roiRect.y)
+
+                    var bestX = lx
+                    var bestY = ly
+                    var bestScore: Float = 1.2 // require meaningful ridge to pull off guide
+                    let searchSteps = Int(ceil(sRad * 2.0))
+                    if searchSteps > 0 {
+                        for k in -searchSteps...searchSteps {
+                            let off = Float(k) * 0.5
+                            let cx = Int((lx + off * nx).rounded())
+                            let cy = Int((ly + off * ny).rounded())
+                            guard cx >= 0, cx < w, cy >= 0, cy < h else { continue }
+                            let score = hair.ridgeStrength[cy * w + cx] - 0.12 * abs(off)
+                            if score > bestScore {
+                                bestScore = score
+                                bestX = Float(cx)
+                                bestY = Float(cy)
+                            }
+                        }
+                    }
+                    snapped.append(MaskPoint(x: bestX, y: bestY))
+                }
             }
         }
 

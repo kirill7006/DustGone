@@ -236,6 +236,10 @@
 "action.reset" = "Сброс";
 "action.copy_settings" = "Копировать настройки";
 "action.apply_settings" = "Применить настройки…";
+"action.calibrate_series" = "Подстроить под серию";
+"action.reset_calibration" = "Сброс";
+"calibration.active_badge" = "Откалибровано";
+"calibration.samples_hint" = "+%d / -%d";
 "status.ready" = "Готово";
 "status.loading" = "Загрузка 16-битного фото…";
 "status.detecting" = "Поиск пыли и ворсинок…";

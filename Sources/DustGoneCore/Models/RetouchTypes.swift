@@ -318,6 +318,7 @@ public struct RetouchSettings: Codable, Equatable, Sendable {
     public var enableHairTipTracking: Bool
     public var autoIsolateOnOpen: Bool
     public var tangentFilterEnabled: Bool
+    public var sessionCalibration: SessionCalibrationWeights?
 
     public init(
         sensitivity: Float = 0.60,
@@ -348,7 +349,8 @@ public struct RetouchSettings: Codable, Equatable, Sendable {
         defocusDustSensitivity: Float = 0.55,
         enableHairTipTracking: Bool = true,
         autoIsolateOnOpen: Bool = true,
-        tangentFilterEnabled: Bool = true
+        tangentFilterEnabled: Bool = true,
+        sessionCalibration: SessionCalibrationWeights? = nil
     ) {
         self.sensitivity = sensitivity
         self.minDefectArea = minDefectArea
@@ -379,6 +381,7 @@ public struct RetouchSettings: Codable, Equatable, Sendable {
         self.enableHairTipTracking = enableHairTipTracking
         self.autoIsolateOnOpen = autoIsolateOnOpen
         self.tangentFilterEnabled = tangentFilterEnabled
+        self.sessionCalibration = sessionCalibration
     }
 
     public init(from decoder: Decoder) throws {
@@ -412,6 +415,7 @@ public struct RetouchSettings: Codable, Equatable, Sendable {
         self.enableHairTipTracking = try c.decodeIfPresent(Bool.self, forKey: .enableHairTipTracking) ?? true
         self.autoIsolateOnOpen = try c.decodeIfPresent(Bool.self, forKey: .autoIsolateOnOpen) ?? true
         self.tangentFilterEnabled = try c.decodeIfPresent(Bool.self, forKey: .tangentFilterEnabled) ?? true
+        self.sessionCalibration = try c.decodeIfPresent(SessionCalibrationWeights.self, forKey: .sessionCalibration)
     }
 }
 

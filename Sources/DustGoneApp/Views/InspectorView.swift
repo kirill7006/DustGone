@@ -132,6 +132,42 @@ public struct InspectorView: View {
                 .help("\(L("action.apply_settings")) (⇧⌘V)")
                 .accessibilityIdentifier("inspector.apply_settings_button")
             }
+
+            let totalCalSamples = viewModel.calibrationSampleCount.positives + viewModel.calibrationSampleCount.negatives
+            HStack(spacing: 6) {
+                Button {
+                    viewModel.calibrateForSeries()
+                } label: {
+                    Label(L("action.calibrate_series"), systemImage: "wand.and.stars")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(viewModel.session == nil || totalCalSamples < 2)
+                .accessibilityIdentifier("inspector.calibrate_series_button")
+
+                if viewModel.settings.sessionCalibration != nil {
+                    Text(L("calibration.active_badge"))
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.16))
+                        .foregroundStyle(Color.accentColor)
+                        .clipShape(Capsule())
+
+                    Button(L("action.reset_calibration")) {
+                        viewModel.resetSeriesCalibration()
+                    }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                    .font(.caption)
+                    .accessibilityIdentifier("inspector.reset_calibration_button")
+                } else if totalCalSamples > 0 {
+                    Text(LF("calibration.samples_hint", viewModel.calibrationSampleCount.positives, viewModel.calibrationSampleCount.negatives))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
     }
 
@@ -389,9 +425,7 @@ public struct InspectorView: View {
                 valueText: "\(Int((viewModel.settings.sensitivity * 100).rounded()))%",
                 value: Binding(
                     get: { Double(viewModel.settings.sensitivity) },
-                    set: { val in
-                        viewModel.updateSettings({ $0.sensitivity = Float(val) }, redetect: true)
-                    }
+                    set: { viewModel.setSensitivity(Float($0)) }
                 ),
                 range: 0.10...1.00,
                 step: 0.01,
@@ -705,7 +739,7 @@ public struct InspectorView: View {
                     valueText: "\(Int((viewModel.settings.confidenceAutoThreshold * 100).rounded()))%",
                     value: Binding(
                         get: { Double(viewModel.settings.confidenceAutoThreshold) },
-                        set: { val in viewModel.updateSettings({ $0.confidenceAutoThreshold = Float(val) }, redetect: true) }
+                        set: { viewModel.setConfidenceAutoThreshold(Float($0)) }
                     ),
                     range: 0.40...0.95,
                     step: 0.02,

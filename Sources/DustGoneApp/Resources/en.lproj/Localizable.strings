@@ -236,6 +236,10 @@
 "action.reset" = "Reset";
 "action.copy_settings" = "Copy Settings";
 "action.apply_settings" = "Apply Settings…";
+"action.calibrate_series" = "Calibrate for Series";
+"action.reset_calibration" = "Reset";
+"calibration.active_badge" = "Calibrated";
+"calibration.samples_hint" = "+%d / -%d";
 "status.ready" = "Ready";
 "status.loading" = "Loading 16-bit image…";
 "status.detecting" = "Detecting dust and hairs…";
