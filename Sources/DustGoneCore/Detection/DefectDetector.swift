@@ -3829,6 +3829,7 @@ public enum DefectDetector: Sendable {
                 candidate.area = cropped.setPixelCount
             }
 
+            candidate.isHaloRefined = true
             refined.append(candidate)
         }
 

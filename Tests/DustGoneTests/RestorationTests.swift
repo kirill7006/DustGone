@@ -186,6 +186,7 @@ final class RestorationTests: XCTestCase {
         let algorithms: [RestorationAlgorithm] = [
             .harmonic,
             .directional,
+            .frequencySelective,
             .telea,
             .navierStokes,
             .patchTexture,

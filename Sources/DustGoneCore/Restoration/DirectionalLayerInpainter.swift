@@ -337,7 +337,7 @@ public struct DirectionalLayerInpainter: Sendable {
         return deg
     }
 
-    // MARK: - 1D Row Run Interpolation + Matched Directional Micro-Texture
+    // MARK: - 1D Row Run Interpolation + Monotonic Hermite & Along-Ridge Micro-Texture
 
     private static func interpolateHorizontalRuns(
         red: inout [Float],
@@ -353,8 +353,6 @@ public struct DirectionalLayerInpainter: Sendable {
         seed: UInt64
     ) {
         var rng = ROIOps.SplitMix64(seed: seed)
-        let minNoise: Float = 0.4 / 255.0
-        let maxNoise: Float = 2.2 / 255.0
 
         for y in 0..<height {
             let row = y * width
@@ -370,11 +368,11 @@ public struct DirectionalLayerInpainter: Sendable {
                 }
                 let e = x
 
-                // Collect up to 4 clean in-bounds pixels on the left and 4 on the right
+                // Collect up to 6 clean in-bounds pixels on the left and 6 on the right (nearest first)
                 var lR = [Float](), lG = [Float](), lB = [Float]()
-                lR.reserveCapacity(4); lG.reserveCapacity(4); lB.reserveCapacity(4)
+                lR.reserveCapacity(6); lG.reserveCapacity(6); lB.reserveCapacity(6)
                 var lx = s - 1
-                while lx >= 0 && lR.count < 4 {
+                while lx >= 0 && lR.count < 6 {
                     let idx = row + lx
                     if valid[idx] && !mask[idx] {
                         lR.append(red[idx])
@@ -385,9 +383,9 @@ public struct DirectionalLayerInpainter: Sendable {
                 }
 
                 var rR = [Float](), rG = [Float](), rB = [Float]()
-                rR.reserveCapacity(4); rG.reserveCapacity(4); rB.reserveCapacity(4)
+                rR.reserveCapacity(6); rG.reserveCapacity(6); rB.reserveCapacity(6)
                 var rx = e
-                while rx < width && rR.count < 4 {
+                while rx < width && rR.count < 6 {
                     let idx = row + rx
                     if valid[idx] && !mask[idx] {
                         rR.append(red[idx])
@@ -397,7 +395,6 @@ public struct DirectionalLayerInpainter: Sendable {
                     rx += 1
                 }
 
-                // Fallback to vertical neighbors if a run reaches the ROI border on both sides
                 if lR.isEmpty && rR.isEmpty {
                     let mid = (s + e) / 2
                     for dy in [-1, 1, -2, 2] {
@@ -421,38 +418,38 @@ public struct DirectionalLayerInpainter: Sendable {
                 let effRightG = rG.isEmpty ? lG : rG
                 let effRightB = rB.isEmpty ? lB : rB
 
-                let leftMeanR = weightedEndpointMean(effLeftR)
-                let leftMeanG = weightedEndpointMean(effLeftG)
-                let leftMeanB = weightedEndpointMean(effLeftB)
-                let rightMeanR = weightedEndpointMean(effRightR)
-                let rightMeanG = weightedEndpointMean(effRightG)
-                let rightMeanB = weightedEndpointMean(effRightB)
-
-                let allR = effLeftR + effRightR
-                let allG = effLeftG + effRightG
-                let allB = effLeftB + effRightB
-                let rawStdR = stdDev(allR)
-                let rawStdG = stdDev(allG)
-                let rawStdB = stdDev(allB)
-
-                let stdR: Float = rawStdR > 1e-6 ? min(max(rawStdR * 0.45, minNoise), maxNoise) : 0.0
-                let stdG: Float = rawStdG > 1e-6 ? min(max(rawStdG * 0.45, minNoise), maxNoise) : 0.0
-                let stdB: Float = rawStdB > 1e-6 ? min(max(rawStdB * 0.45, minNoise), maxNoise) : 0.0
-
                 let runLen = e - s
-                let denom = Float(runLen + 1)
-                for k in 0..<runLen {
-                    let t = Float(k + 1) / denom
-                    let (n1, n2) = rng.nextGaussianPair()
-                    let (n3, _) = rng.nextGaussianPair()
-                    // Mildly correlate RGB grain with luma dominance + channel variation
-                    let gR = 0.80 * n1 + 0.20 * n2
-                    let gG = 0.85 * n1 + 0.15 * n3
-                    let gB = 0.80 * n1 - 0.20 * n2
+                let span = Float(runLen + 1)
 
-                    let baseR = (1.0 - t) * leftMeanR + t * rightMeanR + gR * stdR
-                    let baseG = (1.0 - t) * leftMeanG + t * rightMeanG + gG * stdG
-                    let baseB = (1.0 - t) * leftMeanB + t * rightMeanB + gB * stdB
+                // Guard endpoints against faint 1-px outer PSF dust skirts while locking tightly to clean ridge tones,
+                // using monotonic slope interpolation only when interior clean taps agree smoothly.
+                let y0R = robustEndpoint(effLeftR), y1R = robustEndpoint(effRightR)
+                let y0G = robustEndpoint(effLeftG), y1G = robustEndpoint(effRightG)
+                let y0B = robustEndpoint(effLeftB), y1B = robustEndpoint(effRightB)
+                let hR = hermiteParams(left: effLeftR, right: effRightR, y0: y0R, y1: y1R, runSpan: span, hasBothSides: !lR.isEmpty && !rR.isEmpty)
+                let hG = hermiteParams(left: effLeftG, right: effRightG, y0: y0G, y1: y1G, runSpan: span, hasBothSides: !lG.isEmpty && !rG.isEmpty)
+                let hB = hermiteParams(left: effLeftB, right: effRightB, y0: y0B, y1: y1B, runSpan: span, hasBothSides: !lB.isEmpty && !rB.isEmpty)
+
+                // Estimate true along-ridge high-frequency micro-residual from second differences of clean pixels
+                let hfStdR = ridgeHFStdDev(left: effLeftR, right: effRightR)
+                let hfStdG = ridgeHFStdDev(left: effLeftG, right: effRightG)
+                let hfStdB = ridgeHFStdDev(left: effLeftB, right: effRightB)
+                let maxHF = max(hfStdR, max(hfStdG, hfStdB))
+                let addMicroHF = maxHF > 0.0008
+
+                for k in 0..<runLen {
+                    let t = Float(k + 1) / span
+                    var baseR = evalHermite(hR, t: t)
+                    var baseG = evalHermite(hG, t: t)
+                    var baseB = evalHermite(hB, t: t)
+
+                    if addMicroHF {
+                        let (n1, n2) = rng.nextGaussianPair()
+                        let (n3, _) = rng.nextGaussianPair()
+                        baseR += (0.82 * n1 + 0.18 * n2) * min(hfStdR * 0.45, 0.005)
+                        baseG += (0.85 * n1 + 0.15 * n3) * min(hfStdG * 0.45, 0.005)
+                        baseB += (0.82 * n1 - 0.18 * n2) * min(hfStdB * 0.45, 0.005)
+                    }
 
                     let px = row + s + k
                     red[px] = min(max(baseR, boundsR.low), boundsR.high)
@@ -461,6 +458,76 @@ public struct DirectionalLayerInpainter: Sendable {
                 }
             }
         }
+    }
+
+    private static func robustEndpoint(_ values: [Float]) -> Float {
+        guard !values.isEmpty else { return 0 }
+        guard values.count >= 3 else { return weightedEndpointMean(values) }
+        // Compare immediate 1-px pixel values[0] against interior reference values[1], values[2]
+        // so residual 1-px PSF dust tails cannot bias the entire ridge run.
+        let innerRef = 0.55 * values[1] + 0.45 * values[2]
+        if abs(values[0] - innerRef) > 0.015 {
+            return 0.15 * values[0] + 0.48 * values[1] + 0.25 * values[2] + 0.12 * (values.count > 3 ? values[3] : values[2])
+        }
+        return weightedEndpointMean(values)
+    }
+
+    private static func hermiteParams(
+        left: [Float],
+        right: [Float],
+        y0: Float,
+        y1: Float,
+        runSpan: Float,
+        hasBothSides: Bool
+    ) -> (y0: Float, y1: Float, m0: Float, m1: Float) {
+        guard hasBothSides, left.count >= 4, right.count >= 4 else {
+            return (y0, y1, 0, 0)
+        }
+        // Use clean interior taps [1..3] (skipping immediate [0] pixel that may touch faint optical halo)
+        let sLeft = (left[1] - left[3]) * 0.5
+        let sRight = (right[3] - right[1]) * 0.5
+
+        let secant = y1 - y0
+        var m0 = sLeft * runSpan * 0.75
+        var m1 = sRight * runSpan * 0.75
+        if abs(secant) < 1e-6 {
+            return (y0, y1, 0, 0)
+        }
+        if m0 * secant < 0 { m0 = 0 }
+        if m1 * secant < 0 { m1 = 0 }
+        let alpha = m0 / secant
+        let beta = m1 / secant
+        let normSq = alpha * alpha + beta * beta
+        if normSq > 9.0 {
+            let tau = 3.0 / sqrtf(normSq)
+            m0 *= tau
+            m1 *= tau
+        }
+        return (y0, y1, m0, m1)
+    }
+
+    @inline(__always)
+    private static func evalHermite(_ p: (y0: Float, y1: Float, m0: Float, m1: Float), t: Float) -> Float {
+        let t2 = t * t
+        let t3 = t2 * t
+        let h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+        let h10 = t3 - 2.0 * t2 + t
+        let h01 = -2.0 * t3 + 3.0 * t2
+        let h11 = t3 - t2
+        return h00 * p.y0 + h10 * p.m0 + h01 * p.y1 + h11 * p.m1
+    }
+
+    private static func ridgeHFStdDev(left: [Float], right: [Float]) -> Float {
+        var sq: Float = 0
+        var cnt = 0
+        for arr in [left, right] where arr.count >= 3 {
+            for i in 1..<(arr.count - 1) {
+                let d2 = arr[i] - 0.5 * (arr[i - 1] + arr[i + 1])
+                sq += d2 * d2
+                cnt += 1
+            }
+        }
+        return cnt > 0 ? sqrtf(sq / Float(cnt)) : 0.0
     }
 
     // MARK: - Catmull-Rom Bicubic & Clean-Only Resampling

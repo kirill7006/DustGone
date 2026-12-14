@@ -614,11 +614,45 @@ public struct HarmonicInpainter: Sendable {
             }
         }
 
-        // Phase 2: 13-point Biharmonic refinement (Delta^2 u = 0) so quadratic 16-bit
-        // lighting curvature is reproduced to sub-LSB precision without flat plateaus.
+        // Phase 2: 13-point Biharmonic refinement (Delta^2 u = 0) with clean-filtered outer ring
+        // so single-pixel residual halo skirts or sensor noise on `!mask` never inject an inward curvature bowl.
         if useBiharmonicRefinement && width >= 5 && height >= 5 {
+            var filteredBoundary = u
+            for y in 0..<height {
+                let row = y * width
+                for x in 0..<width where !mask[row + x] {
+                    // Check if any 4-neighbor is inside `mask` (immediate perimeter pixel)
+                    let adjMask = (x > 0 && mask[row + x - 1])
+                        || (x + 1 < width && mask[row + x + 1])
+                        || (y > 0 && mask[row + x - width])
+                        || (y + 1 < height && mask[row + x + width])
+                    if adjMask {
+                        var sum: Float = 0
+                        var wSum: Float = 0
+                        for dy in -1...1 {
+                            let ny = y + dy
+                            guard ny >= 0, ny < height else { continue }
+                            for dx in -1...1 {
+                                let nx = x + dx
+                                guard nx >= 0, nx < width else { continue }
+                                let nIdx = ny * width + nx
+                                guard !mask[nIdx] else { continue }
+                                let wt: Float = (dx == 0 && dy == 0) ? 1.0 : 1.5
+                                sum += wt * u[nIdx]
+                                wSum += wt
+                            }
+                        }
+                        if wSum > 0 {
+                            filteredBoundary[row + x] = sum / wSum
+                        }
+                    }
+                }
+            }
+            for c in allCoords { filteredBoundary[c.idx] = u[c.idx] }
+            u = filteredBoundary
+
             let biIterations = min(max(120, allCoords.count * 3), 320)
-            let omegaBi: Float = 1.05
+            let omegaBi: Float = 0.85
             let span = maxKnown - minKnown
             let lowBound = max(0.0, minKnown - span * 0.12)
             let highBound = min(1.0, maxKnown + span * 0.12)
@@ -664,6 +698,9 @@ public struct HarmonicInpainter: Sendable {
                         break
                     }
                 }
+            }
+            for i in 0..<u.count where !mask[i] {
+                u[i] = input[i]
             }
         }
 

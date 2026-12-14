@@ -195,6 +195,7 @@ func parseAlgorithm(_ raw: String?) -> RestorationAlgorithm? {
     case "adaptive": return .adaptive
     case "harmonic": return .harmonic
     case "directional": return .directional
+    case "frequencyselective", "fsr": return .frequencySelective
     case "telea": return .telea
     case "navierstokes", "ns": return .navierStokes
     case "patchtexture", "patch": return .patchTexture
@@ -261,7 +262,7 @@ struct DustGoneCLI {
             return
         }
         if subcommand == "--version" || subcommand == "-v" {
-            print("dustgone 0.6.0")
+            print("dustgone 0.7.0")
             return
         }
 
@@ -283,6 +284,8 @@ struct DustGoneCLI {
                 try await runBenchmark(args: rest)
             case "dump-proposals":
                 try await runDumpProposals(args: rest)
+            case "bench-restore":
+                try await runBenchRestore(args: rest)
             case "doctor":
                 try await runDoctor(args: rest)
             case "mcp":
@@ -1588,6 +1591,39 @@ struct DustGoneCLI {
         }
     }
 
+    private static func runBenchRestore(args: [String]) async throws {
+        let parsed = try parse(args, valueOptions: ["algorithms", "regimes", "real-dir", "out", "strips-dir"])
+        let algoList: [RestorationAlgorithm]
+        if let raw = parsed.option("algorithms") {
+            let parts = raw.split(separator: ",").map { String($0) }
+            let resolved = parts.compactMap { parseAlgorithm($0) }
+            guard !resolved.isEmpty else {
+                fail("No valid algorithms in --algorithms '\(raw)'")
+            }
+            algoList = resolved
+        } else {
+            algoList = RestorationAlgorithm.allCases.filter { $0 != .lamaCoreML }
+        }
+        let regimesFilter: Set<String>? = parsed.option("regimes").map {
+            Set($0.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) })
+        }
+        let defaultReal = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("testdata/real_samples", isDirectory: true)
+        let realDir = parsed.option("real-dir").map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? (FileManager.default.fileExists(atPath: defaultReal.path) ? defaultReal : nil)
+        let outURL = parsed.option("out").map { URL(fileURLWithPath: $0) }
+        let stripsDir = parsed.option("strips-dir").map { URL(fileURLWithPath: $0, isDirectory: true) }
+
+        let report = try await RestorationBenchmarker.run(
+            algorithms: algoList,
+            regimesFilter: regimesFilter,
+            realSamplesDir: realDir,
+            outURL: outURL,
+            stripsDir: stripsDir
+        )
+        try printJSON(report)
+    }
+
     private static func runDoctor(args: [String]) async throws {
         let parsed = try parse(args, valueOptions: [])
         let snap = ResourceGovernor.shared.snapshot()
@@ -1751,6 +1787,7 @@ struct DustGoneCLI {
           profiles                   List material profiles and tuned defaults
           benchmark <dataset_dir>    Evaluate detection & restoration on paired dataset
           dump-proposals <dir>       Export Stage 1 [8,64,64] + 16-feature binary dataset
+          bench-restore [opts]       Benchmark restoration accuracy & neighbor preservation
           doctor                     Inspect system, Metal, memory, and CoreML status
           mcp                        Run stdio JSON-RPC 2.0 MCP server
 
@@ -1758,7 +1795,7 @@ struct DustGoneCLI {
           --profile <name>           autoMaterial, mattePlastic, glossyPlastic, metal, brushedMetal, fdmPrint, fdmDark, fdmLight, glassDisplay, complexTexture, custom
           --mode <mode>              automatic, semiAutomatic, manual
           --backend <name>           hybrid, classicalPhysics, denseANE (alias: --detector)
-          --algorithm <alg>          adaptive, harmonic, directional, telea, navierStokes, patchTexture, lamaCoreML
+          --algorithm <alg>          adaptive, harmonic, directional, frequencySelective, telea, navierStokes, patchTexture, lamaCoreML
           --defocus-dust <0..1>      Out-of-focus bokeh dust sensitivity (0.0-1.0)
           --no-hair-tip-tracking     Disable geodesic hair-tip tracking
           --auto-subject             Isolate primary subject via Vision ANE (default)

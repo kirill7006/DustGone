@@ -1,6 +1,6 @@
 # DustGone Project State & Readiness Assessment
 
-**Version:** `0.6.0` | **Platform:** macOS 15.0+ (Apple Silicon `arm64`) | **Build:** Swift 6 Release (`229 MB` `.app` bundle)
+**Version:** `0.7.0` | **Platform:** macOS 15.0+ (Apple Silicon `arm64`) | **Build:** Swift 6 Release (`230 MB` `.app` bundle)
 
 ---
 
@@ -16,9 +16,10 @@
 | **LaMa vs Classical 16-Bit A/B/C (`Phase 5`)** | Evidence-driven choice on 16-bit restoration quality, Peak RAM, speed, and bundle size | **PASS** | Classical outperforms forced `LaMaFP32` on 16-bit PSNR (`12.00 vs 11.90 dB` `eval_v1`; `15.77 vs 15.65 dB` `test_v2`), `1.5×` faster, `1.1 GB` less Peak RSS; `LaMaFP32` kept optional |
 | **macOS 27.2.1 Non-Blocking `HSplitView` Inspector & Canvas** | `idleUpdateNSViewCount == 0`, strict `NSThemeFrame.hitTest` & real `NSEvent` clicks inside `WindowGroup` | **PASS** | `--gui-functional-test`: `passed=true` (`23/24` hitTested, `0` errors); `--verify-windowgroup-inspector`: `passed=true` (`23` hitTested, `0` errors) |
 | **GUI Screenshots & Localization** | Crisp Retina screenshots in Light EN, Dark EN, Light RU, Dark RU, Split, and 200% Zoom using public CC0 imagery | **PASS** | 6 freshly captured PNGs in `docs/screenshots/` (`ANE 93.1%`, `Calibrate for Series / Подстроить под серию` visible, `plutil -lint` OK) |
-| **Resolution Scaling & Idle Footprint (`12–60 MP`)** | Bounded Peak RAM `<= 3.5 GB`, idle physical footprint `< 150 MB`, ICC & 16-bit preserved, `0` outside diffs | **PASS** | Idle footprint **`78 MB`** (`173.2 MB` RSS); `12 MP: 1.26 GB`, `24 MP: 1.30 GB`, `45 MP: 1.96 GB`, `60 MP: 1.75 GB` RSS (`2.44 GB` peak footprint, `outDiffs=0`) |
-| **Memory Leak Checks (`Release dustgone`)** | `0` leaks with `/usr/bin/leaks --atExit` on Release CLI | **PASS** | `/usr/bin/leaks --atExit`: **`0 leaks for 0 total leaked bytes`** (`121,544` nodes, `452.8M` peak footprint) |
-| **Full Unit & Integration Test Suite** | `swift test -j 2 --parallel --num-workers 2` clean pass | **PASS** | **`54/54`** tests pass across 9 suites (`0` failures) |
+| **Zero Clean-Neighbor Collateral & Restoration (`v0.7.0`)** | `FrequencySelectiveInpainter` (2D FFT FSR), `PoissonBlender.seamlessHeal`, single-pass `HaloRefiner`, zero outer-feather bloat | **PASS** | `bench-restore` (`adaptive`): **`46.21 dB`** (`+0.60 dB` vs `v0.6.0`), Collateral **`7.1×` lower** (`1.763 → 0.248`), `TrueCleanCollat=0.027`, `TrueCleanRingPSNR=70.85 dB`, `OutDiff=0` |
+| **Resolution Scaling & Idle Footprint (`12–60 MP`)** | Bounded Peak RAM `<= 3.5 GB`, idle physical footprint `< 150 MB`, ICC & 16-bit preserved, `0` outside diffs | **PASS** | `24 MP` RSS **`1,740.1 MB`** (`2.11 GiB` peak footprint); `60 MP` RSS **`2,080.8 MB`** (`2.33 GiB` peak footprint); `outDiffs=0` |
+| **Memory Leak Checks (`Release dustgone`)** | `0` leaks with `/usr/bin/leaks --atExit` on Release CLI | **PASS** | `/usr/bin/leaks --atExit`: **`0 leaks for 0 total leaked bytes`** (`133,647` nodes, `1.2G` phys / `2.1G` peak) |
+| **Full Unit & Integration Test Suite** | `swift test -j 2 --parallel --num-workers 2` clean pass | **PASS** | **`60/60`** tests pass across 10 suites (`0` failures) |
 
 ---
 

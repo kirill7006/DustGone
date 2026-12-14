@@ -449,6 +449,7 @@ public enum RestorationAlgorithm: String, Codable, CaseIterable, Sendable {
     case adaptive
     case harmonic
     case directional
+    case frequencySelective
     case telea
     case navierStokes
     case patchTexture
@@ -705,6 +706,7 @@ public struct DefectCandidate: Codable, Identifiable, Equatable, Sendable {
     public var semanticClass: SemanticCandidateClass
     public var classifierScore: Float?
     public var chromaContrast: Float
+    public var isHaloRefined: Bool
 
     public init(
         id: UUID = UUID(),
@@ -720,7 +722,8 @@ public struct DefectCandidate: Codable, Identifiable, Equatable, Sendable {
         localMask: BitMask,
         semanticClass: SemanticCandidateClass = .unknown,
         classifierScore: Float? = nil,
-        chromaContrast: Float = 0
+        chromaContrast: Float = 0,
+        isHaloRefined: Bool = false
     ) {
         self.id = id
         self.type = type
@@ -736,6 +739,7 @@ public struct DefectCandidate: Codable, Identifiable, Equatable, Sendable {
         self.semanticClass = semanticClass
         self.classifierScore = classifierScore
         self.chromaContrast = chromaContrast
+        self.isHaloRefined = isHaloRefined
     }
 
     public init(from decoder: Decoder) throws {
@@ -754,6 +758,7 @@ public struct DefectCandidate: Codable, Identifiable, Equatable, Sendable {
         self.semanticClass = try c.decodeIfPresent(SemanticCandidateClass.self, forKey: .semanticClass) ?? .unknown
         self.classifierScore = try c.decodeIfPresent(Float.self, forKey: .classifierScore)
         self.chromaContrast = try c.decodeIfPresent(Float.self, forKey: .chromaContrast) ?? 0
+        self.isHaloRefined = try c.decodeIfPresent(Bool.self, forKey: .isHaloRefined) ?? false
     }
 }
 

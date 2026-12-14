@@ -259,3 +259,46 @@ Verified on standalone Release `build/Release/DustGone.app` running on macOS `27
 ### Code Signing Note
 
 `build/Release/DustGone.app` is signed locally with an **ad-hoc signature** (`codesign --force --deep --sign -`, verified via `codesign --verify --deep --strict`) and is **not** Developer ID signed or Apple-notarized.
+
+---
+
+## 7. `v0.7.0` Restoration Precision & Zero-Neighbor-Damage Benchmarks (`dustgone bench-restore`)
+
+Evaluated deterministically in Release build (`build/Release/DustGone.app/Contents/Helpers/dustgone bench-restore`) on isolated restoration masks (`-1 px` tight masks on `optical_halo_usm`, exact core masks elsewhere) across **8 studio product regimes**: `smooth_16bit_ramp`, `fdm_0deg`, `fdm_35deg`, `fdm_curved`, `near_edge_1px`, `optical_halo_usm`, `curved_hair`, and `real_macro_patches` (CC0 Wikimedia Commons sample cropped + composited specks/hair).
+
+### 7A. Algorithm Comparison (`v0.7.0` Post-Edit vs `v0.6.0` Baseline Adaptive)
+
+| Algorithm / Version | Mean PSNR | Mean SSIM | dE2000 (Mean / P95) | Sharpness Ratio | Seam Jump | Collateral Ratio | TrueClean Collat | TrueClean Ring PSNR | Out Diffs | ms / defect |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `v0.6.0 adaptive` (baseline) | 45.61 dB | 0.9745 | 0.92 / 1.80 | 0.825 | 1.032 | 1.763 | — | — | **0** | 28.58 ms |
+| **`v0.7.0 adaptive`** | **46.21 dB** | 0.9736 | **0.90 / 1.75** | 0.707 | 1.140 | **0.248** (`-85.9%`) | **0.027** | **70.85 dB** | **0** | 89.31 ms |
+| `v0.7.0 patchTexture` | 46.05 dB | 0.9650 | 0.92 / 2.22 | 0.789 | 1.148 | **0.248** | **0.027** | **70.85 dB** | **0** | 54.31 ms |
+| `v0.7.0 frequencySelective` (FSR) | 45.14 dB | **0.9745** | 0.94 / 1.90 | 0.647 | 1.066 | **0.248** | **0.027** | 70.21 dB | **0** | 24.15 ms |
+| `v0.7.0 directional` | 43.18 dB | 0.9721 | 0.98 / 1.85 | 0.786 | 1.081 | **0.248** | **0.027** | 69.29 dB | **0** | **23.04 ms** |
+| `v0.7.0 telea` | 39.13 dB | 0.9482 | 1.56 / 3.19 | 1.168 | 1.068 | **0.248** | **0.027** | 70.11 dB | **0** | 47.97 ms |
+| `v0.7.0 harmonic` | 38.93 dB | 0.9440 | 1.50 / 3.04 | 0.937 | 1.017 | **0.248** | **0.027** | 70.51 dB | **0** | 44.32 ms |
+| `v0.7.0 navierStokes` | 34.34 dB | 0.8611 | 2.30 / 4.78 | 0.334 | 0.763 | **0.248** | **0.027** | 68.81 dB | **0** | 21.62 ms |
+
+*(Note: `v0.6.0 harmonic` originally measured `38.60 dB` before fixing blind `1.12×` unsharp overshoot and Biharmonic `1 px` ring bowls, which improved smooth ramps `40.32 → 48.97 dB` and halos `41.83 → 50.66 dB`.)*
+
+### 7B. Per-Regime Breakdown (`adaptive`: `v0.6.0` → `v0.7.0`)
+
+| Regime | `v0.6.0` PSNR → `v0.7.0` PSNR | `v0.6.0` SSIM → `v0.7.0` SSIM | `v0.6.0` Collat → `v0.7.0` Collat | TrueClean Collat (`v0.7.0`) | TrueClean Ring PSNR (`v0.7.0`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `smooth_16bit_ramp` | `63.05 → 60.73 dB` | `0.9997 → 0.9987` | **`6.093 → 0.893`** | **0.000** | **70.80 dB** |
+| `fdm_0deg` | `43.78 → 40.05 dB` | `0.9846 → 0.9754` | **`1.022 → 0.053`** | **0.000** | **73.02 dB** |
+| `fdm_35deg` | `42.65 → 38.66 dB` | `0.9811 → 0.9750` | **`0.950 → 0.064`** | **0.000** | **76.25 dB** |
+| `fdm_curved` | `35.94 → 39.21 dB` (`+3.27`) | `0.9617 → 0.9756` | **`0.772 → 0.027`** | **0.000** | **76.89 dB** |
+| `near_edge_1px` | `32.75 → 34.36 dB` (`+1.61`) | `0.9035 → 0.8838` | **`0.281 → 0.018`** | **0.000** | **75.59 dB** |
+| `optical_halo_usm` | `57.25 → 57.85 dB` (`+0.60`) | `0.9987 → 0.9986` | **`0.850 → 0.235`** | **0.000** | **67.38 dB** |
+| `curved_hair` | `41.80 → 50.24 dB` (`+8.44`) | `0.9710 → 0.9853` | **`1.082 → 0.138`** | **0.018** | **70.81 dB** |
+| `real_macro_patches` | `47.63 → 48.60 dB` (`+0.97`) | `0.9956 → 0.9964` | **`3.056 → 0.556`** | 0.196 | 56.07 dB |
+
+### 7C. Fresh `v0.7.0` Release Verification (`M2 Pro`, `16 GB`, macOS `27.2.1`)
+
+- **Release Bundle & `MLComputePlan` (`dustgone doctor`):** `build/Release/DustGone.app` (**`230 MB`**), `codesign --verify --deep --strict` pass, `DustSegANE`: **`637/684` ops (`93.1%`) on ANE** (`47` GPU, **`0` CPU**).
+- **24 MP (`6000×4000`, `fdmPrint`, `.hybrid`) & 60 MP (`9504×6336`, `mattePlastic`, `.hybrid`) 16-bit TIFF Clean (`/usr/bin/time -l`, background-throttled):**
+  - **24 MP:** `maximum resident set size` **`1,740.1 MB`** (`1,824,620,544 B`), `peak memory footprint` **`2,164.0 MB`**, restore pass **`1.81 s`** (`115` defects).
+  - **60 MP:** `maximum resident set size` **`2,080.8 MB`** (`2,181,824,512 B`), `peak memory footprint` **`2,383.4 MB`**, restore pass **`0.91 s`** (`25–26` defects).
+- **Memory Leaks (`/usr/bin/leaks --atExit` on 24 MP Release `dustgone clean`):** **`0 leaks for 0 total leaked bytes`** (`133,647` nodes, `1.2G` phys footprint, `2.1G` peak).
+- **Live GUI Verification & Full Test Suite:** `--gui-functional-test` (`idleUpdateNSViewCount=0`, `hitTested=23/24`, `errors=[]`) and `--verify-windowgroup-inspector` (`passed=true`, `hitTested=23`, `errors=[]`); **`60/60`** Swift unit/integration tests pass (`0` failures).

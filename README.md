@@ -8,10 +8,15 @@
 
 ---
 
-## Key Highlights / Ключевые возможности (`v0.6.0`)
+## Key Highlights / Ключевые возможности (`v0.7.0`)
 
 - **16-bit End-to-End Precision (48-bpp RGB / 64-bpp RGBA):** Lossless decoding and export via `ImageIO` / `CoreGraphics` for 16-bit TIFF (`Uncompressed`, `LZW`, `PackBits`), 16-bit PNG, and 8-bit TIFF/PNG/JPEG without intermediate `uint8` rounding.
-- **100% Bit-Exact Background Invariance:** Pixels where `featherAlpha == 0` remain **bit-for-bit identical** to the original source (`outsideMaskDiffCount == 0`), verified programmatically across every benchmark and resolution (`12–60 MP`).
+- **100% Bit-Exact Background Invariance & Zero Clean-Neighbor Collateral (`v0.7.0`):**
+  - Pixels outside the active restoration mask (`changedMask`) remain **bit-for-bit identical** to the source (`outsideMaskDiffCount == 0`).
+  - `DefectCandidate.isHaloRefined` guard prevents double `HaloRefiner` core growth, `RestorationRouter` excludes outer low-alpha feather bloat from `combinedMask` for automatic defects, `estimateLocalDefocusSigma` rejects false bokeh on smooth 16-bit gradients, and fractional blending runs in **scene-linear Float32 light** (`ColorSpaceManager`) before delinearization—cutting `CollateralPixelRatio` **`7.1×`** (`1.763 → 0.248`, `TrueCleanCollateralRatio = 0.027`, **`0.000`** across synthetic/near-edge regimes) and achieving **`70.85 dB` `TrueCleanRingPSNR`**.
+- **Frequency Selective Reconstruction (`FrequencySelectiveInpainter`) & Upgraded Classical Suite (`v0.7.0`):**
+  - Added Seiler & Kaup IEEE TIP 2015 **2D FFT (`vDSP_fft2d_zop`) Frequency Selective Reconstruction** (`.frequencySelective`) with an integrated 4-neighbor **geodesic edge-barrier** preventing cross-border color bleed on high-contrast product boundaries (`+7.92 dB` over patch-based near-edge fill).
+  - Added Georgiev / Pérez exact Dirichlet **`PoissonBlender.seamlessHeal`**, upgraded `PatchTextureInpainter` with **Criminisi confidence × isophote priority** and **Top-3 Boltzmann-weighted donor aggregation** without blind `1.12×` unsharp overshoot, and removed artificial grain on clean 16-bit ramps in `HarmonicInpainter` / `DirectionalLayerInpainter` — lifting `adaptive` restoration to **`46.21 dB` PSNR** (`0.9736` SSIM, `0.90 / 1.75` dE2000; `+8.44 dB` on curved hair, `+3.27 dB` on curved FDM, `+1.61 dB` near edges).
 - **`DustSegANE` `v0.6.0` (`ConvNeXt_Small_UNet` GroupNorm/LayerNorm, `93.1%` ANE):**
   - Upgraded from `ResNet34-UNet` (BatchNorm) to a BatchNorm-free **ImageNet-pretrained `convnext_small.fb_in22k_ft_in1k` U-Net** (`107.8 MB` FP16, `637/684` ops = **`93.1%` ANE**, `47` GPU, **`0` CPU** via `MLComputePlan`), trained with multi-corpus real industrial data (`VisA` + `MVTec AD` + CC0/real-sprite surfaces + `Synth-16bit`) via `scripts/train_dustseg_v4.py`.
   - Paired with diagonal Zhang-Suen foreshortening tolerance and diagonal-span macro-bevel invariants in `DefectDetector.swift`, cutting unseen studio macro dust & hair miss rates by **5.8×** (`Dust Recall 0.0476 → 0.2762`, **3.0×+ hair recall** `0.0 → 0.1304` with `ObjP 0.1351 → 0.2066`, **`-19.6%` fewer forbidden-geometry FPs**, and `outDiffs = 0` vs `v0.5.1`).
@@ -74,7 +79,7 @@ open build/Release/DustGone.app
 
 > **Local Ad-Hoc Code Signing Note:** `scripts/build_app.sh` signs `build/Release/DustGone.app` locally with an ad-hoc signature (`codesign --force --deep --sign -`) and verifies it with `codesign --verify --deep --strict`. The app is **not** signed with a Developer ID certificate or Apple-notarized for public Gatekeeper distribution.
 
-> **Rollback Branches:** Previous release preserved on `release/v0.5.1` (`v0.5.1`) and earlier tags (`v0.4.0`, `v0.3.0`).
+> **Rollback Branches:** Previous releases preserved on `release/v0.6.0` (`v0.6.0`), `release/v0.5.1` (`v0.5.1`), `release/v0.4.0` (`v0.4.0`), and `release/v0.3.0` (`v0.3.0`).
 
 ---
 
@@ -139,6 +144,9 @@ dustgone batch ./01_To_Clean --out-dir ./02_Cleaned --profile autoMaterial --for
 
 # List all 11 profiles & tuned settings
 dustgone profiles --json
+
+# Run pure 8-regime restoration accuracy & clean-neighbor benchmark (`v0.7.0`)
+dustgone bench-restore --out restore_report.json --strips-dir ./qa_strips
 
 # Check live MLComputePlan ANE dispatch & optional model status
 dustgone doctor

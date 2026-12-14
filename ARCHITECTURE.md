@@ -1,4 +1,4 @@
-# DustGone Architecture (`v0.6.0`)
+# DustGone Architecture (`v0.7.0`)
 
 ## 1. High-Level Modular Design
 
@@ -34,14 +34,16 @@ DustGone strictly separates core 16-bit image processing (`DustGoneCore`) from i
 │  │                       DustPatchClassifier (Stage 2 ANE Cascade)      │
 │  ├── MaskProcessing/     MaskProcessor (EDT dilation, 1-click hair trace│
 │  │                       along structure-tensor ridges),                │
-│  │                       HaloRefiner v2 (defocus-scaled PSF/USM hull)   │
-│  ├── Restoration/        RestorationRouter, PoissonBlender,             │
-│  │                       DirectionalLayerInpainter v2 (0°…180°),        │
+│  │                       HaloRefiner (defocus/USM + tangent FDM skirt)  │
+│  ├── Restoration/        RestorationRouter, PoissonBlender (blend +     │
+│  │                       Dirichlet seamlessHeal),                       │
+│  │                       FrequencySelectiveInpainter (vDSP 2D FFT FSR), │
+│  │                       DirectionalLayerInpainter (0°…180°, no-grain), │
 │  │                       DirectionalInpainter (RK2 streamline),         │
-│  │                       HarmonicInpainter, TeleaInpainter,             │
-│  │                       NavierStokesInpainter, PatchTextureInpainter   │
-│  │                       (PatchMatch v2), SensorNoiseModel,             │
-│  │                       LaMaInpainter, MicroInpaintInpainter (opt-in)  │
+│  │                       HarmonicInpainter (clean-ring biharmonic),     │
+│  │                       TeleaInpainter, NavierStokesInpainter,         │
+│  │                       PatchTextureInpainter (Criminisi + Top-3),     │
+│  │                       SensorNoiseModel, LaMaInpainter, MicroInpaint  │
 │  ├── Diagnostics/        ANEDiagnostics (macOS 15+ MLComputePlan audit) │
 │  ├── Pipeline/           RetouchSession (actor, dirty-rect preview),    │
 │  │                       ExportRecipe, BatchQueueManager                │
@@ -109,10 +111,20 @@ All zones are stored as compact `RetouchZone` structs (`ZoneTypes.swift`) holdin
 
 ---
 
-## 5. Restoration & Incremental Preview (`RetouchSession`)
+## 5. `v0.7.0` Restoration Precision, Zero Clean-Neighbor Collateral & Incremental Preview
 
-- **`HaloRefiner v2` (`MaskProcessing`):** Fits a local clean-annulus plane $B(x,y)$ and MAD $\sigma_{\text{bg}}$, clamps `3×3` neighbor residuals (`<= 2.5 * residualMag[idx]`) so boundary smoothing remains monotonic across sensitivity steps, and scales radial PSF/USM capture proportionally to `localDefocusSigma`.
-- **`DirectionalLayerInpainter v2`, `PatchMatch v2`, `PoissonBlender`, `SensorNoiseModel`:** Clean-donor `0°…180°` rotated layer-line interpolation, multi-scale `vDSP_distancesq` patch synthesis, screened Red-Black SOR Poisson blending in scene-linear Float32, and signal-dependent Poisson-Gaussian grain matching. (`MicroInpaintANE` remains opt-in only via `--allow-micro-inpaint`.)
+- **Zero Clean-Neighbor Collateral & Single-Pass `HaloRefiner`:**
+  - `DefectCandidate.isHaloRefined` prevents double halo growth across `DefectDetector` and `RestorationRouter`.
+  - `HaloRefiner` adds a clean-annulus **structure-tensor tangent reference** (`bgSigma > 0.012`), tightens edge/text shield barriers to `0.35`, removes unconditional dark-ground feather bloat, and `RestorationRouter` keeps automatic candidates strictly bounded to `refinement.coreBoolMask` (`featherAlpha` never expands `combinedMask` into clean neighbors).
+  - `estimateLocalDefocusSigma` verifies true defect edge decay and background gradient support before triggering high-sigma defocus expansion, preventing false bokeh expansion on clean 16-bit ramps.
+  - Fractional blending (`intensity < 1.0`, manual feathered brushes, and region masks) executes in **scene-linear light** (`blendFractionalInLinearLightIfNeeded`) via `ColorSpaceManager` before delinearizing to `ImageBuffer16`.
+- **`FrequencySelectiveInpainter` (Seiler & Kaup IEEE TIP 2015 via `vDSP_fft2d_zop`):**
+  - Solves Hermitian sparse 2D DFT reconstruction in power-of-2 (`32×32` / `64×64` + confidence-ordered overlapping `32×32` progressive tiles) without inner-loop FFTs, solving exact 2×2 conjugate Gram steps and enforcing a 4-neighbor geodesic edge barrier (`edgeShield` / `textShield` / raw RGB step) for near-edge dust/lint without cross-border bleed.
+- **Upgraded Classical Inpainters & Evidence-Driven `RestorationRouter`:**
+  - **`PoissonBlender.seamlessHeal`:** Georgiev / Pérez exact Dirichlet gradient-domain Red-Black SOR solver eliminating constant donor exposure offsets while keeping `!coreMask` bit-identical.
+  - **`PatchTextureInpainter`:** Upgraded to **Criminisi confidence × boundary isophote priority**, **Top-3 Boltzmann-weighted donor aggregation** + `±1 px` phase refinement, `PoissonBlender.seamlessHeal` boundary integration, noise-gated synthesis (`stdDev > 0.0012`), and crispness parity (`1.00×` target Laplacian, capped `<= 0.35`, zero `1.12×` unsharp overshoot).
+  - **`HarmonicInpainter` & `DirectionalLayerInpainter`:** Outer `1 px` clean-ring boundary filtering prevents Biharmonic Phase 2 inward halo bowls; horizontal runs guard `[0]` taps against `1 px` dust skirts and omit fake grain on smooth/noise-free ramps.
+  - **`RestorationRouter.selectAlgorithm`:** Routes `isNearProtectedBoundary` (`edgeShield > 0.35`, `textShield > 0.35`, or sharp ring contrast step `> 0.24`) and small non-glass specks (`area <= 36`) to `.frequencySelective`, FDM filaments (`.hairOrLint`) to `.directional`, periodic anisotropic FDM specks (`<= 650 px`) and non-FDM curved hairs to `.patchTexture`, and complex/large spans to `.patchTexture` / `.frequencySelective`.
 - **Incremental Dirty-Rect Display Preview (`RetouchSession.updateDisplayPreview(in:)`):**
   - Instead of re-downsampling the entire 10–60 MP `workingBuffer` after localized interactive edits (Spot Heal, Brush, Eraser, Hair Trace, candidate toggle `setCandidateEnabledAndRestore`, Undo/Redo), `RetouchSession` maps `dirtyRect` into the cached display buffer (`cachedDisplayPreview`), temporarily nils the tuple to avoid copy-on-write duplication, and blits only the dirty rectangle via `blitDownscaledRegion(...)`.
   - Measured at **`0.21–0.58 ms`** on `3840x2560` (`< 30 ms` target) and verified **bit-for-bit identical** to a full-buffer rebuild.

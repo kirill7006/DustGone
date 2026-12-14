@@ -166,8 +166,8 @@ public enum HaloRefiner: Sendable {
         var addedCount = 0
         var bgSigma: Float = 0.004
         let excessBlur = max(0.0, (localDefocusSigma ?? 0.0) - 1.0)
-        var darkGroundFactor: Float = 0.0
         var coreSign: Float = 1.0
+        var cleanRingMeanLuma: Float? = nil
 
         if strength > 0.01 {
             let rCore = sqrt(Float(coreArea) / Float.pi)
@@ -195,7 +195,8 @@ public enum HaloRefiner: Sendable {
                 bgLumaCount += 1
             }
             let bgMeanLuma: Float = bgLumaCount > 0 ? Float(bgLumaSum / Double(bgLumaCount)) : 0.35
-            darkGroundFactor = min(max((0.32 - bgMeanLuma) / 0.24, 0.0), 1.0)
+            cleanRingMeanLuma = bgMeanLuma
+            let darkGroundFactor = min(max((0.32 - bgMeanLuma) / 0.24, 0.0), 1.0)
             let brightGroundFactor = min(max((bgMeanLuma - 0.55) / 0.30, 0.0), 1.0)
 
             // Evaluate core polarity and peak contrast relative to fitted background plane B(x,y)
@@ -263,6 +264,99 @@ public enum HaloRefiner: Sendable {
                 residualMag[i] = max(abs(dl), rms)
             }
 
+            // Tangent-guided halo reference for periodic ridges (FDM, brushed metal) or near-edge ROIs
+            // where planar bgFit inflates bgSigma across ridges/borders and hides 1-2px dust skirts.
+            var useTangentMode = false
+            var tanResMag = [Float](repeating: 0, count: count)
+            var tanLumaRes = [Float](repeating: 0, count: count)
+            var tanHasRef = [Bool](repeating: false, count: count)
+            var tangentThresh: Float = 1.0
+            if bgSigma > 0.012 && w >= 9 && h >= 9 {
+                var exMask = [Bool](repeating: false, count: count)
+                for i in 0..<count { exMask[i] = coreBool[i] || otherMask[i] }
+                let tensor = ROIOps.analyzeAnnulus(roi: roi, mask: exMask, annulusRadius: 12)
+                if tensor.coherence >= 0.40 {
+                    let tx = cosf(tensor.theta)
+                    let ty = sinf(tensor.theta)
+                    var diffs: [Float] = []
+                    diffs.reserveCapacity(128)
+                    for y in 2..<(h - 2) {
+                        let row = y * w
+                        for x in 2..<(w - 2) {
+                            let idx = row + x
+                            guard !exMask[idx], dist[idx] >= 2.0, dist[idx] <= 7.5,
+                                  resolvedEdge[idx] <= 0.35, resolvedText[idx] <= 0.35 else { continue }
+                            let px1 = Int((Float(x) + 2.0 * tx).rounded())
+                            let py1 = Int((Float(y) + 2.0 * ty).rounded())
+                            let px2 = Int((Float(x) - 2.0 * tx).rounded())
+                            let py2 = Int((Float(y) - 2.0 * ty).rounded())
+                            guard px1 >= 0, px1 < w, py1 >= 0, py1 < h,
+                                  px2 >= 0, px2 < w, py2 >= 0, py2 < h else { continue }
+                            let i1 = py1 * w + px1
+                            let i2 = py2 * w + px2
+                            guard !exMask[i1], !exMask[i2],
+                                  resolvedEdge[i1] <= 0.35, resolvedEdge[i2] <= 0.35,
+                                  resolvedText[i1] <= 0.35, resolvedText[i2] <= 0.35 else { continue }
+                            if abs(luma[i1] - luma[i2]) < 0.08 {
+                                let est = 0.5 * (luma[i1] + luma[i2])
+                                diffs.append(abs(luma[idx] - est))
+                            }
+                        }
+                    }
+                    if diffs.count >= 12 {
+                        diffs.sort()
+                        let p70 = diffs[min(diffs.count - 1, (diffs.count * 7) / 10)]
+                        let tanSigma = max(0.002, p70)
+                        tangentThresh = max(2.4 * tanSigma, max(0.014, 0.025 * peakCoreContrast))
+                        if tangentThresh < residThresh * 0.85 {
+                            useTangentMode = true
+                            for y in 0..<h {
+                                let row = y * w
+                                for x in 0..<w {
+                                    let idx = row + x
+                                    guard !coreBool[idx], !otherMask[idx],
+                                          dist[idx] <= 2.3,
+                                          resolvedEdge[idx] <= 0.35, resolvedText[idx] <= 0.35 else { continue }
+                                    var posSamples: [(Float, Float, Float, Float)] = []
+                                    var negSamples: [(Float, Float, Float, Float)] = []
+                                    for step in [Float(3.0), Float(4.0), Float(5.0)] {
+                                        let px = Int((Float(x) + step * tx).rounded())
+                                        let py = Int((Float(y) + step * ty).rounded())
+                                        if px >= 0 && px < w && py >= 0 && py < h {
+                                            let pi = py * w + px
+                                            if !exMask[pi] && dist[pi] >= 2.2 && resolvedEdge[pi] <= 0.35 && resolvedText[pi] <= 0.35 {
+                                                posSamples.append((roi.red[pi], roi.green[pi], roi.blue[pi], luma[pi]))
+                                            }
+                                        }
+                                        let nx = Int((Float(x) - step * tx).rounded())
+                                        let ny = Int((Float(y) - step * ty).rounded())
+                                        if nx >= 0 && nx < w && ny >= 0 && ny < h {
+                                            let ni = ny * w + nx
+                                            if !exMask[ni] && dist[ni] >= 2.2 && resolvedEdge[ni] <= 0.35 && resolvedText[ni] <= 0.35 {
+                                                negSamples.append((roi.red[ni], roi.green[ni], roi.blue[ni], luma[ni]))
+                                            }
+                                        }
+                                    }
+                                    if let sp = posSamples.first, let sn = negSamples.first, abs(sp.3 - sn.3) < 0.08 {
+                                        let rr = 0.5 * (sp.0 + sn.0)
+                                        let rg = 0.5 * (sp.1 + sn.1)
+                                        let rb = 0.5 * (sp.2 + sn.2)
+                                        let dr = roi.red[idx] - rr
+                                        let dg = roi.green[idx] - rg
+                                        let db = roi.blue[idx] - rb
+                                        let dl = 0.2126 * dr + 0.7152 * dg + 0.0722 * db
+                                        let rms = sqrt((dr * dr + dg * dg + db * db) / 3.0)
+                                        tanLumaRes[idx] = dl
+                                        tanResMag[idx] = max(abs(dl), rms)
+                                        tanHasRef[idx] = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // Masked 3x3 smoothed residual over non-core, non-other, unshielded pixels so
             // uncorrelated sensor shot noise drops ~2.5x without any bleed from the defect core.
             var smoothResMag = [Float](repeating: 0, count: count)
@@ -283,7 +377,7 @@ public enum HaloRefiner: Sendable {
                             guard nx >= 0, nx < w else { continue }
                             let nIdx = ny * w + nx
                             guard !otherMask[nIdx],
-                                  resolvedEdge[nIdx] <= 0.50, resolvedText[nIdx] <= 0.45 else { continue }
+                                  resolvedEdge[nIdx] <= 0.35, resolvedText[nIdx] <= 0.35 else { continue }
                             let wx: Float = (dx == 0) ? 2.0 : 1.0
                             let wt = wx * wy
                             wSum += wt
@@ -325,7 +419,7 @@ public enum HaloRefiner: Sendable {
                         guard !coreBool[idx], !otherMask[idx] else { continue }
                         let d = dist[idx]
                         guard d > dMin && d <= dMax else { continue }
-                        guard resolvedEdge[idx] <= 0.50 && resolvedText[idx] <= 0.45 else { continue }
+                        guard resolvedEdge[idx] <= 0.35 && resolvedText[idx] <= 0.35 else { continue }
 
                         // Require 8-connectivity to current refined core so growth stays connected to this defect
                         var maxInnerRes: Float = -1
@@ -367,6 +461,15 @@ public enum HaloRefiner: Sendable {
                             if oppRes > usmThresh && oppRes <= 0.65 * peakCoreContrast {
                                 accept = true
                             }
+                        } else if useTangentMode && tanHasRef[idx] && d <= 2.2 {
+                            // Along-tangent PSF skirt check for periodic FDM/brushed & near-edge surfaces
+                            let tMag = tanResMag[idx]
+                            let tSamePol = (tanLumaRes[idx] * coreSign) > 0.0
+                            if tMag > tangentThresh && tSamePol {
+                                if d <= 1.5 || tMag <= maxInnerRes * 0.96 + 0.008 {
+                                    accept = true
+                                }
+                            }
                         }
 
                         if accept {
@@ -386,15 +489,30 @@ public enum HaloRefiner: Sendable {
             }
         }
 
-        // Smooth raised-cosine featherAlpha outside the refined core mask (expanded proportionally for defocus blur)
+        // Compute clean border reference luma to block outer feathering across unshielded studio borders.
+        let borderRefLuma: Float
+        if let cleanRingMeanLuma {
+            borderRefLuma = cleanRingMeanLuma
+        } else {
+            var bSum: Double = 0
+            var bCnt = 0
+            for i in 0..<count where !coreBool[i] && !otherMask[i] && dist[i] >= 1.0 && dist[i] <= 3.0 && resolvedEdge[i] <= 0.35 && resolvedText[i] <= 0.35 {
+                bSum += Double(luma[i])
+                bCnt += 1
+            }
+            borderRefLuma = bCnt > 0 ? Float(bSum / Double(bCnt)) : 0.5
+        }
+        let borderLumaTol = max(0.06, 4.0 * bgSigma)
+
+        // Smooth raised-cosine featherAlpha outside the refined core mask (strictly bounded, zero unconditional dark-ground bloat)
         let effectiveFRad: Float = fRad > 0.01
-            ? fRad + min(6.0, 0.75 * excessBlur) + (coreSign > 0.0 ? 0.35 * darkGroundFactor : 0.0)
+            ? min(fRad, 1.25) + min(4.0, 0.50 * excessBlur)
             : 0.0
         var featherAlpha = MaskProcessor.computeFeatherAlpha(coreMask: coreBitMask, featherRadius: effectiveFRad, mode: .cosine)
 
-        // Strictly prevent added feathering from bleeding across structural edges or text shields
+        // Strictly prevent added feathering from bleeding across structural edges, text shields, or sharp tonal steps
         for i in 0..<count where !coreBool[i] && featherAlpha[i] > 0.0 {
-            if resolvedEdge[i] > 0.50 || resolvedText[i] > 0.45 || otherMask[i] {
+            if resolvedEdge[i] > 0.35 || resolvedText[i] > 0.35 || otherMask[i] || abs(luma[i] - borderRefLuma) > borderLumaTol {
                 featherAlpha[i] = 0.0
             }
         }

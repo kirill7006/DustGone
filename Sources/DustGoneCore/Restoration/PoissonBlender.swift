@@ -26,24 +26,7 @@ public struct PoissonBlender: Sendable {
         let height = base.rect.height
         guard width > 0, height > 0 else { return base }
 
-        var redCoords: [(x: Int, y: Int, idx: Int)] = []
-        var blackCoords: [(x: Int, y: Int, idx: Int)] = []
-        redCoords.reserveCapacity(base.rect.area / 4)
-        blackCoords.reserveCapacity(base.rect.area / 4)
-
-        for y in 0..<height {
-            let row = y * width
-            for x in 0..<width {
-                let idx = row + x
-                if coreMask[idx] {
-                    if ((x + y) & 1) == 0 {
-                        redCoords.append((x, y, idx))
-                    } else {
-                        blackCoords.append((x, y, idx))
-                    }
-                }
-            }
-        }
+        let (redCoords, blackCoords) = buildRedBlackCoords(coreMask: coreMask, width: width, height: height)
 
         if redCoords.isEmpty && blackCoords.isEmpty {
             return base
@@ -119,24 +102,7 @@ public struct PoissonBlender: Sendable {
         let height = smoothBase.rect.height
         guard width > 0, height > 0 else { return boundaryROI }
 
-        var redCoords: [(x: Int, y: Int, idx: Int)] = []
-        var blackCoords: [(x: Int, y: Int, idx: Int)] = []
-        redCoords.reserveCapacity(smoothBase.rect.area / 4)
-        blackCoords.reserveCapacity(smoothBase.rect.area / 4)
-
-        for y in 0..<height {
-            let row = y * width
-            for x in 0..<width {
-                let idx = row + x
-                if coreMask[idx] {
-                    if ((x + y) & 1) == 0 {
-                        redCoords.append((x, y, idx))
-                    } else {
-                        blackCoords.append((x, y, idx))
-                    }
-                }
-            }
-        }
+        let (redCoords, blackCoords) = buildRedBlackCoords(coreMask: coreMask, width: width, height: height)
 
         if redCoords.isEmpty && blackCoords.isEmpty {
             return boundaryROI
@@ -187,6 +153,209 @@ public struct PoissonBlender: Sendable {
         )
 
         return PlanarFloatROI(rect: boundaryROI.rect, red: rOut, green: gOut, blue: bOut)
+    }
+
+    /// Georgiev / Pérez Dirichlet gradient-domain Poisson healing (`(Delta - lambda) u = div(v) - lambda * donor`).
+    /// Solves on `coreMask` with exact Dirichlet boundary `u = target` on `!coreMask`, matching boundary tone/exposure
+    /// seamlessly while preserving interior `donor` gradients (or mixed `target`/`donor` gradients across `!coreMask`).
+    /// Pixels outside `coreMask` remain bit-identical to `target`.
+    public static func seamlessHeal(
+        donor: PlanarFloatROI,
+        target: PlanarFloatROI,
+        coreMask: [Bool],
+        mixedGradients: Bool = false,
+        lambda: Float = 0.0,
+        maxIterations: Int = 320,
+        tolerance: Float = 1e-5,
+        clampMargin: Float = 0.05
+    ) -> PlanarFloatROI {
+        precondition(donor.rect == target.rect, "donor and target rects must match")
+        precondition(coreMask.count == target.rect.area, "coreMask count must equal roi.rect.area")
+
+        let width = target.rect.width
+        let height = target.rect.height
+        guard width > 0, height > 0 else { return target }
+
+        let (redCoords, blackCoords) = buildRedBlackCoords(coreMask: coreMask, width: width, height: height)
+        if redCoords.isEmpty && blackCoords.isEmpty {
+            return target
+        }
+
+        let safeLambda = max(0.0, lambda)
+        let rOut = solveSeamlessChannel(
+            donor: donor.red,
+            target: target.red,
+            coreMask: coreMask,
+            width: width,
+            height: height,
+            redCoords: redCoords,
+            blackCoords: blackCoords,
+            mixedGradients: mixedGradients,
+            lambda: safeLambda,
+            maxIterations: maxIterations,
+            tolerance: tolerance,
+            clampMargin: clampMargin
+        )
+        let gOut = solveSeamlessChannel(
+            donor: donor.green,
+            target: target.green,
+            coreMask: coreMask,
+            width: width,
+            height: height,
+            redCoords: redCoords,
+            blackCoords: blackCoords,
+            mixedGradients: mixedGradients,
+            lambda: safeLambda,
+            maxIterations: maxIterations,
+            tolerance: tolerance,
+            clampMargin: clampMargin
+        )
+        let bOut = solveSeamlessChannel(
+            donor: donor.blue,
+            target: target.blue,
+            coreMask: coreMask,
+            width: width,
+            height: height,
+            redCoords: redCoords,
+            blackCoords: blackCoords,
+            mixedGradients: mixedGradients,
+            lambda: safeLambda,
+            maxIterations: maxIterations,
+            tolerance: tolerance,
+            clampMargin: clampMargin
+        )
+
+        return PlanarFloatROI(rect: target.rect, red: rOut, green: gOut, blue: bOut)
+    }
+
+    private static func buildRedBlackCoords(
+        coreMask: [Bool],
+        width: Int,
+        height: Int
+    ) -> (red: [(x: Int, y: Int, idx: Int)], black: [(x: Int, y: Int, idx: Int)]) {
+        var redCoords: [(x: Int, y: Int, idx: Int)] = []
+        var blackCoords: [(x: Int, y: Int, idx: Int)] = []
+        redCoords.reserveCapacity((width * height) / 4)
+        blackCoords.reserveCapacity((width * height) / 4)
+
+        for y in 0..<height {
+            let row = y * width
+            for x in 0..<width {
+                let idx = row + x
+                if coreMask[idx] {
+                    if ((x + y) & 1) == 0 {
+                        redCoords.append((x, y, idx))
+                    } else {
+                        blackCoords.append((x, y, idx))
+                    }
+                }
+            }
+        }
+        return (redCoords, blackCoords)
+    }
+
+    private static func boundaryValueBounds(
+        boundary: [Float],
+        coreMask: [Bool],
+        clampMargin: Float
+    ) -> (low: Float, high: Float)? {
+        var minKnown = Float.greatestFiniteMagnitude
+        var maxKnown = -Float.greatestFiniteMagnitude
+        var hasKnown = false
+        for i in 0..<boundary.count where !coreMask[i] {
+            let v = boundary[i]
+            if v < minKnown { minKnown = v }
+            if v > maxKnown { maxKnown = v }
+            hasKnown = true
+        }
+        guard hasKnown else { return nil }
+        let floorLimit = min(0.0, minKnown)
+        let ceilLimit = max(1.0, maxKnown)
+        let span = max(0.0, maxKnown - minKnown)
+        let slack = max(clampMargin, 0.12 * span + 0.015)
+        return (max(floorLimit, minKnown - slack), min(ceilLimit, maxKnown + slack))
+    }
+
+    private static func solveSeamlessChannel(
+        donor: [Float],
+        target: [Float],
+        coreMask: [Bool],
+        width: Int,
+        height: Int,
+        redCoords: [(x: Int, y: Int, idx: Int)],
+        blackCoords: [(x: Int, y: Int, idx: Int)],
+        mixedGradients: Bool,
+        lambda: Float,
+        maxIterations: Int,
+        tolerance: Float,
+        clampMargin: Float
+    ) -> [Float] {
+        guard let bounds = boundaryValueBounds(boundary: target, coreMask: coreMask, clampMargin: clampMargin) else {
+            return target
+        }
+
+        let count = width * height
+        var rhs = [Float](repeating: 0, count: count)
+        var neighborCounts = [Float](repeating: 4.0, count: count)
+
+        donor.withUnsafeBufferPointer { dBuf in
+            target.withUnsafeBufferPointer { tBuf in
+                guard let dPtr = dBuf.baseAddress, let tPtr = tBuf.baseAddress else { return }
+
+                @inline(__always)
+                func computeRHS(_ c: (x: Int, y: Int, idx: Int)) {
+                    let i = c.idx
+                    let dCenter = dPtr[i]
+                    let tCenter = tPtr[i]
+                    var divGrad: Float = 0.0
+                    var nCount: Float = 0.0
+
+                    let neighbors: [Int] = [
+                        c.x > 0 ? i - 1 : -1,
+                        c.x + 1 < width ? i + 1 : -1,
+                        c.y > 0 ? i - width : -1,
+                        c.y + 1 < height ? i + width : -1
+                    ]
+                    for q in neighbors where q >= 0 {
+                        let dGrad = dPtr[q] - dCenter
+                        if mixedGradients && !coreMask[q] {
+                            let tGrad = tPtr[q] - tCenter
+                            divGrad += fabsf(tGrad) > fabsf(dGrad) ? tGrad : dGrad
+                        } else {
+                            divGrad += dGrad
+                        }
+                        nCount += 1.0
+                    }
+
+                    rhs[i] = divGrad - lambda * dCenter
+                    neighborCounts[i] = max(1.0, nCount)
+                }
+
+                for c in redCoords { computeRHS(c) }
+                for c in blackCoords { computeRHS(c) }
+            }
+        }
+
+        var u = target
+        for c in redCoords { u[c.idx] = min(max(donor[c.idx], bounds.low), bounds.high) }
+        for c in blackCoords { u[c.idx] = min(max(donor[c.idx], bounds.low), bounds.high) }
+
+        return runRedBlackSOR(
+            u: &u,
+            boundary: target,
+            rhs: rhs,
+            neighborCounts: neighborCounts,
+            coreMask: coreMask,
+            width: width,
+            height: height,
+            redCoords: redCoords,
+            blackCoords: blackCoords,
+            lambda: lambda,
+            lowBound: bounds.low,
+            highBound: bounds.high,
+            maxIterations: maxIterations,
+            tolerance: tolerance
+        )
     }
 
     private static func solveChannel(
@@ -305,7 +474,6 @@ public struct PoissonBlender: Sendable {
             }
         }
 
-        // Warm-start interior at base + hfZeroMean, and set exterior to exact Dirichlet boundary
         var u = boundary
         for c in redCoords {
             u[c.idx] = min(max(base[c.idx] + hfZeroMean[c.idx], lowBound), highBound)
@@ -314,6 +482,41 @@ public struct PoissonBlender: Sendable {
             u[c.idx] = min(max(base[c.idx] + hfZeroMean[c.idx], lowBound), highBound)
         }
 
+        return runRedBlackSOR(
+            u: &u,
+            boundary: boundary,
+            rhs: rhs,
+            neighborCounts: neighborCounts,
+            coreMask: coreMask,
+            width: width,
+            height: height,
+            redCoords: redCoords,
+            blackCoords: blackCoords,
+            lambda: lambda,
+            lowBound: lowBound,
+            highBound: highBound,
+            maxIterations: maxIterations,
+            tolerance: tolerance
+        )
+    }
+
+    private static func runRedBlackSOR(
+        u: inout [Float],
+        boundary: [Float],
+        rhs: [Float],
+        neighborCounts: [Float],
+        coreMask: [Bool],
+        width: Int,
+        height: Int,
+        redCoords: [(x: Int, y: Int, idx: Int)],
+        blackCoords: [(x: Int, y: Int, idx: Int)],
+        lambda: Float,
+        lowBound: Float,
+        highBound: Float,
+        maxIterations: Int,
+        tolerance: Float
+    ) -> [Float] {
+        let count = width * height
         let omega: Float = lambda > 0.05 ? 1.68 : 1.78
         u.withUnsafeMutableBufferPointer { uBuf in
             rhs.withUnsafeBufferPointer { rhsBuf in

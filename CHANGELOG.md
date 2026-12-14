@@ -4,6 +4,33 @@ All notable changes to **DustGone** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-15
+
+Precision Restoration & Zero-Clean-Neighbor-Collateral Upgrade (`FrequencySelectiveInpainter` via `vDSP_fft2d_zop`, `PoissonBlender.seamlessHeal`, Single-Pass `HaloRefiner`, Scene-Linear Fractional Blending, Criminisi + Top-3 `PatchTextureInpainter`, and `bench-restore`).
+
+### Added
+
+- **Frequency Selective Reconstruction (`Sources/DustGoneCore/Restoration/FrequencySelectiveInpainter.swift`):**
+  - Implemented Seiler & Kaup IEEE TIP 2015 Frequency Selective Reconstruction via `Accelerate` 2D FFT (`vDSP_fft2d_zop`) using `32×32` / `64×64` blocks and confidence-ordered overlapping `32×32` progressive tiles, exact 2×2 Hermitian conjugate Gram updates (zero inner-loop FFTs), and a 4-neighbor geodesic edge barrier (`edgeShield` / `textShield` / raw RGB jump). Wired `.frequencySelective` into `RestorationAlgorithm`, `RestorationRouter`, CLI (`--algorithm frequencySelective`), `MCPServer`, `InspectorView`, and EN/RU `Localizable.strings`.
+- **Georgiev / Pérez Exact Dirichlet `PoissonBlender.seamlessHeal` (`PoissonBlender.swift`):**
+  - Added Red-Black SOR gradient-domain solver `seamlessHeal(donor:target:coreMask:mixedGradients:lambda:)` eliminating donor exposure offsets cleanly while preserving exact Dirichlet boundaries outside `coreMask`.
+- **Restoration Benchmark Subcommand (`Sources/DustGoneCLI/RestorationBenchmarker.swift`, `dustgone bench-restore`):**
+  - Added reproducible 8-regime 16-bit restoration & clean-neighbor harness (`smooth_16bit_ramp`, `fdm_0deg`, `fdm_35deg`, `fdm_curved`, `near_edge_1px`, `optical_halo_usm`, `curved_hair`, `real_macro_patches`) with 400%-zoomed comparison strips and `trueCleanCollateralRatio` / `trueCleanRingPSNR` telemetry.
+- **New Unit Tests (`Tests/DustGoneTests/V070RestorationPrecisionTests.swift`):**
+  - Added 6 tests verifying FSR periodic ridge quality & geodesic edge barriers, `PoissonBlender.seamlessHeal`, `isHaloRefined` zero double-growth invariance, noise-free `DirectionalLayerInpainter` precision, and scene-linear fractional blending (**`60/60`** total tests pass).
+
+### Improved & Fixed
+
+- **Zero Clean-Neighbor Collateral & Single-Pass `HaloRefiner` (`DefectDetector.swift`, `HaloRefiner.swift`, `RestorationRouter.swift`):**
+  - Added `DefectCandidate.isHaloRefined` so candidates refined at detection time are not re-grown inside `RestorationRouter`; excluded outer low-alpha `featherAlpha` pixels from `combinedMask` for automatic defects; tightened `HaloRefiner` shield cutoffs (`0.35`), removed dark-ground feather bloat, added a clean-annulus tangent reference (`bgSigma > 0.012`), and clamped false high `estimateLocalDefocusSigma` on featureless 16-bit gradients.
+  - Added shared `blendFractionalInLinearLightIfNeeded` so fractional opacity mixes in scene-linear Float32 light prior to delinearization.
+- **Upgraded Classical Inpainters & Evidence-Driven `RestorationRouter` (`PatchTextureInpainter.swift`, `DirectionalLayerInpainter.swift`, `HarmonicInpainter.swift`, `RestorationRouter.swift`):**
+  - Upgraded `PatchTextureInpainter` to Criminisi priority (`C(p) * D(p)`), Top-3 Boltzmann-weighted donor blending, `seamlessHeal` boundary integration, noise-gated synthesis (`stdDev > 0.0012`), and `1.00×` crispness matching (removing `1.12×` unsharp overshoot).
+  - Filtered `HarmonicInpainter` Phase 2 outer ring to prevent Biharmonic inward halo bowls, guarded `DirectionalLayerInpainter` endpoints against `1 px` dust skirts without injecting fake grain on clean ramps, and routed near-edge (`nearProtectedEdge`) + small non-glass specks (`<= 36 px`) to `.frequencySelective`, curved non-FDM hairs to `.patchTexture`, FDM hairs to `.directional`, and FDM specks (`<= 650 px`) to `.patchTexture`.
+  - Measured `v0.7.0` improvements (`adaptive` vs `v0.6.0` baseline): PSNR **`45.61 → 46.21 dB`**, dE2000 **`0.92/1.80 → 0.90/1.75`**, Collateral Ratio **`1.763 → 0.248` (`-85.9%`)**, `TrueCleanCollateralRatio = 0.027`, **`TrueCleanRingPSNR = 70.85 dB`**, `OutDiff = 0`.
+- **Release `v0.7.0` Verification:**
+  - `build/Release/DustGone.app` (`230 MB`, ad-hoc signed, `codesign --verify --deep --strict` pass), `DustSegANE` `93.1%` ANE (`637/684` ops, `0` CPU), `--gui-functional-test` & `--verify-windowgroup-inspector` `passed: true` (`23/24` hitTested, `0` errors), 24 MP RSS `1,740.1 MB` / 60 MP RSS `2,080.8 MB`, and `/usr/bin/leaks --atExit` **`0 leaks for 0 total leaked bytes`**.
+
 ## [0.6.0] - 2026-12-15
 
 ConvNeXt-Small ANE Semantic Detector (`93.1%` ANE, Zero BatchNorm), Sub-50 ms `QuantizedProbabilityCache`, One-Click `SessionCalibrationAdapter` ("Calibrate for Series"), Single-Click Bidirectional Geodesic Hair Trace, and Phase 5 LaMa A/B/C Evaluation.

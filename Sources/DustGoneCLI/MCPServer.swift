@@ -49,7 +49,7 @@ public enum MCPServer {
                     ],
                     "serverInfo": [
                         "name": "dustgone",
-                        "version": "0.6.0"
+                        "version": "0.7.0"
                     ]
                 ]
             ]
@@ -138,7 +138,7 @@ public enum MCPServer {
                         "dustLightDetection": ["type": "boolean", "description": "Enable bright dust detection"],
                         "dustDarkDetection": ["type": "boolean", "description": "Enable dark dust detection"],
                         "textProtectionStrength": ["type": "number", "description": "Text & digit protection strength 0.0-1.0"],
-                        "algorithm": ["type": "string", "description": "Restoration algorithm override (adaptive, harmonic, directional, telea, navierStokes, patchTexture, lamaCoreML)"],
+                        "algorithm": ["type": "string", "description": "Restoration algorithm override (adaptive, harmonic, directional, frequencySelective, telea, navierStokes, patchTexture, lamaCoreML)"],
                         "allowML": ["type": "boolean", "description": "Allow optional CoreML LaMaFP32 model when available"],
                         "useANECascade": ["type": "boolean", "description": "Enable Stage 2 ANE semantic cascade classifier (default: true)"],
                         "haloRefinementStrength": ["type": "number", "description": "HaloRefiner optical+USM halo capture strength 0.0-1.0 (default: 0.75)"],

@@ -189,6 +189,7 @@
 "algo.adaptive" = "Адаптивный (реком.)";
 "algo.harmonic" = "Гармонический (16 бит)";
 "algo.directional" = "Направленный";
+"algo.frequencySelective" = "Частотная реконструкция (FSR)";
 "algo.telea" = "Быстрый марш (Telea)";
 "algo.navierStokes" = "Навье — Стокс";
 "algo.patchTexture" = "Текстурные патчи";

@@ -189,6 +189,7 @@
 "algo.adaptive" = "Adaptive (Recommended)";
 "algo.harmonic" = "Harmonic (16-bit)";
 "algo.directional" = "Directional Anisotropic";
+"algo.frequencySelective" = "Frequency Selective (FSR)";
 "algo.telea" = "Fast Marching (Telea)";
 "algo.navierStokes" = "Navier-Stokes";
 "algo.patchTexture" = "Patch Texture";
