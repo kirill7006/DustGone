@@ -97,13 +97,14 @@ public enum MaterialZoneClassifier: Sendable {
         var glassGrid = analysis.glassGrid
         let glassDigitProtectGrid = analysis.glassDigitProtectGrid
 
-        // Compute inward chamfer safety margin (~14 full-res px from outer subject boundary)
-        // for .materialFDM and .materialPlastic when subjectZone is provided.
+        // Keep inward perimeter margin <= 2 full-res px so near-edge dust and hairs stay inside material zones.
         var interiorFromSubject = insideSubject
         if subjectZone != nil && min(analysisRect.width, analysisRect.height) >= 128 {
-            let baseMargin: Float = min(analysisRect.width, analysisRect.height) >= 256 ? 14.0 : 10.0
-            let marginGrid = max(1, Int((baseMargin * scale).rounded()))
-            erodeFromZeros(&interiorFromSubject, width: gridW, height: gridH, radius: marginGrid)
+            let baseMargin: Float = 2.0
+            let marginGrid = Int((baseMargin * scale).rounded())
+            if marginGrid > 0 {
+                erodeFromZeros(&interiorFromSubject, width: gridW, height: gridH, radius: marginGrid)
+            }
         }
 
         // Safety buffer around glass/LCD so metal/brushedMetal never steal LCD borders or digits.
@@ -425,6 +426,7 @@ public enum MaterialZoneClassifier: Sendable {
 
         var glassGrid = [UInt8](repeating: 0, count: count)
         var strokeInd = [Float](repeating: 0, count: count)
+        var activeStrokeInd = [Float](repeating: 0, count: count)
         let oppOffset = max(7, min(14, Int((14.0 * scale).rounded())))
         for y in 0..<gridH {
             let row = y * gridW
@@ -433,39 +435,73 @@ public enum MaterialZoneClassifier: Sendable {
             for x in 0..<gridW {
                 let i = row + x
                 guard insideSubject[i] != 0 else { continue }
-                if !passiveLCDOnly && meanL[i] <= 0.28 && meanChroma[i] <= 0.08 && localStd[i] <= 0.024 && coherence[i] < 0.34 {
-                    glassGrid[i] = 1
-                }
                 let xL = max(0, x - oppOffset)
                 let xR = min(gridW - 1, x + oppOffset)
                 let hMin = min(meanL[row + xL], meanL[row + xR])
+                let hMax = max(meanL[row + xL], meanL[row + xR])
                 let hStdMax = max(localStd[row + xL], localStd[row + xR])
+                let hChromaMax = max(meanChroma[row + xL], meanChroma[row + xR])
+                let hInSubj = insideSubject[row + xL] != 0 && insideSubject[row + xR] != 0
                 let vMin = min(meanL[yUp + x], meanL[yDn + x])
+                let vMax = max(meanL[yUp + x], meanL[yDn + x])
                 let vStdMax = max(localStd[yUp + x], localStd[yDn + x])
-                let hasUniformOppH = (hMin - luma[i]) >= 0.045 && hStdMax <= 0.075
-                let hasUniformOppV = (vMin - luma[i]) >= 0.045 && vStdMax <= 0.075
+                let vChromaMax = max(meanChroma[yUp + x], meanChroma[yDn + x])
+                let vInSubj = insideSubject[yUp + x] != 0 && insideSubject[yDn + x] != 0
+                let hasUniformOppH = hInSubj && (hMin - luma[i]) >= 0.045 && hStdMax <= 0.035 && hChromaMax <= 0.14
+                let hasUniformOppV = vInSubj && (vMin - luma[i]) >= 0.045 && vStdMax <= 0.035 && vChromaMax <= 0.14
                 let darkDrop = bgMeanL[i] - luma[i]
-                if bgMeanL[i] >= 0.14
+                if bgMeanL[i] >= 0.17
                     && darkDrop >= 0.055
                     && (hasUniformOppH || hasUniformOppV)
                     && (gradMag[i] >= 0.022 || darkDrop >= 0.085)
-                    && meanChroma[i] <= 0.22
-                    && coherence[i] < 0.44
+                    && meanChroma[i] <= 0.14
+                    && coherence[i] < 0.30
                 {
                     strokeInd[i] = 1.0
+                }
+                if !passiveLCDOnly {
+                    let brightRise = luma[i] - bgMeanL[i]
+                    let hasDarkOppH = hInSubj && hMax <= 0.28 && (luma[i] - hMax) >= 0.25 && hStdMax <= 0.025
+                    let hasDarkOppV = vInSubj && vMax <= 0.28 && (luma[i] - vMax) >= 0.25 && vStdMax <= 0.025
+                    if luma[i] >= 0.45
+                        && bgMeanL[i] <= 0.34
+                        && brightRise >= 0.25
+                        && (hasDarkOppH || hasDarkOppV)
+                        && (gradMag[i] >= 0.022 || brightRise >= 0.30)
+                        && meanChroma[i] <= 0.18
+                        && coherence[i] < 0.28
+                    {
+                        activeStrokeInd[i] = 1.0
+                    }
                 }
             }
         }
 
         let strokeDensity = boxBlur(strokeInd, width: gridW, height: gridH, radius: 18)
+        let activeStrokeDensity = passiveLCDOnly
+            ? [Float](repeating: 0, count: count)
+            : boxBlur(activeStrokeInd, width: gridW, height: gridH, radius: 18)
+
         var lcdCluster = [UInt8](repeating: 0, count: count)
         var lcdUniform = [UInt8](repeating: 0, count: count)
+        var activeCluster = [UInt8](repeating: 0, count: count)
+        var activeUniform = [UInt8](repeating: 0, count: count)
         for i in 0..<count where insideSubject[i] != 0 {
-            let maxAllowedStd: Float = strokeDensity[i] >= 0.030 ? 0.145 : 0.085
-            if coherence[i] < 0.44 && meanChroma[i] <= 0.22 && localStd[i] <= maxAllowedStd {
+            let maxAllowedStd: Float = strokeDensity[i] >= 0.030 ? 0.145 : 0.055
+            if coherence[i] < 0.32 && meanChroma[i] <= 0.22 && localStd[i] <= maxAllowedStd {
                 lcdUniform[i] = 1
                 if strokeDensity[i] >= 0.034 {
                     lcdCluster[i] = 1
+                }
+            }
+            if !passiveLCDOnly {
+                let maxActiveStd: Float = activeStrokeDensity[i] >= 0.020 ? 0.20 : 0.028
+                let panelLuma = activeStrokeDensity[i] >= 0.020 ? bgMeanL[i] : meanL[i]
+                if coherence[i] < 0.30 && panelLuma <= 0.32 && meanChroma[i] <= 0.12 && localStd[i] <= maxActiveStd {
+                    activeUniform[i] = 1
+                    if activeStrokeDensity[i] >= 0.022 {
+                        activeCluster[i] = 1
+                    }
                 }
             }
         }
@@ -475,7 +511,7 @@ public enum MaterialZoneClassifier: Sendable {
             bgLuma: bgMeanL,
             width: gridW,
             height: gridH,
-            maxLumaDrift: 0.18
+            maxLumaDrift: 0.09
         )
         if lcdGrown.contains(where: { $0 != 0 }) {
             morphClose(&lcdGrown, width: gridW, height: gridH, iterations: 3)
@@ -484,7 +520,25 @@ public enum MaterialZoneClassifier: Sendable {
                 lcdGrown[i] = 0
             }
         }
-        for i in 0..<count where lcdGrown[i] != 0 {
+        var activeLcdGrown = [UInt8](repeating: 0, count: count)
+        if !passiveLCDOnly {
+            activeLcdGrown = growConnectedMask(
+                seeds: activeCluster,
+                domain: activeUniform,
+                bgLuma: bgMeanL,
+                width: gridW,
+                height: gridH,
+                maxLumaDrift: 0.08
+            )
+            if activeLcdGrown.contains(where: { $0 != 0 }) {
+                morphClose(&activeLcdGrown, width: gridW, height: gridH, iterations: 3)
+                fillEnclosedHolesInMask(&activeLcdGrown, width: gridW, height: gridH, maxHolePixels: max(32, subjectPixels / 4))
+                for i in 0..<count where insideSubject[i] == 0 {
+                    activeLcdGrown[i] = 0
+                }
+            }
+        }
+        for i in 0..<count where lcdGrown[i] != 0 || activeLcdGrown[i] != 0 {
             glassGrid[i] = 1
         }
 
@@ -492,8 +546,27 @@ public enum MaterialZoneClassifier: Sendable {
         let minGlassPixels = max(64, Int(Float(subjectPixels) * 0.015))
         keepLargeComponents(&glassGrid, width: gridW, height: gridH, minArea: minGlassPixels)
         fillEnclosedHolesInMask(&glassGrid, width: gridW, height: gridH, maxHolePixels: max(32, subjectPixels / 4))
+        keepSolidComponents(&glassGrid, width: gridW, height: gridH, minSolidity: 0.55)
         for i in 0..<count where insideSubject[i] == 0 {
             glassGrid[i] = 0
+        }
+
+        // Verify each candidate glass panel genuinely contains >= 2 compact interior digit/glyph strokes
+        // so curved dark stands or single seam shadows never turn into .materialGlass / Display Digits Protect.
+        if glassGrid.contains(where: { $0 != 0 }) {
+            var strokeUnion = [UInt8](repeating: 0, count: count)
+            for i in 0..<count where glassGrid[i] != 0 {
+                if strokeInd[i] > 0.5 || activeStrokeInd[i] > 0.5 {
+                    strokeUnion[i] = 1
+                }
+            }
+            verifyGlassPanelsHaveMultipleInteriorStrokes(
+                &glassGrid,
+                strokes: strokeUnion,
+                width: gridW,
+                height: gridH,
+                minStrokeComponents: 2
+            )
         }
 
         var glassDigitProtectGrid = [UInt8](repeating: 0, count: count)
@@ -510,7 +583,7 @@ public enum MaterialZoneClassifier: Sendable {
                     let darkDelta = bgL - luma[i]
                     let brightDelta = luma[i] - bgL
                     if (lcdGrown[i] != 0 || bgL >= 0.26)
-                        && bgL >= 0.14
+                        && bgL >= 0.17
                         && (darkDelta >= 0.055 || (darkDelta >= 0.038 && gradMag[i] >= 0.018)) {
                         rawPassiveDigits[i] = 1
                     } else if !passiveLCDOnly && brightDelta >= 0.14 && (gradMag[i] >= 0.030 || localStd[i] >= 0.045) {
@@ -551,7 +624,7 @@ public enum MaterialZoneClassifier: Sendable {
                     protCount += 1
                 }
             }
-            if glassCount > 0 && Float(protCount) / Float(glassCount) > 0.42 {
+            if glassCount > 0 && Float(protCount) / Float(glassCount) > 0.35 {
                 for i in 0..<count {
                     glassDigitProtectGrid[i] = 0
                 }
@@ -613,7 +686,7 @@ public enum MaterialZoneClassifier: Sendable {
                 let idx = queue[head]
                 head += 1
                 component.append(idx)
-                if lcdGrown[idx] != 0 && bgMeanL[idx] >= 0.14 && strokeDensity[idx] >= 0.034 {
+                if lcdGrown[idx] != 0 && bgMeanL[idx] >= 0.17 && strokeDensity[idx] >= 0.034 {
                     inPassiveLCD = true
                 }
                 let x = idx % width
@@ -1125,6 +1198,130 @@ public enum MaterialZoneClassifier: Sendable {
             if !touchesBorder && component.count <= maxHolePixels {
                 for idx in component {
                     mask[idx] = 1
+                }
+            }
+        }
+    }
+
+    private static func keepSolidComponents(
+        _ mask: inout [UInt8],
+        width: Int,
+        height: Int,
+        minSolidity: Float
+    ) {
+        let count = width * height
+        var visited = [UInt8](repeating: 0, count: count)
+        var queue = [Int]()
+        var component = [Int]()
+        for start in 0..<count where mask[start] != 0 && visited[start] == 0 {
+            queue.removeAll(keepingCapacity: true)
+            component.removeAll(keepingCapacity: true)
+            visited[start] = 1
+            queue.append(start)
+            var minX = width, minY = height, maxX = -1, maxY = -1
+            var head = 0
+            while head < queue.count {
+                let idx = queue[head]
+                head += 1
+                component.append(idx)
+                let x = idx % width
+                let y = idx / width
+                if x < minX { minX = x }
+                if x > maxX { maxX = x }
+                if y < minY { minY = y }
+                if y > maxY { maxY = y }
+                if x > 0 && mask[idx - 1] != 0 && visited[idx - 1] == 0 { visited[idx - 1] = 1; queue.append(idx - 1) }
+                if x + 1 < width && mask[idx + 1] != 0 && visited[idx + 1] == 0 { visited[idx + 1] = 1; queue.append(idx + 1) }
+                if y > 0 && mask[idx - width] != 0 && visited[idx - width] == 0 { visited[idx - width] = 1; queue.append(idx - width) }
+                if y + 1 < height && mask[idx + width] != 0 && visited[idx + width] == 0 { visited[idx + width] = 1; queue.append(idx + width) }
+            }
+            let bboxArea = max(1, (maxX - minX + 1) * (maxY - minY + 1))
+            let solidity = Float(component.count) / Float(bboxArea)
+            if solidity < minSolidity {
+                for idx in component {
+                    mask[idx] = 0
+                }
+            }
+        }
+    }
+
+    private static func verifyGlassPanelsHaveMultipleInteriorStrokes(
+        _ glassGrid: inout [UInt8],
+        strokes: [UInt8],
+        width: Int,
+        height: Int,
+        minStrokeComponents: Int
+    ) {
+        let count = width * height
+        var interiorGlass = glassGrid
+        erodeFromZeros(&interiorGlass, width: width, height: height, radius: 6)
+
+        var strokeVisited = [UInt8](repeating: 0, count: count)
+        var panelVisited = [UInt8](repeating: 0, count: count)
+        var pQueue = [Int]()
+        var pComp = [Int]()
+        var sQueue = [Int]()
+
+        for start in 0..<count where glassGrid[start] != 0 && panelVisited[start] == 0 {
+            pQueue.removeAll(keepingCapacity: true)
+            pComp.removeAll(keepingCapacity: true)
+            panelVisited[start] = 1
+            pQueue.append(start)
+            var minPX = width, minPY = height, maxPX = -1, maxPY = -1
+            var head = 0
+            while head < pQueue.count {
+                let idx = pQueue[head]
+                head += 1
+                pComp.append(idx)
+                let x = idx % width
+                let y = idx / width
+                if x < minPX { minPX = x }
+                if x > maxPX { maxPX = x }
+                if y < minPY { minPY = y }
+                if y > maxPY { maxPY = y }
+                if x > 0 && glassGrid[idx - 1] != 0 && panelVisited[idx - 1] == 0 { panelVisited[idx - 1] = 1; pQueue.append(idx - 1) }
+                if x + 1 < width && glassGrid[idx + 1] != 0 && panelVisited[idx + 1] == 0 { panelVisited[idx + 1] = 1; pQueue.append(idx + 1) }
+                if y > 0 && glassGrid[idx - width] != 0 && panelVisited[idx - width] == 0 { panelVisited[idx - width] = 1; pQueue.append(idx - width) }
+                if y + 1 < height && glassGrid[idx + width] != 0 && panelVisited[idx + width] == 0 { panelVisited[idx + width] = 1; pQueue.append(idx + width) }
+            }
+
+            let panelW = max(1, maxPX - minPX + 1)
+            let panelH = max(1, maxPY - minPY + 1)
+            var compactStrokeCount = 0
+
+            for idx in pComp where interiorGlass[idx] != 0 && strokes[idx] != 0 && strokeVisited[idx] == 0 {
+                sQueue.removeAll(keepingCapacity: true)
+                strokeVisited[idx] = 1
+                sQueue.append(idx)
+                var sHead = 0
+                var sArea = 0
+                var sMinX = width, sMinY = height, sMaxX = -1, sMaxY = -1
+                while sHead < sQueue.count {
+                    let sIdx = sQueue[sHead]
+                    sHead += 1
+                    sArea += 1
+                    let sx = sIdx % width
+                    let sy = sIdx / width
+                    if sx < sMinX { sMinX = sx }
+                    if sx > sMaxX { sMaxX = sx }
+                    if sy < sMinY { sMinY = sy }
+                    if sy > sMaxY { sMaxY = sy }
+                    if sx > 0 && interiorGlass[sIdx - 1] != 0 && strokes[sIdx - 1] != 0 && strokeVisited[sIdx - 1] == 0 { strokeVisited[sIdx - 1] = 1; sQueue.append(sIdx - 1) }
+                    if sx + 1 < width && interiorGlass[sIdx + 1] != 0 && strokes[sIdx + 1] != 0 && strokeVisited[sIdx + 1] == 0 { strokeVisited[sIdx + 1] = 1; sQueue.append(sIdx + 1) }
+                    if sy > 0 && interiorGlass[sIdx - width] != 0 && strokes[sIdx - width] != 0 && strokeVisited[sIdx - width] == 0 { strokeVisited[sIdx - width] = 1; sQueue.append(sIdx - width) }
+                    if sy + 1 < height && interiorGlass[sIdx + width] != 0 && strokes[sIdx + width] != 0 && strokeVisited[sIdx + width] == 0 { strokeVisited[sIdx + width] = 1; sQueue.append(sIdx + width) }
+                }
+                let sw = sMaxX - sMinX + 1
+                let sh = sMaxY - sMinY + 1
+                // Compact character/segment stroke inside panel interior (not a wide geometry seam/chamfer)
+                if sArea >= 6 && Float(sw) <= Float(panelW) * 0.45 && Float(sh) <= Float(panelH) * 0.70 {
+                    compactStrokeCount += 1
+                }
+            }
+
+            if compactStrokeCount < minStrokeComponents {
+                for idx in pComp {
+                    glassGrid[idx] = 0
                 }
             }
         }

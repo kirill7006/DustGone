@@ -617,4 +617,43 @@ final class V050AccuracyAndReliabilityTests: XCTestCase {
         let darkFDMDigitZone = try MaterialZoneClassifier.detectPassiveLCDDigitProtectZone(in: veryDarkFDMBuf)
         XCTAssertNil(darkFDMDigitZone, "Dark black FDM (luma ~ 0.06..0.10) must not produce Display Digits Protect")
     }
+
+    func testDarkMatteNotClassifiedAsGlassAndRimPreserved() throws {
+        let w = 512, h = 512
+        let subjectRect = PixelRect(x: 64, y: 64, width: 384, height: 384)
+        var subjectMask = BitMask(width: subjectRect.width, height: subjectRect.height)
+        for ly in 0..<subjectRect.height {
+            for lx in 0..<subjectRect.width {
+                subjectMask.set(lx, ly, true)
+            }
+        }
+        let subjectZone = RetouchZone(rect: subjectRect, mask: subjectMask, kind: .subjectAuto, name: "Subject")
+
+        // Dark matte plastic + subtle dark FDM ribbing without any LCD digit strokes
+        let buf = makeBuffer16(width: w, height: h) { x, y in
+            if !subjectRect.contains(x: x, y: y) {
+                return (0.72, 0.56, 0.36)
+            }
+            let base: Float = y < 256 ? 0.14 : (0.12 + 0.015 * sinf(Float(y) * 1.1))
+            return (base, base, base + 0.005)
+        }
+
+        let zones = try MaterialZoneClassifier.classifyZones(in: buf, subjectZone: subjectZone)
+        XCTAssertFalse(
+            zones.contains { $0.kind == .materialGlass },
+            "Dark matte plastic/FDM without display digits must not be classified as .materialGlass; got \(zones.map(\.name))"
+        )
+        XCTAssertFalse(
+            zones.contains { $0.kind == .protect && $0.name == "Display Digits Protect" },
+            "Dark matte plastic/FDM must not emit Display Digits Protect"
+        )
+
+        // Material zones must extend close to subject perimeter (not eroded by 14 px)
+        let matZones = zones.filter { $0.kind != .protect }
+        XCTAssertFalse(matZones.isEmpty, "Expected material zones inside dark subject")
+        XCTAssertTrue(
+            matZones.contains { $0.contains(x: subjectRect.x + 5, y: 180) },
+            "Near-perimeter pixels (5 px inside subject boundary) must stay covered by material zones"
+        )
+    }
 }

@@ -2015,9 +2015,9 @@ public enum DefectDetector: Sendable {
                 let out = SpecializedDetectors.detectAllAngleTangent1D(
                     lStar: lStar, tangentField: tangentField, width: width, height: height,
                     inclusionMask: mask, protectMask: explicitProtect, textShield: textShield, edgeShield: edgeShield,
-                    detectBright: settings.dustLightDetection, detectDark: false,
+                    detectBright: settings.dustLightDetection, detectDark: settings.dustDarkDetection,
                     sensitivity: settings.sensitivity, hairSensitivity: settings.hairSensitivity,
-                    halfWindow: 9, edgeErodePx: 12, isBrushedMetal: false,
+                    halfWindow: 9, edgeErodePx: profile == .autoMaterial ? 4 : 12, isBrushedMetal: false,
                     tangentFilterEnabled: settings.tangentFilterEnabled,
                     enableHairTipTracking: settings.enableHairTipTracking
                 )
@@ -2028,7 +2028,7 @@ public enum DefectDetector: Sendable {
                     inclusionMask: mask, protectMask: explicitProtect, textShield: textShield, edgeShield: edgeShield,
                     detectBright: settings.dustLightDetection, detectDark: settings.dustDarkDetection,
                     sensitivity: settings.sensitivity, hairSensitivity: settings.hairSensitivity,
-                    halfWindow: 10, edgeErodePx: 12, isBrushedMetal: false,
+                    halfWindow: 10, edgeErodePx: profile == .autoMaterial ? 4 : 12, isBrushedMetal: false,
                     tangentFilterEnabled: settings.tangentFilterEnabled,
                     enableHairTipTracking: settings.enableHairTipTracking
                 )
@@ -2039,7 +2039,7 @@ public enum DefectDetector: Sendable {
                     inclusionMask: mask, protectMask: explicitProtect, textShield: textShield, edgeShield: edgeShield,
                     detectBright: settings.dustLightDetection, detectDark: settings.dustDarkDetection,
                     sensitivity: settings.sensitivity, hairSensitivity: settings.hairSensitivity,
-                    halfWindow: 10, edgeErodePx: 12, isBrushedMetal: true,
+                    halfWindow: 10, edgeErodePx: profile == .autoMaterial ? 4 : 12, isBrushedMetal: true,
                     tangentFilterEnabled: settings.tangentFilterEnabled,
                     enableHairTipTracking: settings.enableHairTipTracking
                 )
@@ -2049,7 +2049,7 @@ public enum DefectDetector: Sendable {
                     lStar: lStar, tangentField: tangentField, width: width, height: height,
                     isGlassDisplay: true,
                     inclusionMask: mask, protectMask: explicitProtect, textShield: textShield, edgeShield: edgeShield,
-                    detectBright: settings.dustLightDetection, detectDark: false,
+                    detectBright: settings.dustLightDetection, detectDark: settings.dustDarkDetection,
                     sensitivity: settings.sensitivity, hairSensitivity: settings.hairSensitivity,
                     enableHairTipTracking: settings.enableHairTipTracking
                 )

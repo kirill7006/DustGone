@@ -106,12 +106,11 @@ public enum SubjectIsolator: Sendable {
             }
             fillInteriorHoles(&binaryDown, rgba8: downRGBA8, width: downW, height: downH)
 
-            // Trim outer subject perimeter slightly on high-res photos to keep bright chamfer rims
-            // and background-to-subject transitions out of the active inclusion zone.
+            // Keep perimeter trim minimal (<= 2 full-res px) so near-edge hairs and specks remain inside the subject mask.
             let invScaleX = Float(downW) / Float(buffer.width)
             let invScaleY = Float(downH) / Float(buffer.height)
             let erodeDownRadius = max(buffer.width, buffer.height) >= 1024
-                ? max(2, Int((7.0 * min(invScaleX, invScaleY)).rounded()))
+                ? min(1, Int((1.5 * min(invScaleX, invScaleY)).rounded()))
                 : 0
             if erodeDownRadius > 0 {
                 erodeExteriorOnly(&binaryDown, width: downW, height: downH, radius: erodeDownRadius)
@@ -452,7 +451,7 @@ public enum SubjectIsolator: Sendable {
                 let fArea = Float(max(1, component.count))
                 let holeMeanChroma = sumChroma / fArea
                 let l1Dist = abs(sumR / fArea - extMeanR) + abs(sumG / fArea - extMeanG) + abs(sumB / fArea - extMeanB)
-                if holeMeanChroma > 0.16 && l1Dist < 0.18 {
+                if (component.count >= 64 && l1Dist < 0.12) || (holeMeanChroma > 0.14 && l1Dist < 0.20) {
                     continue
                 }
             }
