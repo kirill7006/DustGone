@@ -39,16 +39,36 @@ public struct QuantizedProbabilityCache: Sendable, Equatable {
             let mapW = maps.rect.width
             let dx0 = targetRect.x - maps.rect.x
             let dy0 = targetRect.y - maps.rect.y
-            for ly in 0..<h {
-                let srcRow = (dy0 + ly) * mapW + dx0
-                let dstRow = ly * w
-                for lx in 0..<w {
-                    let sIdx = srcRow + lx
-                    let dIdx = dstRow + lx
-                    bright[dIdx] = Self.quantize(maps.brightDust[sIdx])
-                    dark[dIdx] = Self.quantize(maps.darkDust[sIdx])
-                    hairArr[dIdx] = Self.quantize(maps.hair[sIdx])
-                    prot[dIdx] = Self.quantize(maps.protect[sIdx])
+            maps.brightDust.withUnsafeBufferPointer { bIn in
+                maps.darkDust.withUnsafeBufferPointer { dIn in
+                    maps.hair.withUnsafeBufferPointer { hIn in
+                        maps.protect.withUnsafeBufferPointer { pIn in
+                            bright.withUnsafeMutableBufferPointer { bOut in
+                                dark.withUnsafeMutableBufferPointer { dOut in
+                                    hairArr.withUnsafeMutableBufferPointer { hOut in
+                                        prot.withUnsafeMutableBufferPointer { pOut in
+                                            guard let sB = bIn.baseAddress, let sD = dIn.baseAddress,
+                                                  let sH = hIn.baseAddress, let sP = pIn.baseAddress,
+                                                  let dB = bOut.baseAddress, let dD = dOut.baseAddress,
+                                                  let dH = hOut.baseAddress, let dP = pOut.baseAddress else { return }
+                                            for ly in 0..<h {
+                                                let srcRow = (dy0 + ly) * mapW + dx0
+                                                let dstRow = ly * w
+                                                for lx in 0..<w {
+                                                    let sIdx = srcRow + lx
+                                                    let dIdx = dstRow + lx
+                                                    dB[dIdx] = Self.quantize(sB[sIdx])
+                                                    dD[dIdx] = Self.quantize(sD[sIdx])
+                                                    dH[dIdx] = Self.quantize(sH[sIdx])
+                                                    dP[dIdx] = Self.quantize(sP[sIdx])
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -69,17 +89,35 @@ public struct QuantizedProbabilityCache: Sendable, Equatable {
         let oyDst = overlap.y - rect.y
         let oxSrc = overlap.x - tileCache.rect.x
         let oySrc = overlap.y - tileCache.rect.y
+        let copyW = overlap.width
+        let copyH = overlap.height
 
-        for ly in 0..<overlap.height {
-            let dstRow = (oyDst + ly) * dstW + oxDst
-            let srcRow = (oySrc + ly) * srcW + oxSrc
-            for lx in 0..<overlap.width {
-                let dIdx = dstRow + lx
-                let sIdx = srcRow + lx
-                brightDust[dIdx] = tileCache.brightDust[sIdx]
-                darkDust[dIdx] = tileCache.darkDust[sIdx]
-                hair[dIdx] = tileCache.hair[sIdx]
-                protect[dIdx] = tileCache.protect[sIdx]
+        tileCache.brightDust.withUnsafeBufferPointer { sb in
+            tileCache.darkDust.withUnsafeBufferPointer { sd in
+                tileCache.hair.withUnsafeBufferPointer { sh in
+                    tileCache.protect.withUnsafeBufferPointer { sp in
+                        brightDust.withUnsafeMutableBufferPointer { db in
+                            darkDust.withUnsafeMutableBufferPointer { dd in
+                                hair.withUnsafeMutableBufferPointer { dh in
+                                    protect.withUnsafeMutableBufferPointer { dp in
+                                        guard let sB = sb.baseAddress, let sD = sd.baseAddress,
+                                              let sH = sh.baseAddress, let sP = sp.baseAddress,
+                                              let dB = db.baseAddress, let dD = dd.baseAddress,
+                                              let dH = dh.baseAddress, let dP = dp.baseAddress else { return }
+                                        for ly in 0..<copyH {
+                                            let dOff = (oyDst + ly) * dstW + oxDst
+                                            let sOff = (oySrc + ly) * srcW + oxSrc
+                                            dB.advanced(by: dOff).update(from: sB.advanced(by: sOff), count: copyW)
+                                            dD.advanced(by: dOff).update(from: sD.advanced(by: sOff), count: copyW)
+                                            dH.advanced(by: dOff).update(from: sH.advanced(by: sOff), count: copyW)
+                                            dP.advanced(by: dOff).update(from: sP.advanced(by: sOff), count: copyW)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

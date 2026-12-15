@@ -107,6 +107,7 @@ public enum HairDetector: Sendable {
                                         sm[rowP + x + 1] - sm[rowP + x - 1]
                                         - sm[rowM + x + 1] + sm[rowM + x - 1]
                                     )
+                                    guard abs(lxx) + abs(lyy) + 2.0 * abs(lxy) > 2e-5 else { continue }
 
                                     let trace = lxx + lyy
                                     let diff = lxx - lyy

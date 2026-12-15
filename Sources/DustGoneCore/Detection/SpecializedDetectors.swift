@@ -1308,80 +1308,99 @@ public enum SpecializedDetectors: Sendable {
         let targetRank = (k * k) >> 1
         let inv4095: Float = 1.0 / 4095.0
 
-        var fineHist = [Int32](repeating: 0, count: 4096)
-        var coarseHist = [Int32](repeating: 0, count: 64)
+        struct ConstU16Box: @unchecked Sendable { let ptr: UnsafePointer<UInt16> }
+        struct MutFloatBox: @unchecked Sendable { let ptr: UnsafeMutablePointer<Float> }
+
+        let chunkRows = (count >= 16384 && height >= 64) ? max(32, (height + 3) / 4) : height
+        let numChunks = max(1, (height + chunkRows - 1) / chunkRows)
 
         q.withUnsafeBufferPointer { qPtr in
             out.withUnsafeMutableBufferPointer { oPtr in
-                fineHist.withUnsafeMutableBufferPointer { fPtr in
-                    coarseHist.withUnsafeMutableBufferPointer { cPtr in
-                        guard let qb = qPtr.baseAddress,
-                              let ob = oPtr.baseAddress,
-                              let fh = fPtr.baseAddress,
-                              let ch = cPtr.baseAddress else { return }
+                guard let qb = qPtr.baseAddress, let ob = oPtr.baseAddress else { return }
+                let qBox = ConstU16Box(ptr: qb)
+                let oBox = MutFloatBox(ptr: ob)
 
-                        @inline(__always)
-                        func addBin(_ bin: Int) {
-                            fh[bin] &+= 1
-                            ch[bin >> 6] &+= 1
-                        }
+                let processRows: @Sendable (Int, Int) -> Void = { yStart, yEnd in
+                    let qp = qBox.ptr
+                    let op = oBox.ptr
+                    var fineHist = [Int32](repeating: 0, count: 4096)
+                    var coarseHist = [Int32](repeating: 0, count: 64)
+                    fineHist.withUnsafeMutableBufferPointer { fPtr in
+                        coarseHist.withUnsafeMutableBufferPointer { cPtr in
+                            guard let fh = fPtr.baseAddress, let ch = cPtr.baseAddress else { return }
 
-                        @inline(__always)
-                        func remBin(_ bin: Int) {
-                            fh[bin] &-= 1
-                            ch[bin >> 6] &-= 1
-                        }
-
-                        @inline(__always)
-                        func findMedianBin() -> Int {
-                            var cum: Int32 = 0
-                            var cIdx = 0
-                            let target = Int32(targetRank)
-                            while cIdx < 63 && cum + ch[cIdx] <= target {
-                                cum += ch[cIdx]
-                                cIdx += 1
+                            @inline(__always)
+                            func addBin(_ bin: Int) {
+                                fh[bin] &+= 1
+                                ch[bin >> 6] &+= 1
                             }
-                            var fIdx = cIdx << 6
-                            let fEnd = fIdx + 64
-                            while fIdx < fEnd - 1 && cum + fh[fIdx] <= target {
-                                cum += fh[fIdx]
-                                fIdx += 1
+
+                            @inline(__always)
+                            func remBin(_ bin: Int) {
+                                fh[bin] &-= 1
+                                ch[bin >> 6] &-= 1
                             }
-                            return fIdx
-                        }
 
-                        for y in 0..<height {
-                            memset(fh, 0, 4096 * MemoryLayout<Int32>.stride)
-                            memset(ch, 0, 64 * MemoryLayout<Int32>.stride)
-
-                            // Initialize window for x = 0
-                            for dy in -radius...radius {
-                                let sy = min(max(y + dy, 0), height - 1)
-                                let row = sy * width
-                                for dx in -radius...radius {
-                                    let sx = min(max(dx, 0), width - 1)
-                                    addBin(Int(qb[row + sx]))
+                            @inline(__always)
+                            func findMedianBin() -> Int {
+                                var cum: Int32 = 0
+                                var cIdx = 0
+                                let target = Int32(targetRank)
+                                while cIdx < 63 && cum + ch[cIdx] <= target {
+                                    cum += ch[cIdx]
+                                    cIdx += 1
                                 }
+                                var fIdx = cIdx << 6
+                                let fEnd = fIdx + 64
+                                while fIdx < fEnd - 1 && cum + fh[fIdx] <= target {
+                                    cum += fh[fIdx]
+                                    fIdx += 1
+                                }
+                                return fIdx
                             }
 
-                            let dstRow = y * width
-                            ob[dstRow] = Float(findMedianBin()) * inv4095
+                            for y in yStart..<yEnd {
+                                memset(fh, 0, 4096 * MemoryLayout<Int32>.stride)
+                                memset(ch, 0, 64 * MemoryLayout<Int32>.stride)
 
-                            if width > 1 {
-                                for x in 1..<width {
-                                    let remX = max(0, x - radius - 1)
-                                    let addX = min(width - 1, x + radius)
-                                    for dy in -radius...radius {
-                                        let sy = min(max(y + dy, 0), height - 1)
-                                        let row = sy * width
-                                        remBin(Int(qb[row + remX]))
-                                        addBin(Int(qb[row + addX]))
+                                for dy in -radius...radius {
+                                    let sy = min(max(y + dy, 0), height - 1)
+                                    let row = sy * width
+                                    for dx in -radius...radius {
+                                        let sx = min(max(dx, 0), width - 1)
+                                        addBin(Int(qp[row + sx]))
                                     }
-                                    ob[dstRow + x] = Float(findMedianBin()) * inv4095
+                                }
+
+                                let dstRow = y * width
+                                op[dstRow] = Float(findMedianBin()) * inv4095
+
+                                if width > 1 {
+                                    for x in 1..<width {
+                                        let remX = max(0, x - radius - 1)
+                                        let addX = min(width - 1, x + radius)
+                                        for dy in -radius...radius {
+                                            let sy = min(max(y + dy, 0), height - 1)
+                                            let row = sy * width
+                                            remBin(Int(qp[row + remX]))
+                                            addBin(Int(qp[row + addX]))
+                                        }
+                                        op[dstRow + x] = Float(findMedianBin()) * inv4095
+                                    }
                                 }
                             }
                         }
                     }
+                }
+
+                if numChunks > 1 {
+                    DispatchQueue.concurrentPerform(iterations: numChunks) { chunk in
+                        let y0 = chunk * chunkRows
+                        let y1 = min(height, y0 + chunkRows)
+                        processRows(y0, y1)
+                    }
+                } else {
+                    processRows(0, height)
                 }
             }
         }
@@ -1544,6 +1563,13 @@ public enum SpecializedDetectors: Sendable {
             : [UInt8](repeating: 1, count: count)
         let innerMask = erodeMaskBytes(baseInclusion, width: width, height: height, radius: max(1, edgeErodePx))
         let softInnerMask = erodeMaskBytes(baseInclusion, width: width, height: height, radius: max(1, edgeErodePx / 2))
+        guard innerMask.contains(where: { $0 != 0 }) || softInnerMask.contains(where: { $0 != 0 }) else {
+            return SpecializedDetectionOutput(
+                width: width, height: height,
+                brightDustMask: brightMask, darkDustMask: darkMask,
+                hairMask: hairMask, protectMask: guardMask
+            )
+        }
 
         let effectiveProtect: [UInt8]
         if let protectMask, protectMask.count >= count {
@@ -1798,6 +1824,13 @@ public enum SpecializedDetectors: Sendable {
             : [UInt8](repeating: 1, count: count)
         let innerMask = erodeMaskBytes(baseInclusion, width: width, height: height, radius: 6)
         let softInnerMask = erodeMaskBytes(baseInclusion, width: width, height: height, radius: 3)
+        guard innerMask.contains(where: { $0 != 0 }) || softInnerMask.contains(where: { $0 != 0 }) else {
+            return SpecializedDetectionOutput(
+                width: width, height: height,
+                brightDustMask: brightMask, darkDustMask: darkMask,
+                hairMask: hairMask, protectMask: guardMask
+            )
+        }
 
         var darkProtected = [UInt8](repeating: 0, count: count)
         if isGlassDisplay {
@@ -2011,6 +2044,13 @@ public enum SpecializedDetectors: Sendable {
             : [UInt8](repeating: 1, count: count)
         let innerMask = erodeMaskBytes(baseInclusion, width: width, height: height, radius: 6)
         let softInnerMask = erodeMaskBytes(baseInclusion, width: width, height: height, radius: 3)
+        guard innerMask.contains(where: { $0 != 0 }) || softInnerMask.contains(where: { $0 != 0 }) else {
+            return SpecializedDetectionOutput(
+                width: width, height: height,
+                brightDustMask: brightMask, darkDustMask: darkMask,
+                hairMask: hairMask, protectMask: guardMask
+            )
+        }
         let effectiveProtect: [UInt8] = (protectMask != nil && protectMask!.count >= count)
             ? dilateMaskBytes(protectMask!, width: width, height: height, radius: 2)
             : [UInt8](repeating: 0, count: count)
@@ -2021,8 +2061,8 @@ public enum SpecializedDetectors: Sendable {
         // Multi-scale normalized DoG (approximates scale-normalized LoG across r=1..7px)
         let g1 = MorphologyEngine.gaussianBlur(lStar, width: width, height: height, sigma: 1.0)
         let g2 = MorphologyEngine.gaussianBlur(lStar, width: width, height: height, sigma: 2.2)
-        let g3 = MorphologyEngine.gaussianBlur(lStar, width: width, height: height, sigma: 4.5)
-        let gBg = MorphologyEngine.gaussianBlur(lStar, width: width, height: height, sigma: 9.0)
+        let g3 = MorphologyEngine.gaussianBlurFast(lStar, width: width, height: height, sigma: 4.5)
+        let gBg = MorphologyEngine.gaussianBlurFast(lStar, width: width, height: height, sigma: 9.0)
         let gBgBlur = MorphologyEngine.boxFilter(gBg, width: width, height: height, radius: 3)
 
         var dogResp = [Float](repeating: 0, count: count)
@@ -2277,14 +2317,14 @@ public enum SpecializedDetectors: Sendable {
         // Band-pass responses at sigma = 3, 6, 10 px full-res (= 1.5, 3.0, 5.0 @ 2x) vs wide background (14.0 @ 2x)
         let lS3 = MorphologyEngine.gaussianBlur(dL.data, width: dw, height: dh, sigma: 1.5)
         let lS6 = MorphologyEngine.gaussianBlur(dL.data, width: dw, height: dh, sigma: 3.0)
-        let lS10 = MorphologyEngine.gaussianBlur(dL.data, width: dw, height: dh, sigma: 5.0)
-        let lBgWide = MorphologyEngine.gaussianBlur(dL.data, width: dw, height: dh, sigma: 14.0)
+        let lS10 = MorphologyEngine.gaussianBlurFast(dL.data, width: dw, height: dh, sigma: 5.0)
+        let lBgWide = MorphologyEngine.gaussianBlurFast(dL.data, width: dw, height: dh, sigma: 14.0)
         let sharpStep2x = computeBevelAndTextGuard(lS3, width: dw, height: dh, textShield: nil)
 
         let aS6 = MorphologyEngine.gaussianBlur(dA.data, width: dw, height: dh, sigma: 3.0)
-        let aBg = MorphologyEngine.gaussianBlur(dA.data, width: dw, height: dh, sigma: 14.0)
+        let aBg = MorphologyEngine.gaussianBlurFast(dA.data, width: dw, height: dh, sigma: 14.0)
         let bS6 = MorphologyEngine.gaussianBlur(dB.data, width: dw, height: dh, sigma: 3.0)
-        let bBg = MorphologyEngine.gaussianBlur(dB.data, width: dw, height: dh, sigma: 14.0)
+        let bBg = MorphologyEngine.gaussianBlurFast(dB.data, width: dw, height: dh, sigma: 14.0)
 
         var lBand = [Float](repeating: 0, count: dCount)
         var cBand = [Float](repeating: 0, count: dCount)

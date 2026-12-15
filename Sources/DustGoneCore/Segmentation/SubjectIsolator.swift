@@ -153,31 +153,54 @@ public enum SubjectIsolator: Sendable {
 
             // Upsample refined matte inside approxRect only (O(ROI) RAM, never full 60 MP array).
             var localMask = BitMask(width: approxRect.width, height: approxRect.height)
-            for ly in 0..<approxRect.height {
-                let gy = approxRect.y + ly
-                let sy = min(max((Float(gy) + 0.5) * invScaleY - 0.5, 0.0), Float(downH - 1))
-                let y0 = Int(floor(sy))
-                let y1 = min(y0 + 1, downH - 1)
-                let wy = sy - Float(y0)
-                for lx in 0..<approxRect.width {
-                    let gx = approxRect.x + lx
-                    let sx = min(max((Float(gx) + 0.5) * invScaleX - 0.5, 0.0), Float(downW - 1))
-                    let x0 = Int(floor(sx))
-                    let x1 = min(x0 + 1, downW - 1)
-                    let wx = sx - Float(x0)
-
-                    let m00 = matte[y0 * downW + x0]
-                    let m10 = matte[y0 * downW + x1]
-                    let m01 = matte[y1 * downW + x0]
-                    let m11 = matte[y1 * downW + x1]
-                    let interp = (m00 * (1 - wx) + m10 * wx) * (1 - wy) + (m01 * (1 - wx) + m11 * wx) * wy
-                    let holeFilled = binaryDown[Int(sy.rounded()) * downW + Int(sx.rounded())] != 0
-                    if erodeDownRadius > 0 {
-                        if interp >= 0.50 && holeFilled {
-                            localMask.set(lx, ly, true)
+            let rw = approxRect.width
+            let rh = approxRect.height
+            var x0Arr = [Int](repeating: 0, count: rw)
+            var x1Arr = [Int](repeating: 0, count: rw)
+            var wxArr = [Float](repeating: 0, count: rw)
+            var xrArr = [Int](repeating: 0, count: rw)
+            let maxSX = Float(downW - 1)
+            for lx in 0..<rw {
+                let gx = approxRect.x + lx
+                let sx = min(max((Float(gx) + 0.5) * invScaleX - 0.5, 0.0), maxSX)
+                let x0 = Int(floor(sx))
+                x0Arr[lx] = x0
+                x1Arr[lx] = min(x0 + 1, downW - 1)
+                wxArr[lx] = sx - Float(x0)
+                xrArr[lx] = Int(sx.rounded())
+            }
+            let maxSY = Float(downH - 1)
+            matte.withUnsafeBufferPointer { mPtr in
+                binaryDown.withUnsafeBufferPointer { bPtr in
+                    guard let mp = mPtr.baseAddress, let bp = bPtr.baseAddress else { return }
+                    for ly in 0..<rh {
+                        let gy = approxRect.y + ly
+                        let sy = min(max((Float(gy) + 0.5) * invScaleY - 0.5, 0.0), maxSY)
+                        let y0 = Int(floor(sy))
+                        let y1 = min(y0 + 1, downH - 1)
+                        let wy = sy - Float(y0)
+                        let oneMinusWy = 1.0 - wy
+                        let row0 = y0 * downW
+                        let row1 = y1 * downW
+                        let bRow = Int(sy.rounded()) * downW
+                        for lx in 0..<rw {
+                            let x0 = x0Arr[lx]
+                            let x1 = x1Arr[lx]
+                            let wx = wxArr[lx]
+                            let m00 = mp[row0 + x0]
+                            let m10 = mp[row0 + x1]
+                            let m01 = mp[row1 + x0]
+                            let m11 = mp[row1 + x1]
+                            let interp = (m00 + wx * (m10 - m00)) * oneMinusWy + (m01 + wx * (m11 - m01)) * wy
+                            let holeFilled = bp[bRow + xrArr[lx]] != 0
+                            if erodeDownRadius > 0 {
+                                if interp >= 0.50 && holeFilled {
+                                    localMask.set(lx, ly, true)
+                                }
+                            } else if interp >= 0.48 || holeFilled {
+                                localMask.set(lx, ly, true)
+                            }
                         }
-                    } else if interp >= 0.48 || holeFilled {
-                        localMask.set(lx, ly, true)
                     }
                 }
             }

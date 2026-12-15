@@ -218,7 +218,7 @@ public enum ProtectionMaps: Sendable {
         let count = width * height
         let coarse = MorphologyEngine.gaussianBlur(luma, width: width, height: height, sigma: 3.5)
         let (gx, gy) = scharrGradientsXY(coarse, width: width, height: height)
-        let veryCoarse = MorphologyEngine.gaussianBlur(luma, width: width, height: height, sigma: 5.5)
+        let veryCoarse = MorphologyEngine.gaussianBlurFast(luma, width: width, height: height, sigma: 5.5)
         let (_, mag55) = scharrGradients(veryCoarse, width: width, height: height)
 
         // Coarse-scale structure tensor coherence: sigma=12.0 suppresses compact <=40px dust specks
@@ -233,12 +233,12 @@ public enum ProtectionMaps: Sendable {
             gxy[i] = dx * dy
             gyy[i] = dy * dy
         }
-        let j12xx = MorphologyEngine.gaussianBlur(gxx, width: width, height: height, sigma: 12.0)
-        let j12xy = MorphologyEngine.gaussianBlur(gxy, width: width, height: height, sigma: 12.0)
-        let j12yy = MorphologyEngine.gaussianBlur(gyy, width: width, height: height, sigma: 12.0)
-        let j5xx = MorphologyEngine.gaussianBlur(gxx, width: width, height: height, sigma: 5.5)
-        let j5xy = MorphologyEngine.gaussianBlur(gxy, width: width, height: height, sigma: 5.5)
-        let j5yy = MorphologyEngine.gaussianBlur(gyy, width: width, height: height, sigma: 5.5)
+        let j12xx = MorphologyEngine.gaussianBlurFast(gxx, width: width, height: height, sigma: 12.0)
+        let j12xy = MorphologyEngine.gaussianBlurFast(gxy, width: width, height: height, sigma: 12.0)
+        let j12yy = MorphologyEngine.gaussianBlurFast(gyy, width: width, height: height, sigma: 12.0)
+        let j5xx = MorphologyEngine.gaussianBlurFast(gxx, width: width, height: height, sigma: 5.5)
+        let j5xy = MorphologyEngine.gaussianBlurFast(gxy, width: width, height: height, sigma: 5.5)
+        let j5yy = MorphologyEngine.gaussianBlurFast(gyy, width: width, height: height, sigma: 5.5)
 
         @inline(__always)
         func tensorCoherence(_ a: Float, _ b: Float, _ d: Float) -> Float {
@@ -344,9 +344,9 @@ public enum ProtectionMaps: Sendable {
             exy[i] = gxy[i] * w
             eyy[i] = gyy[i] * w
         }
-        let jeXX = MorphologyEngine.gaussianBlur(exx, width: width, height: height, sigma: 9.0)
-        let jeXY = MorphologyEngine.gaussianBlur(exy, width: width, height: height, sigma: 9.0)
-        let jeYY = MorphologyEngine.gaussianBlur(eyy, width: width, height: height, sigma: 9.0)
+        let jeXX = MorphologyEngine.gaussianBlurFast(exx, width: width, height: height, sigma: 9.0)
+        let jeXY = MorphologyEngine.gaussianBlurFast(exy, width: width, height: height, sigma: 9.0)
+        let jeYY = MorphologyEngine.gaussianBlurFast(eyy, width: width, height: height, sigma: 9.0)
         var edgeTanX = [Float](repeating: 1, count: count)
         var edgeTanY = [Float](repeating: 0, count: count)
         for i in 0..<count {
@@ -464,16 +464,16 @@ public enum ProtectionMaps: Sendable {
             iyy[i] = gy * gy * w
         }
 
-        let jxx = MorphologyEngine.gaussianBlur(ixx, width: width, height: height, sigma: 4.5)
-        let jxy = MorphologyEngine.gaussianBlur(ixy, width: width, height: height, sigma: 4.5)
-        let jyy = MorphologyEngine.gaussianBlur(iyy, width: width, height: height, sigma: 4.5)
-        let jw = MorphologyEngine.gaussianBlur(weights, width: width, height: height, sigma: 4.5)
+        let jxx = MorphologyEngine.gaussianBlurFast(ixx, width: width, height: height, sigma: 4.5)
+        let jxy = MorphologyEngine.gaussianBlurFast(ixy, width: width, height: height, sigma: 4.5)
+        let jyy = MorphologyEngine.gaussianBlurFast(iyy, width: width, height: height, sigma: 4.5)
+        let jw = MorphologyEngine.gaussianBlurFast(weights, width: width, height: height, sigma: 4.5)
 
         // Broader integration scale (sigma_eff ~ 10.5) for low-trace textures like brushed metal so
         // isolated 2-5px hairs cannot hijack orientation, while high-trace FDM ridges keep crisp sigma=4.5.
-        let txx = MorphologyEngine.gaussianBlur(jxx, width: width, height: height, sigma: 9.5)
-        let txy = MorphologyEngine.gaussianBlur(jxy, width: width, height: height, sigma: 9.5)
-        let tyy = MorphologyEngine.gaussianBlur(jyy, width: width, height: height, sigma: 9.5)
+        let txx = MorphologyEngine.gaussianBlurFast(jxx, width: width, height: height, sigma: 9.5)
+        let txy = MorphologyEngine.gaussianBlurFast(jxy, width: width, height: height, sigma: 9.5)
+        let tyy = MorphologyEngine.gaussianBlurFast(jyy, width: width, height: height, sigma: 9.5)
 
         var coherence = [Float](repeating: 0, count: count)
         var tangentX = [Float](repeating: 1, count: count)
@@ -556,8 +556,9 @@ public enum ProtectionMaps: Sendable {
     ) -> [Float] {
         let count = width * height
         let hasChroma = chroma.count >= count
-        let haloLuma = MorphologyEngine.gaussianBlur(luma, width: width, height: height, sigma: 5.0)
+        let haloLuma = MorphologyEngine.gaussianBlurFast(luma, width: width, height: height, sigma: 5.0)
         var coreShield = [Float](repeating: 0, count: count)
+        var anyCore = false
         for i in 0..<count {
             let l = luma[i]
             guard l > 0.92 else { continue }
@@ -569,8 +570,11 @@ public enum ProtectionMaps: Sendable {
             let h = haloLuma[i]
             let haloSupport = smoothstep(0.78, 0.90, h)
             let smoothRollOff = 1.0 - smoothstep(0.06, 0.14, abs(l - h))
-            coreShield[i] = lumaGate * chromaGate * haloSupport * smoothRollOff
+            let val = lumaGate * chromaGate * haloSupport * smoothRollOff
+            coreShield[i] = val
+            if val > 0.05 { anyCore = true }
         }
+        guard anyCore else { return coreShield }
 
         // Extend specular shield across the smooth low-chroma highlight dome/skirt around L > 0.94 cores
         // so large-radius bright top-hat / smudge detectors do not false-positive on softbox roll-off.
@@ -671,8 +675,8 @@ public enum ProtectionMaps: Sendable {
             validMask[idx] = v
             weightedMedian[idx] = alongMedian[idx] * v
         }
-        let baseNum = MorphologyEngine.gaussianBlur(weightedMedian, width: width, height: height, sigma: 7.0)
-        let baseDen = MorphologyEngine.gaussianBlur(validMask, width: width, height: height, sigma: 7.0)
+        let baseNum = MorphologyEngine.gaussianBlurFast(weightedMedian, width: width, height: height, sigma: 7.0)
+        let baseDen = MorphologyEngine.gaussianBlurFast(validMask, width: width, height: height, sigma: 7.0)
         var out = luma
         for idx in 0..<count {
             guard hasSymmetricSupport[idx] else { continue }

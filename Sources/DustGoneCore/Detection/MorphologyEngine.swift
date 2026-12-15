@@ -469,6 +469,31 @@ public enum MorphologyEngine: Sendable {
 
     // MARK: - Separable Gaussian, Box, DoG, LoG
 
+    /// Downsampled pyramid Gaussian blur (`2×` for `sigma >= 4.0`, `4×` for `sigma >= 9.0`)
+    /// for smooth coarse envelope / structure-tensor shield maps with negligible (< 1e-3) error.
+    public static func gaussianBlurFast(
+        _ src: [Float],
+        width: Int,
+        height: Int,
+        sigma: Float
+    ) -> [Float] {
+        guard width > 0, height > 0 else { return [] }
+        let count = width * height
+        precondition(src.count >= count)
+        if sigma >= 9.0 && width >= 128 && height >= 128 {
+            let d1 = downsample2xMean(src, width: width, height: height)
+            let d2 = downsample2xMean(d1.data, width: d1.width, height: d1.height)
+            let blurred = gaussianBlur(d2.data, width: d2.width, height: d2.height, sigma: sigma * 0.25)
+            let u1 = upsampleBilinear(blurred, srcWidth: d2.width, srcHeight: d2.height, dstWidth: d1.width, dstHeight: d1.height)
+            return upsampleBilinear(u1, srcWidth: d1.width, srcHeight: d1.height, dstWidth: width, dstHeight: height)
+        } else if sigma >= 4.0 && width >= 64 && height >= 64 {
+            let d1 = downsample2xMean(src, width: width, height: height)
+            let blurred = gaussianBlur(d1.data, width: d1.width, height: d1.height, sigma: sigma * 0.5)
+            return upsampleBilinear(blurred, srcWidth: d1.width, srcHeight: d1.height, dstWidth: width, dstHeight: height)
+        }
+        return gaussianBlur(src, width: width, height: height, sigma: sigma)
+    }
+
     public static func gaussianKernel1D(sigma: Float) -> (weights: [Float], radius: Int) {
         let s = max(sigma, 0.25)
         let radius = max(1, Int(ceil(3.0 * s)))
@@ -488,7 +513,7 @@ public enum MorphologyEngine: Sendable {
         return (kernel, radius)
     }
 
-    /// Separable 2D Gaussian blur in Float32 using vDSP row-vector multiply-add.
+    /// Separable 2D Gaussian blur in Float32 using `vDSP_conv` / `vDSP_mtrans` / `vDSP_vsma`.
     public static func gaussianBlur(
         _ src: [Float],
         width: Int,

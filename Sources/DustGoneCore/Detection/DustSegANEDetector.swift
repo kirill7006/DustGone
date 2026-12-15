@@ -13,6 +13,8 @@ public struct DenseANEProbabilityMaps: Sendable {
     public let tileCount: Int
     public let skippedTileCount: Int
     public let elapsedMs: Double
+    public let featuresMs: Double
+    public let predictMs: Double
     public let modelStatus: String
 
     public init(
@@ -24,7 +26,9 @@ public struct DenseANEProbabilityMaps: Sendable {
         tileCount: Int,
         skippedTileCount: Int,
         elapsedMs: Double,
-        modelStatus: String
+        modelStatus: String,
+        featuresMs: Double = 0,
+        predictMs: Double = 0
     ) {
         self.rect = rect
         self.brightDust = brightDust
@@ -34,6 +38,8 @@ public struct DenseANEProbabilityMaps: Sendable {
         self.tileCount = tileCount
         self.skippedTileCount = skippedTileCount
         self.elapsedMs = elapsedMs
+        self.featuresMs = featuresMs
+        self.predictMs = predictMs
         self.modelStatus = modelStatus
     }
 }
@@ -514,6 +520,8 @@ public final class DustSegANEDetector: @unchecked Sendable {
         zones: [RetouchZone] = [],
         useZoneMasking: Bool = true,
         precomputedLStar: [Float]? = nil,
+        precomputedROI: PlanarFloatROI? = nil,
+        precomputedEffectiveZone: [UInt8]? = nil,
         contextMaps: DualScaleContextMaps? = nil,
         enableDualScaleContext: Bool = true,
         defocusLiftStrength: Float = 0.58
@@ -538,14 +546,24 @@ public final class DustSegANEDetector: @unchecked Sendable {
             resolvedContext = nil
         }
 
-        let imageSize = PixelSize(width: buffer.width, height: buffer.height)
-        let effectiveZone = ZoneMaskCombiner.effectiveMask(
-            for: clampedROI,
-            imageSize: imageSize,
-            zones: zones,
-            useZoneMasking: useZoneMasking
-        )
-        let roiRGB = buffer.extractFloat32ROI(rect: clampedROI)
+        let effectiveZone: [UInt8]
+        if let preZone = precomputedEffectiveZone, preZone.count == clampedROI.area {
+            effectiveZone = preZone
+        } else {
+            let imageSize = PixelSize(width: buffer.width, height: buffer.height)
+            effectiveZone = ZoneMaskCombiner.effectiveMask(
+                for: clampedROI,
+                imageSize: imageSize,
+                zones: zones,
+                useZoneMasking: useZoneMasking
+            )
+        }
+        let roiRGB: PlanarFloatROI
+        if let preROI = precomputedROI, preROI.rect == clampedROI {
+            roiRGB = preROI
+        } else {
+            roiRGB = buffer.extractFloat32ROI(rect: clampedROI)
+        }
         guard let nativeMaps = try predictMapsForROI(
             roiRGB: roiRGB,
             outputRect: clampedROI,
@@ -705,7 +723,9 @@ public final class DustSegANEDetector: @unchecked Sendable {
             tileCount: native.tileCount,
             skippedTileCount: native.skippedTileCount,
             elapsedMs: native.elapsedMs + addedContextMs,
-            modelStatus: native.modelStatus
+            modelStatus: native.modelStatus,
+            featuresMs: native.featuresMs,
+            predictMs: native.predictMs
         )
     }
 
@@ -810,12 +830,43 @@ public final class DustSegANEDetector: @unchecked Sendable {
         let h = outputRect.height
         let area = w * h
 
-        var anyActive = false
-        for v in effectiveZone where v != 0 {
-            anyActive = true
-            break
+        let tileOriginsX = computeTileOrigins(length: w, tileSize: Self.tileSize, stride: Self.tileStride)
+        let tileOriginsY = computeTileOrigins(length: h, tileSize: Self.tileSize, stride: Self.tileStride)
+        var activeTiles: [(tx: Int, ty: Int)] = []
+        activeTiles.reserveCapacity(tileOriginsX.count * tileOriginsY.count)
+        var skippedTiles = 0
+        var minFX = w, minFY = h, maxFX = -1, maxFY = -1
+
+        effectiveZone.withUnsafeBufferPointer { zPtr in
+            guard let zp = zPtr.baseAddress else { return }
+            for ty in tileOriginsY {
+                let coverH = min(Self.tileSize, h - ty)
+                for tx in tileOriginsX {
+                    let coverW = min(Self.tileSize, w - tx)
+                    var tileHasActive = false
+                    outerCheck: for ly in 0..<coverH {
+                        let row = (ty + ly) * w + tx
+                        for lx in 0..<coverW {
+                            if zp[row + lx] != 0 {
+                                tileHasActive = true
+                                break outerCheck
+                            }
+                        }
+                    }
+                    if tileHasActive {
+                        activeTiles.append((tx, ty))
+                        if tx < minFX { minFX = tx }
+                        if ty < minFY { minFY = ty }
+                        if tx + coverW - 1 > maxFX { maxFX = tx + coverW - 1 }
+                        if ty + coverH - 1 > maxFY { maxFY = ty + coverH - 1 }
+                    } else {
+                        skippedTiles += 1
+                    }
+                }
+            }
         }
-        guard anyActive else {
+
+        guard !activeTiles.isEmpty, maxFX >= minFX, maxFY >= minFY else {
             return DenseANEProbabilityMaps(
                 rect: outputRect,
                 brightDust: [Float](repeating: 0, count: area),
@@ -823,16 +874,56 @@ public final class DustSegANEDetector: @unchecked Sendable {
                 hair: [Float](repeating: 0, count: area),
                 protect: [Float](repeating: 0, count: area),
                 tileCount: 0,
-                skippedTileCount: 0,
-                elapsedMs: 0,
+                skippedTileCount: skippedTiles,
+                elapsedMs: (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0,
                 modelStatus: modelInfo.sourceName
             )
         }
 
-        let features = buildSixChannelFeatures(roi: roiRGB, precomputedLStar: precomputedLStar)
+        // Crop feature engineering to union bbox of active 512x512 tiles (+16px context pad for exact 15x15 median/9x9 tensor)
+        let featPad = 16
+        let fx0 = max(0, minFX - featPad)
+        let fy0 = max(0, minFY - featPad)
+        let fx1 = min(w - 1, maxFX + featPad)
+        let fy1 = min(h - 1, maxFY + featPad)
+        let fw = fx1 - fx0 + 1
+        let fh = fy1 - fy0 + 1
 
-        let tileOriginsX = computeTileOrigins(length: w, tileSize: Self.tileSize, stride: Self.tileStride)
-        let tileOriginsY = computeTileOrigins(length: h, tileSize: Self.tileSize, stride: Self.tileStride)
+        let featStart = CFAbsoluteTimeGetCurrent()
+        let features: SixChannelFeatures
+        if fw * fh < (area * 82) / 100 {
+            let fArea = fw * fh
+            var subR = [Float](repeating: 0, count: fArea)
+            var subG = [Float](repeating: 0, count: fArea)
+            var subB = [Float](repeating: 0, count: fArea)
+            var subL = (precomputedLStar?.count == area) ? [Float](repeating: 0, count: fArea) : nil
+            for sy in 0..<fh {
+                let sOff = (fy0 + sy) * w + fx0
+                let dOff = sy * fw
+                subR[dOff..<(dOff + fw)] = roiRGB.red[sOff..<(sOff + fw)]
+                subG[dOff..<(dOff + fw)] = roiRGB.green[sOff..<(sOff + fw)]
+                subB[dOff..<(dOff + fw)] = roiRGB.blue[sOff..<(sOff + fw)]
+                if subL != nil, let pre = precomputedLStar {
+                    subL![dOff..<(dOff + fw)] = pre[sOff..<(sOff + fw)]
+                }
+            }
+            let subROI = PlanarFloatROI(
+                rect: PixelRect(x: 0, y: 0, width: fw, height: fh),
+                red: subR,
+                green: subG,
+                blue: subB
+            )
+            features = buildSixChannelFeatures(roi: subROI, precomputedLStar: subL)
+        } else {
+            features = buildSixChannelFeatures(roi: roiRGB, precomputedLStar: precomputedLStar)
+        }
+        let featuresMs = (CFAbsoluteTimeGetCurrent() - featStart) * 1000.0
+        let featOffsetX = (fw * fh < (area * 82) / 100) ? fx0 : 0
+        let featOffsetY = (fw * fh < (area * 82) / 100) ? fy0 : 0
+        let featW = (fw * fh < (area * 82) / 100) ? fw : w
+        let featH = (fw * fh < (area * 82) / 100) ? fh : h
+
+        let predStart = CFAbsoluteTimeGetCurrent()
 
         var accumBright = [Float](repeating: 0, count: area)
         var accumDark = [Float](repeating: 0, count: area)
@@ -841,7 +932,6 @@ public final class DustSegANEDetector: @unchecked Sendable {
         var accumWeight = [Float](repeating: 0, count: area)
 
         var tileCount = 0
-        var skippedTiles = 0
 
         inferLock.lock()
         defer { inferLock.unlock() }
@@ -857,69 +947,49 @@ public final class DustSegANEDetector: @unchecked Sendable {
         let plane512 = Self.tileSize * Self.tileSize
         let predOpts = MLPredictionOptions()
 
-        for ty in tileOriginsY {
-            for tx in tileOriginsX {
-                try Task.checkCancellation()
+        for (tx, ty) in activeTiles {
+            try Task.checkCancellation()
 
-                // Check if this tile intersects any active zone pixel; never waste ANE cycles on background!
-                let coverW = min(Self.tileSize, w - tx)
-                let coverH = min(Self.tileSize, h - ty)
-                var tileHasActive = false
-                outerCheck: for ly in 0..<coverH {
-                    let row = (ty + ly) * w + tx
-                    for lx in 0..<coverW {
-                        if effectiveZone[row + lx] != 0 {
-                            tileHasActive = true
-                            break outerCheck
-                        }
-                    }
-                }
-                guard tileHasActive else {
-                    skippedTiles += 1
-                    continue
-                }
+            // Fill [1, 6, 512, 512] pooled buffer with edge-clamped ROI channels
+            fillInputTile(
+                features: features,
+                roiWidth: featW,
+                roiHeight: featH,
+                tileX: tx - featOffsetX,
+                tileY: ty - featOffsetY,
+                into: inputArray,
+                dataType: modelInfo.inputType
+            )
 
-                // Fill [1, 6, 512, 512] pooled buffer with edge-clamped ROI channels
-                fillInputTile(
-                    features: features,
-                    roiWidth: w,
-                    roiHeight: h,
-                    tileX: tx,
-                    tileY: ty,
-                    into: inputArray,
-                    dataType: modelInfo.inputType
-                )
-
-                let outFeature: MLFeatureProvider? = autoreleasepool {
-                    guard let provider = try? MLDictionaryFeatureProvider(dictionary: [
-                        modelInfo.inputKey: MLFeatureValue(multiArray: inputArray)
-                    ]) else {
-                        return nil
-                    }
-                    return try? modelInfo.model.prediction(from: provider, options: predOpts)
-                }
-
-                guard let outArr = outFeature?.featureValue(for: modelInfo.outputKey)?.multiArrayValue,
-                      outArr.count >= Self.outputChannels * plane512 else {
+            let outFeature: MLFeatureProvider? = autoreleasepool {
+                guard let provider = try? MLDictionaryFeatureProvider(dictionary: [
+                    modelInfo.inputKey: MLFeatureValue(multiArray: inputArray)
+                ]) else {
                     return nil
                 }
-
-                tileCount += 1
-
-                accumulateTileOutput(
-                    outArr: outArr,
-                    applySigmoid: modelInfo.outputIsLogits,
-                    roiWidth: w,
-                    roiHeight: h,
-                    tileX: tx,
-                    tileY: ty,
-                    accumBright: &accumBright,
-                    accumDark: &accumDark,
-                    accumHair: &accumHair,
-                    accumProtect: &accumProtect,
-                    accumWeight: &accumWeight
-                )
+                return try? modelInfo.model.prediction(from: provider, options: predOpts)
             }
+
+            guard let outArr = outFeature?.featureValue(for: modelInfo.outputKey)?.multiArrayValue,
+                  outArr.count >= Self.outputChannels * plane512 else {
+                return nil
+            }
+
+            tileCount += 1
+
+            accumulateTileOutput(
+                outArr: outArr,
+                applySigmoid: modelInfo.outputIsLogits,
+                roiWidth: w,
+                roiHeight: h,
+                tileX: tx,
+                tileY: ty,
+                accumBright: &accumBright,
+                accumDark: &accumDark,
+                accumHair: &accumHair,
+                accumProtect: &accumProtect,
+                accumWeight: &accumWeight
+            )
         }
 
         // Normalize by accumulated Hann weights
@@ -931,6 +1001,7 @@ public final class DustSegANEDetector: @unchecked Sendable {
             accumProtect[i] *= invW
         }
 
+        let predictMs = (CFAbsoluteTimeGetCurrent() - predStart) * 1000.0
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
         return DenseANEProbabilityMaps(
             rect: outputRect,
@@ -941,7 +1012,9 @@ public final class DustSegANEDetector: @unchecked Sendable {
             tileCount: tileCount,
             skippedTileCount: skippedTiles,
             elapsedMs: elapsedMs,
-            modelStatus: modelInfo.sourceName
+            modelStatus: modelInfo.sourceName,
+            featuresMs: featuresMs,
+            predictMs: predictMs
         )
     }
 
