@@ -1601,7 +1601,7 @@ public enum DefectDetector: Sendable {
                                                                                 let aneActive = (hystCls != 0) && (ts[tIdx] < 0.65 || aneProt < 0.25)
                                                                                 let isUltraCleanCompact = (role != 0 && (role & 4) == 0 && bn[tIdx] < 0.002
                                                                                     && es[tIdx] < 0.12 && ts[tIdx] < 0.12 && xs[tIdx] < 0.20
-                                                                                    && aneProt < 0.35
+                                                                                    && ((role & 2) == 0 || aneProt < 0.35)
                                                                                     && zBest >= 5.5 && cBest >= 0.12)
                                                                                 let isUltraCleanHair = ((role & 4) != 0 && bn[tIdx] < 0.002
                                                                                     && es[tIdx] < 0.20 && ts[tIdx] < 0.12
@@ -4162,7 +4162,7 @@ public enum DefectDetector: Sendable {
                     && (e.aspectRatio < 2.0)
                     && (meanBgNoise < 0.002)
                     && (meanEdge < 0.12 && meanEdgeBand16 < 0.25 && meanText < 0.12 && e.meanTexture < 0.20)
-                    && (aneProtMean < 0.35)
+                    && (e.defectType != .darkDust || aneProtMean < 0.35)
                     && (e.meanZ >= 5.5 && e.meanRawContrast >= 0.12)
                     && (meanBilateralSym >= 0.50 && e.passesClassicalGuards)
 
