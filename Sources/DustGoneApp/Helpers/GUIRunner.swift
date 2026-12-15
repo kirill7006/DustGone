@@ -72,7 +72,7 @@ enum GUIRunner {
 
         var failures: [String] = []
 
-        let vm = AppViewModel()
+        let vm = AppViewModel(persistSessionsToDisk: false)
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1440, height: 900),
             styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
@@ -175,6 +175,9 @@ enum GUIRunner {
             let autoCandidates = snap0.candidateCount
             if autoCandidates <= 0 {
                 failures.append("Expected >0 auto detected candidates, got \(autoCandidates)")
+            }
+            if !vm.zones.isEmpty {
+                failures.append("Expected clean mask-free startup (zones.isEmpty), got \(vm.zones.count) zones")
             }
 
             // 1a. Wave 3 Check 1: Idle rebuild storm eliminated (<= 2 updateNSView calls over 500 ms idle)
@@ -437,6 +440,33 @@ enum GUIRunner {
             let zoneUndoRedoOK = (zoneCountAfterBrushes > zoneCountBeforeBrush) && zoneUndone && zoneRedone
             if !zoneUndoRedoOK {
                 failures.append("Zone Undo/Redo failed (before=\(zoneCountBeforeBrush), after=\(zoneCountAfterBrushes), undone=\(zoneUndone), redone=\(zoneRedone))")
+            }
+
+            // Verify zone overlay hiding & Split Before/After clean comparison + zoomed divider clamping
+            if let canvasView = findSubview(ofType: PhotoCanvasAppKitView.self, in: host) {
+                vm.showZoneOverlay = false
+                vm.activeTool = .autoMaskBrush
+                await pumpRunLoop(seconds: 0.08)
+                if canvasView.effectiveShowsZoneOverlayForTesting {
+                    failures.append("Zone overlay stayed visible when showZoneOverlay=false even with active zone tool")
+                }
+
+                vm.showZoneOverlay = true
+                vm.activeTool = .panInspect
+                vm.viewMode = .splitBeforeAfter
+                vm.setZoom(4.0)
+                await pumpRunLoop(seconds: 0.12)
+                host.layoutSubtreeIfNeeded()
+                if canvasView.effectiveShowsZoneOverlayForTesting {
+                    failures.append("Zone overlay must not render inside Split Before/After mode")
+                }
+                let divX = canvasView.currentSplitDividerXForTesting()
+                if divX < 0 || divX > canvasView.bounds.width {
+                    failures.append("Split divider drifted outside visible bounds at 400% zoom (divX=\(divX), width=\(canvasView.bounds.width))")
+                }
+                vm.viewMode = .result
+                vm.setZoomToFit()
+                await pumpRunLoop(seconds: 0.08)
             }
 
             // Verify DetectorBackend switching (.hybrid, .classicalPhysics, .denseANE) and new v0.3.0 profiles
@@ -804,10 +834,10 @@ enum GUIRunner {
             return 1
         }
 
-        let vm = AppViewModel()
+        let vm = AppViewModel(persistSessionsToDisk: false)
         vm.setLanguageOverride("en")
-        vm.profile = .metal
-        vm.settings = MaterialProfile.metal.defaultSettings
+        vm.profile = .autoMaterial
+        vm.settings = MaterialProfile.autoMaterial.defaultSettings
         vm.openURLs(sampleURLs, autoSelectFirst: true)
 
         let light = NSAppearance(named: .aqua)!
@@ -957,6 +987,7 @@ enum GUIRunner {
         viewModel: AppViewModel,
         reportPath: String
     ) async -> Int32 {
+        viewModel.persistSessionsToDisk = false
         let fm = FileManager.default
         let tempDir = fm.temporaryDirectory.appendingPathComponent("dustgone_wg_test_\(UUID().uuidString)", isDirectory: true)
         try? fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -1153,45 +1184,45 @@ enum GUIRunner {
             diag.errors.append("Mode NSSegmentedControl not found in inspector")
         }
 
-        // 2. Activate Detector Backend NSPopUpButton & verify AppViewModel.settings.detectorBackend mutates
-        let hybridTitle = L("backend.\(DetectorBackend.hybrid.rawValue)")
-        let classicalTitle = L("backend.\(DetectorBackend.classicalPhysics.rawValue)")
-        let denseTitle = L("backend.\(DetectorBackend.denseANE.rawValue)")
-        if let backendPopUp = popUps.first(where: {
-            $0.isEnabled && ($0.itemTitles.contains(hybridTitle) || $0.itemTitles.contains(classicalTitle) || $0.itemTitles.contains(denseTitle))
-        }), backendPopUp.numberOfItems >= 2 {
-            let curIdx = backendPopUp.indexOfSelectedItem
-            let nextIdx = (curIdx + 1) % backendPopUp.numberOfItems
-            let prevBackend = vm.settings.detectorBackend
+        // 2. Activate Material Profile NSPopUpButton (primary workflow picker) & verify AppViewModel.profile mutates
+        let matteTitle = L("profile.\(MaterialProfile.mattePlastic.rawValue)")
+        let metalTitle = L("profile.\(MaterialProfile.metal.rawValue)")
+        let autoMatTitle = L("profile.\(MaterialProfile.autoMaterial.rawValue)")
+        if let profilePopUp = popUps.first(where: {
+            $0.isEnabled && ($0.itemTitles.contains(matteTitle) || $0.itemTitles.contains(metalTitle) || $0.itemTitles.contains(autoMatTitle))
+        }), profilePopUp.numberOfItems >= 2 {
+            let curIdx = profilePopUp.indexOfSelectedItem
+            let nextIdx = (curIdx + 1) % profilePopUp.numberOfItems
+            let prevProfile = vm.profile
 
-            if let menu = backendPopUp.menu, nextIdx < menu.items.count {
-                backendPopUp.selectItem(at: nextIdx)
+            if let menu = profilePopUp.menu, nextIdx < menu.items.count {
+                profilePopUp.selectItem(at: nextIdx)
                 menu.performActionForItem(at: nextIdx)
             } else {
-                backendPopUp.selectItem(at: nextIdx)
-                backendPopUp.sendAction(backendPopUp.action, to: backendPopUp.target)
+                profilePopUp.selectItem(at: nextIdx)
+                profilePopUp.sendAction(profilePopUp.action, to: profilePopUp.target)
             }
             await pumpRunLoopWithEvents(seconds: 0.12)
-            _ = await waitUntil(timeout: 10.0) { !vm.isBusy }
+            _ = await waitUntil(timeout: 15.0) { !vm.isBusy }
 
-            if vm.settings.detectorBackend != prevBackend {
+            if vm.profile != prevProfile {
                 diag.clickedCount += 1
             } else {
-                diag.errors.append("NSPopUpButton(Backend) selection did not mutate AppViewModel")
+                diag.errors.append("NSPopUpButton(MaterialProfile) selection did not mutate AppViewModel")
             }
 
-            if curIdx >= 0, curIdx < backendPopUp.numberOfItems {
-                if let menu = backendPopUp.menu, curIdx < menu.items.count {
-                    backendPopUp.selectItem(at: curIdx)
+            if curIdx >= 0, curIdx < profilePopUp.numberOfItems {
+                if let menu = profilePopUp.menu, curIdx < menu.items.count {
+                    profilePopUp.selectItem(at: curIdx)
                     menu.performActionForItem(at: curIdx)
                 } else {
-                    backendPopUp.selectItem(at: curIdx)
-                    backendPopUp.sendAction(backendPopUp.action, to: backendPopUp.target)
+                    profilePopUp.selectItem(at: curIdx)
+                    profilePopUp.sendAction(profilePopUp.action, to: profilePopUp.target)
                 }
-                _ = await waitUntil(timeout: 10.0) { !vm.isBusy }
+                _ = await waitUntil(timeout: 15.0) { !vm.isBusy }
             }
         } else {
-            diag.errors.append("Detector Backend NSPopUpButton not found")
+            diag.errors.append("MaterialProfile NSPopUpButton not found in inspector")
         }
 
         // 3. Activate Zone Material Override NSPopUpButton (if a zone row exists)

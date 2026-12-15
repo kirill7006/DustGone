@@ -1,6 +1,6 @@
 # DustGone Project State & Readiness Assessment
 
-**Version:** `0.8.0` | **Platform:** macOS 15.0+ (Apple Silicon `arm64`) | **Build:** Swift 6 Release (`230 MB` `.app` bundle)
+**Version:** `1.0.0` | **Platform:** macOS 15.0+ (Apple Silicon `arm64`) | **Build:** Swift 6 Release (`230 MB` `.app` bundle)
 
 ---
 
@@ -14,14 +14,15 @@
 | **Unseen Real Studio Macro Improvement (`v0.6.0` vs `v0.5.1`)** | Substantial real-photo dust & hair recall lift while cutting forbidden structural FPs | **PASS** | `Real-Macro-Holdout` (5×24 MP): Dust Recall **`5.8×`** (`0.0476 → 0.2762`), Hair Recall **`0.0 → 0.1304`**, ObjP **`0.1351 → 0.2066`**, ForbidFP **`-19.6%`** (`11,933 → 9,589 px`), `outDiffs=0` |
 | **Daily Zero-Fuss UX (`Phase 4`)** | `< 50 ms` slider/toggle rethreshold (`QuantizedProbabilityCache` `4 B/px`), pure-Swift `SessionCalibrationAdapter` (`< 15 ms`), single-click bidirectional hair trace | **PASS** | `V060DailyUXTests` (`4/4` PASS: `4 B/px`, `< 50 ms` cache, `9 ms` logistic calibration round-trip, single-click geodesic trace) |
 | **LaMa vs Classical 16-Bit A/B/C (`Phase 5`)** | Evidence-driven choice on 16-bit restoration quality, Peak RAM, speed, and bundle size | **PASS** | Classical outperforms forced `LaMaFP32` on 16-bit PSNR (`12.00 vs 11.90 dB` `eval_v1`; `15.77 vs 15.65 dB` `test_v2`), `1.5×` faster, `1.1 GB` less Peak RSS; `LaMaFP32` kept optional |
-| **macOS 27.2.1 Non-Blocking `HSplitView` Inspector & Canvas** | `idleUpdateNSViewCount == 0`, strict `NSThemeFrame.hitTest` & real `NSEvent` clicks inside `WindowGroup` | **PASS** | `--gui-functional-test`: `passed=true` (`23/24` hitTested, `0` errors); `--verify-windowgroup-inspector`: `passed=true` (`23` hitTested, `0` errors) |
+| **macOS `HSplitView` Streamlined Inspector, Overlay Isolation & RU/EN Shortcuts (`v1.0.0`)** | `idleUpdateNSViewCount == 0`, strict `NSThemeFrame.hitTest`, pure unmasked `Split`, viewport-clamped divider `Fit–800%`, zone hide with active zone tool, physical-keycode EN/RU shortcuts | **PASS** | `--gui-functional-test`: `passed=true` (`13/13` hitTested, `0` errors); `--verify-windowgroup-inspector`: `passed=true` (`13` hitTested, `0` errors) |
 | **GUI Screenshots & Localization** | Crisp Retina screenshots in Light EN, Dark EN, Light RU, Dark RU, Split, and 200% Zoom using public CC0 imagery | **PASS** | 6 freshly captured PNGs in `docs/screenshots/` (`ANE 93.1%`, `Calibrate for Series / Подстроить под серию` visible, `plutil -lint` OK) |
 | **Zero Clean-Neighbor Collateral & Restoration (`v0.7.0`)** | `FrequencySelectiveInpainter` (2D FFT FSR), `PoissonBlender.seamlessHeal`, single-pass `HaloRefiner`, zero outer-feather bloat | **PASS** | `bench-restore` (`adaptive`): **`46.21 dB`** (`+0.60 dB` vs `v0.6.0`), Collateral **`7.1×` lower** (`1.763 → 0.248`), `TrueCleanCollat=0.027`, `TrueCleanRingPSNR=70.85 dB`, `OutDiff=0` |
 | **Mask-Free Canvas & Full-Auto Batch Separation (`v0.8.0`)** | Zero auto-masks on interactive GUI open (`autoIsolateOnOpen = false`); inspector `ZoneKind` switching + undo/redo; seamless Full-Auto Batch for untouched frames & CLI `autoMaterial` | **PASS** | `V080HairAndWorkflowTests` (`testAllProfilesDefaultToMaskFreeInteractiveStartup`, `setZoneKind` Undo/Redo, 16-bit full-auto batch) |
 | **Shadow-Aware Hair Removal (`v0.8.0`)** | Capture parallel opposite-polarity drop-shadow skirt & bridge collinear fragments (`HairMaskRefiner`) + ribbon synthesis (`RibbonHairInpainter`) across 11 regimes | **PASS** | `bench-restore` (`adaptive`, `0.8.0`): **`45.39 dB`** (vs `43.96`), SSIM **`0.9758`** (vs `0.9148`), `hair_with_shadow` **`21.49 → 36.28 dB`** (`SSIM 0.3027 → 0.9765`), `OutDiff=0` |
-| **Resolution Scaling & Idle Footprint (`12–60 MP`)** | Bounded Peak RAM `<= 3.5 GB`, idle physical footprint `< 150 MB`, ICC & 16-bit preserved, `0` outside diffs | **PASS** | Release `0.8.0` CLI: `24 MP` **`2.00 GiB` RSS (`2.11 GiB` peak footprint)**; `60 MP` **`2.22 GiB` RSS (`2.39 GiB` peak footprint)**; `bits=16`, `outDiffs=0` |
-| **Memory Leak Checks (`Release dustgone`)** | `0` leaks with `/usr/bin/leaks --atExit` on Release CLI | **PASS** | `/usr/bin/leaks --atExit` (12 MP): **`0 leaks for 0 total leaked bytes`** (`139,204` nodes, `1.0G` phys / `1.7G` peak) |
-| **Full Unit & Integration Test Suite** | `swift test -j 2 --parallel --num-workers 2` clean pass | **PASS** | **`66/66`** tests pass across 11 suites (`0` failures) |
+| **Mask-Free Smart `Auto (Recommended)` Mode (`v1.0.0`)** | `smartAutoForeground = true` (`sens=0.56, hair=0.72, thr=0.75`) keeps `session.zones` empty while achieving fast internal subject focus & full holdout accuracy | **PASS** | `V100FinalizationTests` (`3/3` PASS); 5-frame holdout `13.9 s/frame`, `visibleZones=0`, `DustR=0.2810` (`59/210`), `HairR=0.0870` (`2/23`), `ForbidFP=5,584` (`exp=1`) |
+| **Resolution Scaling & Idle Footprint (`12–60 MP`)** | Bounded Peak RAM `<= 3.5 GB`, idle physical footprint `< 150 MB`, ICC & 16-bit preserved, `0` outside diffs | **PASS** | Release `1.0.0` CLI: `24 MP` **`1.98 GiB` RSS (`2.12 GiB` peak footprint)**; `60 MP` **`2.27 GiB` RSS (`2.41 GiB` peak footprint)**; `zoneCount=0`, `bits=16` |
+| **Memory Leak Checks (`Release dustgone`)** | `0` leaks with `/usr/bin/leaks --atExit` on Release CLI | **PASS** | `/usr/bin/leaks --atExit` (12 MP): **`0 leaks for 0 total leaked bytes`** (`139,307` nodes, `1.0G` phys / `1.7G` peak) |
+| **Full Unit & Integration Test Suite** | `swift test -j 2 --parallel --num-workers 2` clean pass | **PASS** | **`69/69`** tests pass across 12 suites (`0` failures) |
 
 ---
 

@@ -221,11 +221,11 @@ struct DustGoneSwiftUIApp: App {
                     viewModel.toggleBeforeAfter()
                 }
 
-                Button(L("menu.toggle_mask_overlay")) {
+                Button("\(L("menu.toggle_mask_overlay")) (M)") {
                     viewModel.toggleMaskOverlay()
                 }
 
-                Button(L("tool.spot_check")) {
+                Button("\(L("tool.spot_check")) (H)") {
                     viewModel.toggleSpotCheck()
                 }
                 .disabled(viewModel.session == nil)
@@ -247,9 +247,10 @@ struct DustGoneSwiftUIApp: App {
                 }
                 .disabled(viewModel.session == nil || viewModel.isBusy)
 
-                Button(L("zones.show_overlay")) {
-                    viewModel.showZoneOverlay.toggle()
+                Button("\(L("zones.show_overlay")) (Z)") {
+                    viewModel.toggleZoneOverlay()
                 }
+                .disabled(viewModel.zones.isEmpty)
 
                 Divider()
 

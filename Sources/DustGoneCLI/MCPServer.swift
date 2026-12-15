@@ -49,7 +49,7 @@ public enum MCPServer {
                     ],
                     "serverInfo": [
                         "name": "dustgone",
-                        "version": "0.8.0"
+                        "version": "1.0.0"
                     ]
                 ]
             ]

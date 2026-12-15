@@ -332,49 +332,63 @@ public struct MainWorkspaceView: View {
         .clipped()
     }
 
+    private func toolStripButton(for tool: WorkspaceTool) -> some View {
+        let isSAM2Unavailable = (tool == .sam2Click && !viewModel.isSAM2Available)
+        let helpText: String = isSAM2Unavailable
+            ? L("tool.sam2_not_installed_tip")
+            : "\(tool.localizedTitle) (\(tool.shortcutHint))"
+        return Button {
+            viewModel.activeTool = tool
+            if isSAM2Unavailable {
+                viewModel.statusMessage = L("status.sam2_not_installed")
+            }
+        } label: {
+            Image(systemName: tool.systemImage)
+                .frame(width: 24, height: 22)
+                .opacity(isSAM2Unavailable ? 0.52 : 1.0)
+        }
+        .buttonStyle(.borderless)
+        .padding(.horizontal, 3)
+        .padding(.vertical, 3)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(viewModel.activeTool == tool ? Color.accentColor.opacity(0.22) : Color.clear)
+        )
+        .foregroundStyle(viewModel.activeTool == tool ? Color.accentColor : Color.primary)
+        .help(helpText)
+        .accessibilityLabel(tool.localizedTitle)
+        .accessibilityHint(isSAM2Unavailable ? L("status.sam2_not_installed") : "")
+        .accessibilityIdentifier("tool.\(tool.rawValue)")
+    }
+
     private var studioToolStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        let retouchTools: [WorkspaceTool] = [.panInspect, .spotHeal, .hairTrace, .maskBrush, .maskEraser, .sampleDust]
+        let zoneTools: [WorkspaceTool] = [.autoMaskBrush, .protectBrush, .sam2Click]
+        return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 10) {
-                // Canvas & Zone Tools
+                // Retouch & Inspection Tools
                 HStack(spacing: 2) {
-                    ForEach(WorkspaceTool.allCases) { tool in
-                        let isSAM2Unavailable = (tool == .sam2Click && !viewModel.isSAM2Available)
-                        let helpText: String = isSAM2Unavailable
-                            ? L("tool.sam2_not_installed_tip")
-                            : "\(tool.localizedTitle) (\(tool.shortcutHint))"
-                        Button {
-                            viewModel.activeTool = tool
-                            if isSAM2Unavailable {
-                                viewModel.statusMessage = L("status.sam2_not_installed")
-                            }
-                        } label: {
-                            Image(systemName: tool.systemImage)
-                                .frame(width: 24, height: 22)
-                                .opacity(isSAM2Unavailable ? 0.52 : 1.0)
-                        }
-                        .buttonStyle(.borderless)
-                        .padding(.horizontal, 3)
-                        .padding(.vertical, 3)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6)
-                                .fill(viewModel.activeTool == tool ? Color.accentColor.opacity(0.22) : Color.clear)
-                        )
-                        .foregroundStyle(viewModel.activeTool == tool ? Color.accentColor : Color.primary)
-                        .help(helpText)
-                        .accessibilityLabel(tool.localizedTitle)
-                        .accessibilityHint(isSAM2Unavailable ? L("status.sam2_not_installed") : "")
-                        .accessibilityIdentifier("tool.\(tool.rawValue)")
+                    ForEach(retouchTools) { tool in
+                        toolStripButton(for: tool)
                     }
 
                     Divider()
                         .frame(height: 16)
-                        .padding(.horizontal, 2)
+                        .padding(.horizontal, 3)
 
-                    // Spot Check (H) inside studio tool strip as well
+                    ForEach(zoneTools) { tool in
+                        toolStripButton(for: tool)
+                    }
+
+                    Divider()
+                        .frame(height: 16)
+                        .padding(.horizontal, 3)
+
+                    // Spot Check (H)
                     Button {
                         viewModel.toggleSpotCheck()
                     } label: {
-                        Image(systemName: "eye.trianglebadge.exclamationmark")
+                        Image(systemName: "sparkle.magnifyingglass")
                             .frame(width: 24, height: 22)
                     }
                     .buttonStyle(.borderless)
@@ -389,13 +403,15 @@ public struct MainWorkspaceView: View {
                     .accessibilityLabel(L("tool.spot_check"))
                     .accessibilityIdentifier("tool.spot_check")
 
+                    // Show/Hide Zones (Z)
                     Button {
-                        viewModel.showZoneOverlay.toggle()
+                        viewModel.toggleZoneOverlay()
                     } label: {
                         Image(systemName: viewModel.showZoneOverlay ? "eye" : "eye.slash")
                             .frame(width: 24, height: 22)
                     }
                     .buttonStyle(.borderless)
+                    .disabled(viewModel.zones.isEmpty)
                     .padding(.horizontal, 3)
                     .padding(.vertical, 3)
                     .background(
@@ -403,38 +419,13 @@ public struct MainWorkspaceView: View {
                             .fill(viewModel.showZoneOverlay && !viewModel.zones.isEmpty ? Color.teal.opacity(0.20) : Color.clear)
                     )
                     .foregroundStyle(viewModel.showZoneOverlay && !viewModel.zones.isEmpty ? Color.teal : Color.primary)
-                    .help(L("zones.show_overlay"))
+                    .opacity(viewModel.zones.isEmpty ? 0.45 : 1.0)
+                    .help("\(L("zones.show_overlay")) (Z)")
                     .accessibilityLabel(L("zones.show_overlay"))
                     .accessibilityIdentifier("canvas.toggle_zone_overlay")
                 }
                 .padding(3)
                 .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-
-                Divider()
-                    .frame(height: 18)
-
-                // Studio Zone & Edit Actions (moved out of titlebar toolbar per macOS HIG)
-                HStack(spacing: 6) {
-                    Button {
-                        viewModel.selectSubjectAuto()
-                    } label: {
-                        Label(L("zones.select_subject"), systemImage: "person.crop.rectangle")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(viewModel.session == nil || viewModel.isLoading)
-                    .accessibilityIdentifier("studio.select_subject_button")
-
-                    Button {
-                        viewModel.autoDetectMaterialZones()
-                    } label: {
-                        Label(L("zones.auto_material"), systemImage: "rectangle.3.group")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(viewModel.session == nil || viewModel.isLoading)
-                    .accessibilityIdentifier("studio.auto_zones_button")
-                }
 
                 Divider()
                     .frame(height: 18)
@@ -791,22 +782,10 @@ public struct MainWorkspaceView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .id("view_mode_\(viewModel.localeRefreshToken)")
-            .frame(minWidth: 260, maxWidth: 320)
+            .frame(minWidth: 260, maxWidth: 340)
             .disabled(viewModel.activeItem == nil)
             .accessibilityLabel("View Mode")
             .accessibilityIdentifier("canvas.view_mode_picker")
-
-            Toggle(isOn: Binding(
-                get: { viewModel.isSpotCheckEnabled },
-                set: { _ in viewModel.toggleSpotCheck() }
-            )) {
-                Label(L("tool.spot_check"), systemImage: "eye.trianglebadge.exclamationmark")
-            }
-            .toggleStyle(.button)
-            .disabled(viewModel.session == nil)
-            .help("\(L("tool.spot_check")) (H)")
-            .accessibilityLabel(L("tool.spot_check"))
-            .accessibilityIdentifier("toolbar.spot_check_button")
         }
 
         ToolbarItemGroup(placement: .primaryAction) {
@@ -978,7 +957,7 @@ private struct WindowKeyMonitorView: NSViewRepresentable {
 
                 let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
-                // Hold `\` for instant Before/Original preview
+                // Hold `\` (works on both EN & RU ANSI layouts via keyCode 42) for instant Before/Original preview
                 if chars == "\\" || event.keyCode == 42 {
                     if event.type == .keyDown {
                         if !event.isARepeat {
@@ -1017,45 +996,52 @@ private struct WindowKeyMonitorView: NSViewRepresentable {
                     break
                 }
 
-                switch chars {
-                case "v":
+                // Match both character AND physical ANSI keyCode so shortcuts work seamlessly in RU & EN keyboard layouts.
+                switch (chars, event.keyCode) {
+                case ("v", _), (_, 9):
                     viewModel.activeTool = .panInspect
                     return nil
-                case "a":
+                case ("a", _), (_, 0):
                     viewModel.activeTool = .autoMaskBrush
                     return nil
-                case "p":
+                case ("p", _), (_, 35):
                     viewModel.activeTool = .protectBrush
                     return nil
-                case "s":
+                case ("s", _), (_, 1):
                     viewModel.activeTool = .sam2Click
                     return nil
-                case "k":
+                case ("k", _), (_, 40):
                     viewModel.activeTool = .sampleDust
                     return nil
-                case "b":
+                case ("b", _), (_, 11):
                     viewModel.activeTool = .maskBrush
                     return nil
-                case "e":
+                case ("e", _), (_, 14):
                     viewModel.activeTool = .maskEraser
                     return nil
-                case "j":
+                case ("j", _), (_, 38):
                     viewModel.activeTool = .spotHeal
                     return nil
-                case "l":
+                case ("l", _), (_, 37):
                     viewModel.activeTool = .hairTrace
                     return nil
-                case "h":
+                case ("h", _), (_, 4):
                     viewModel.toggleSpotCheck()
                     return nil
-                case "n":
+                case ("m", _), (_, 46):
+                    viewModel.toggleMaskOverlay()
+                    return nil
+                case ("z", _), (_, 6):
+                    viewModel.toggleZoneOverlay()
+                    return nil
+                case ("n", _), (_, 45):
                     let step = event.modifierFlags.contains(.shift) ? -1 : 1
                     viewModel.selectAdjacentUncertain(step: step)
                     return nil
-                case "[":
+                case ("[", _), (_, 33):
                     viewModel.adjustBrushRadius(delta: -2.0)
                     return nil
-                case "]":
+                case ("]", _), (_, 30):
                     viewModel.adjustBrushRadius(delta: 2.0)
                     return nil
                 default:

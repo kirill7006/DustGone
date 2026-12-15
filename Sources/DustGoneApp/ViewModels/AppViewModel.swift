@@ -400,7 +400,7 @@ public final class AppViewModel {
     public var autoBrushRadius: Float = 24.0
     public var autoBrushEdgeSensitivity: Float = 0.65
     public var autoBrushSubtractMode: Bool = false
-    public var showZoneOverlay: Bool = true
+    public var showZoneOverlay: Bool = false
     public var selectedZoneID: UUID?
     public var zoomMode: ZoomMode = .fit
     public var effectiveZoom: CGFloat = 1.0
@@ -463,10 +463,12 @@ public final class AppViewModel {
     private var cachedNeedsRedetect: Bool = false
     private var cachedFastRethreshold: Bool = false
 
+    public var persistSessionsToDisk: Bool
     private static let recipesDefaultsKey = "DustGone.SavedExportRecipes.v1"
     private static let activeRecipeIDDefaultsKey = "DustGone.ActiveExportRecipeID.v1"
 
-    public init() {
+    public init(persistSessionsToDisk: Bool = true) {
+        self.persistSessionsToDisk = persistSessionsToDisk
         self.statusMessage = L("status.ready")
         self.isCoreMLAvailable = LaMaInpainter.isModelAvailable()
         self.isClassifierCoreMLAvailable = DustPatchClassifier.isCoreMLAvailable()
@@ -1311,12 +1313,23 @@ public final class AppViewModel {
     }
 
     public func setAutoIsolateOnOpen(_ value: Bool) {
-        guard settings.autoIsolateOnOpen != value else { return }
+        guard settings.autoIsolateOnOpen != value || settings.autoIsolateSubject != value else { return }
         settings.autoIsolateOnOpen = value
+        settings.autoIsolateSubject = value
         Task { [weak self] in
             await self?.session?.updateSettings(self?.settings ?? MaterialProfile.autoMaterial.defaultSettings)
             await self?.saveCurrentEditState()
         }
+    }
+
+    public func setSmartAutoForeground(_ value: Bool, immediate: Bool = true) {
+        guard settings.smartAutoForeground != value else { return }
+        settings.smartAutoForeground = value
+        scheduleSettingsReapply(redetect: true, immediate: immediate)
+    }
+
+    public func toggleZoneOverlay() {
+        showZoneOverlay.toggle()
     }
 
     private func scheduleSettingsReapply(
@@ -2189,7 +2202,7 @@ public final class AppViewModel {
     }
 
     private func persistEditStateToDisk(_ state: ImageEditState, for imageURL: URL) {
-        guard let targetURL = sessionCacheURL(for: imageURL) else { return }
+        guard persistSessionsToDisk, let targetURL = sessionCacheURL(for: imageURL) else { return }
         Task.detached(priority: .utility) {
             do {
                 let dir = targetURL.deletingLastPathComponent()
@@ -2205,12 +2218,15 @@ public final class AppViewModel {
     }
 
     private func loadEditStateFromDisk(for imageURL: URL) -> ImageEditState? {
-        guard let targetURL = sessionCacheURL(for: imageURL),
+        guard persistSessionsToDisk,
+              let targetURL = sessionCacheURL(for: imageURL),
               FileManager.default.fileExists(atPath: targetURL.path),
-              let data = try? Data(contentsOf: targetURL) else {
+              let data = try? Data(contentsOf: targetURL),
+              let decoded = try? JSONDecoder().decode(ImageEditState.self, from: data),
+              decoded.schemaVersion >= ImageEditState.currentSchemaVersion else {
             return nil
         }
-        return try? JSONDecoder().decode(ImageEditState.self, from: data)
+        return decoded
     }
 
     public func copyCurrentEditSettings() {
@@ -2497,9 +2513,10 @@ public final class AppViewModel {
         let currentProfile = useFullAutoForUntouched ? MaterialProfile.autoMaterial : profile
         let currentMode = useFullAutoForUntouched ? ProcessingMode.automatic : mode
         var fullAutoSettings = MaterialProfile.autoMaterial.defaultSettings
+        fullAutoSettings.smartAutoForeground = true
         fullAutoSettings.autoIsolateOnOpen = false
-        fullAutoSettings.autoIsolateSubject = true
-        fullAutoSettings.autoDetectMaterialZones = true
+        fullAutoSettings.autoIsolateSubject = false
+        fullAutoSettings.autoDetectMaterialZones = false
         fullAutoSettings.useZoneMasking = true
         fullAutoSettings.detectorBackend = .hybrid
         let currentSettings = useFullAutoForUntouched ? fullAutoSettings : settings

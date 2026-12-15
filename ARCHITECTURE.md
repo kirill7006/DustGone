@@ -1,4 +1,4 @@
-# DustGone Architecture (`v0.8.0`)
+# DustGone Architecture (`v1.0.0`)
 
 ## 1. High-Level Modular Design
 
@@ -149,10 +149,17 @@ All zones are stored as compact `RetouchZone` structs (`ZoneTypes.swift`) holdin
 
 ---
 
-## 7. Studio Architecture & Non-Blocking macOS `27.2.1` HIG GUI (`DustGoneApp`)
+## 7. `v1.0.0` Studio UX Polish, Smart Silent Auto Mode & Non-Blocking HIG GUI (`DustGoneApp`)
 
+- **Silent `smartAutoForeground` (`RetouchTypes.swift`, `DefectDetector.swift`):**
+  - `RetouchSettings.smartAutoForeground` defaults to `true` strictly on `.autoMaterial` (`sensitivity: 0.56`, `hairSensitivity: 0.72`, `confidenceAutoThreshold: 0.75`, `textProtectionStrength: 0.85`). When `zones` contains no explicit non-protect user zone and `max(width, height) >= 768`, `DefectDetector` silently isolates foreground subject + classifies material/LCD zones internally while keeping `session.zones` empty (`[]`) — matching zoned batch recall/speed without cluttering the GUI.
+- **Strict Overlay Isolation, Viewport-Clamped Split & Schema `v2` Persistence (`PhotoCanvasNSView.swift`, `AppViewModel.swift`):**
+  - Zone overlays render **only** when `showZoneOverlay == true` (never forced by active zone brushes) and are completely suppressed in `.splitBeforeAfter`, `.original`, and Hold-`\` Before preview.
+  - `splitReferenceRect(for:)` intersects `imgRect` with `bounds` so the draggable `< >` Split divider, handle, and `BEFORE`/`AFTER` pills remain visible and interactive across `Fit`–`800%` zoom, paired with `.resizeLeftRight` hover cursor feedback.
+  - `WindowKeyMonitorView` matches physical ANSI keycodes in addition to characters so single-key shortcuts (`V/J/L/B/E/K/A/P/S/H/M/Z/N/[/]/\`) behave identically in RU and EN keyboard layouts.
+  - `ImageEditState.currentSchemaVersion = 2` ignores legacy pre-`v1.0` disk session caches containing old auto-zones.
 - **2-Column `NavigationSplitView` + Trailing `HSplitView` Inspector (`MainWorkspaceView`, `InspectorView`):**
-  - Uses a native trailing `HSplitView` inside the detail column with `⌥⌘I` toggle (`280…380 pt`), drag-and-drop `.onDrop` scoped strictly to `sidebarGallery` and `centerCanvasStage`, `.pickerStyle(.menu)` (`NSPopUpButton` backed) pickers, and one-click **"Calibrate for Series / Подстроить под серию"** workflow controls (`23/24` verified `NSView.hitTest(_:)` controls across both `GUIRunner` and `WindowGroup`).
+  - Primary inspector focuses on Mode, `Auto (Recommended)` profile, 3 daily sliders (`Sensitivity`, `Intensity`, `Brush Size`), Defect Types, and explicit Zones; secondary/research sliders and `DetectorBackend` live inside collapsed `Advanced Settings` (`13/13` verified `NSThemeFrame.hitTest(_:)` controls across `GUIRunner` and `WindowGroup`).
 - **Zero-Storm `PhotoCanvasNSView` (`PhotoCanvasAppKitView`):**
   - Caches zoom metrics inside `PhotoCanvasAppKitView` and its `Coordinator`, diffs every property in `updateNSView`, and gates `pulseTimer` strictly on active visible uncertain overlays, eliminating idle SwiftUI/AppKit rebuild storms (`idleUpdateNSViewCount == 0` over 500 ms).
   - `clipsToBounds = true`, `layer?.masksToBounds = true`, and `clampedPanOffset(_:scale:)` clamp zoomed frames (`Fit`–`800%`) cleanly inside the canvas stage.

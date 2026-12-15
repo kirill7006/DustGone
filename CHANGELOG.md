@@ -4,6 +4,28 @@ All notable changes to **DustGone** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2026-12-15
+
+Production Finalization Release: Streamlined Studio Inspector & Toolbar, Fixed Mask/Zone Hiding & Zoomed Before/After Split, Layout-Independent RU/EN Shortcuts, and Calibrated Smart Mask-Free `Auto (Recommended)` Mode.
+
+### Added & Fixed
+
+- **Mask/Zone Overlay Hiding & Before/After Split Fixes (`PhotoCanvasNSView.swift`, `MainWorkspaceView.swift`, `AppViewModel.swift`):**
+  - Removed forced `|| activeTool.isZoneTool` zone-overlay drawing so hiding zone overlays (`Z` or eye icon) works deterministically at all times; defaulted `showZoneOverlay = false`.
+  - Removed zone overlays from `.splitBeforeAfter` so both `BEFORE` and `AFTER` sides render 100% pure pixels with zero tinted masks.
+  - Added `splitReferenceRect(for:)` clamping the draggable Before/After divider, pill handle, and `BEFORE`/`AFTER` badges inside the visible zoomed viewport across `Fit`–`800%` zoom, widened drag tolerance (`24 pt`), and added `.resizeLeftRight` hover cursor feedback.
+  - Added physical ANSI keycode mapping in `WindowKeyMonitorView` so all single-key shortcuts (`V`, `J`, `L`, `B`, `E`, `K`, `A`, `P`, `S`, `H`, `M` Mask toggle, `Z` Zone toggle, `N`, `[`, `]`, Hold `\`) work identically in Russian and English keyboard layouts.
+- **Streamlined Studio Inspector & Toolbar (`InspectorView.swift`, `MainWorkspaceView.swift`, `en.lproj` & `ru.lproj/Localizable.strings`, `GUIRunner.swift`):**
+  - Removed duplicate titlebar Spot Check toggle and duplicate studio-strip `Select Subject` / `Auto Zones` buttons.
+  - Simplified the right Inspector to everyday controls (Mode, `Auto (Recommended)` profile, 3 primary sliders `Sensitivity` / `Restoration Intensity` / `Brush Size`, Defect Types, Zones), moving `DetectorBackend`, `Smart Subject Focus`, `Auto-Isolate on Open`, `Out-of-Focus Dust`, `Halo Refinement`, `Text & Digit Protection`, and `ANE Cascade` into collapsed `Advanced Settings`, and showing Series Calibration only once calibration samples exist.
+  - Fixed `setAutoIsolateOnOpen` to synchronize `autoIsolateSubject`, bumped `ImageEditState.currentSchemaVersion` to `2` so stale pre-`v1.0` disk sessions are ignored cleanly, and updated `GUIRunner` + screenshot capture.
+- **Smart Mask-Free `Auto (Recommended)` Mode (`RetouchTypes.swift`, `DefectDetector.swift`, `BatchQueueManager.swift`, `DustGoneCLI.swift`):**
+  - Added `RetouchSettings.smartAutoForeground` (enabled by default on `.autoMaterial`, paired with empirically verified Pareto defaults `sensitivity = 0.56`, `hairSensitivity = 0.72`, `confidenceAutoThreshold = 0.75`, `textProtectionStrength = 0.85`).
+  - When no user non-protect zone exists on frames `>= 768 px`, `DefectDetector` silently isolates the product subject and material/LCD zones internally while keeping `session.zones` empty (`[]`), cutting real-macro inference to `13.9 s/frame` (`DustR 0.2810`, `HairR 0.0870`, `ForbidFP 5,584` vs `5,802` at `sens=0.60`).
+- **Release `1.0.0` Verification:**
+  - `swift test -j 2 --parallel --num-workers 2`: **`69/69` PASS** (including 3 new tests in `Tests/DustGoneTests/V100FinalizationTests.swift`).
+  - `build/Release/DustGone.app` (`230 MB`, ad-hoc signed, `codesign --verify --deep --strict` pass, `plutil -lint` OK, `dustgone 1.0.0`, `DustSegANE` `93.1%` ANE `637/684` ops, `bench-restore` `45.39 dB` / `outDiff=0`), `--gui-functional-test` (`hitTested=13/13`, `errors=[]`) & `--verify-windowgroup-inspector` (`passed=true`), 24 MP RSS `1.98 GiB` (`62.53 s`) / 60 MP RSS `2.27 GiB` (`128.51 s`), `/usr/bin/leaks --atExit` **`0 leaks for 0 total leaked bytes`**.
+
 ## [0.8.0] - 2026-12-15
 
 Mask-Free Interactive Startup & Full-Auto Untouched Batch Separation, Shadow-Aware Hair Removal Breakthrough (`HairMaskRefiner` + `RibbonHairInpainter` + 4-Scale `HairDetector`), Tightened `.hybrid` Recall Lift, `ZoneKind` Inspector Switching, and RAM-Bounded `DustSegANE_v8` Holdout Gate.

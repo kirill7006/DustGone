@@ -87,26 +87,6 @@ public struct InspectorView: View {
                 .accessibilityIdentifier("inspector.profile_picker")
             }
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text(L("backend.label"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Picker(L("backend.label"), selection: Binding(
-                    get: { viewModel.settings.detectorBackend },
-                    set: { viewModel.setDetectorBackend($0) }
-                )) {
-                    ForEach(DetectorBackend.allCases, id: \.self) { backend in
-                        Text(localizedBackendName(backend)).tag(backend)
-                    }
-                }
-                .pickerStyle(.menu)
-                .labelsHidden()
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityLabel(L("backend.label"))
-                .accessibilityValue(localizedBackendName(viewModel.settings.detectorBackend))
-                .accessibilityIdentifier("inspector.backend_picker")
-            }
-
             HStack(spacing: 6) {
                 Button {
                     viewModel.copyCurrentEditSettings()
@@ -134,38 +114,40 @@ public struct InspectorView: View {
             }
 
             let totalCalSamples = viewModel.calibrationSampleCount.positives + viewModel.calibrationSampleCount.negatives
-            HStack(spacing: 6) {
-                Button {
-                    viewModel.calibrateForSeries()
-                } label: {
-                    Label(L("action.calibrate_series"), systemImage: "wand.and.stars")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(viewModel.session == nil || totalCalSamples < 2)
-                .accessibilityIdentifier("inspector.calibrate_series_button")
-
-                if viewModel.settings.sessionCalibration != nil {
-                    Text(L("calibration.active_badge"))
-                        .font(.caption2.weight(.medium))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.accentColor.opacity(0.16))
-                        .foregroundStyle(Color.accentColor)
-                        .clipShape(Capsule())
-
-                    Button(L("action.reset_calibration")) {
-                        viewModel.resetSeriesCalibration()
+            if totalCalSamples > 0 || viewModel.settings.sessionCalibration != nil {
+                HStack(spacing: 6) {
+                    Button {
+                        viewModel.calibrateForSeries()
+                    } label: {
+                        Label(L("action.calibrate_series"), systemImage: "wand.and.stars")
+                            .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .font(.caption)
-                    .accessibilityIdentifier("inspector.reset_calibration_button")
-                } else if totalCalSamples > 0 {
-                    Text(LF("calibration.samples_hint", viewModel.calibrationSampleCount.positives, viewModel.calibrationSampleCount.negatives))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                    .disabled(viewModel.session == nil || totalCalSamples < 2)
+                    .accessibilityIdentifier("inspector.calibrate_series_button")
+
+                    if viewModel.settings.sessionCalibration != nil {
+                        Text(L("calibration.active_badge"))
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.accentColor.opacity(0.16))
+                            .foregroundStyle(Color.accentColor)
+                            .clipShape(Capsule())
+
+                        Button(L("action.reset_calibration")) {
+                            viewModel.resetSeriesCalibration()
+                        }
+                        .buttonStyle(.borderless)
+                        .controlSize(.small)
+                        .font(.caption)
+                        .accessibilityIdentifier("inspector.reset_calibration_button")
+                    } else {
+                        Text(LF("calibration.samples_hint", viewModel.calibrationSampleCount.positives, viewModel.calibrationSampleCount.negatives))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
         }
@@ -219,34 +201,26 @@ public struct InspectorView: View {
                 .accessibilityIdentifier("inspector.auto_zones_button")
             }
 
-            HStack(spacing: 12) {
-                Toggle(L("zones.use_masking"), isOn: Binding(
-                    get: { viewModel.settings.useZoneMasking },
-                    set: { viewModel.setUseZoneMasking($0) }
-                ))
-                .toggleStyle(.checkbox)
-                .font(.caption)
-                .accessibilityLabel(L("zones.use_masking"))
-                .accessibilityIdentifier("inspector.use_zone_masking_toggle")
-
-                Spacer()
-
-                Toggle(L("zones.show_overlay"), isOn: $viewModel.showZoneOverlay)
+            if !viewModel.zones.isEmpty {
+                HStack(spacing: 12) {
+                    Toggle(L("zones.use_masking"), isOn: Binding(
+                        get: { viewModel.settings.useZoneMasking },
+                        set: { viewModel.setUseZoneMasking($0) }
+                    ))
                     .toggleStyle(.checkbox)
                     .font(.caption)
-                    .accessibilityLabel(L("zones.show_overlay"))
-                    .accessibilityIdentifier("inspector.show_zone_overlay_toggle")
-            }
+                    .accessibilityLabel(L("zones.use_masking"))
+                    .accessibilityIdentifier("inspector.use_zone_masking_toggle")
 
-            Toggle(L("zones.auto_isolate_on_open"), isOn: Binding(
-                get: { viewModel.settings.autoIsolateOnOpen },
-                set: { viewModel.setAutoIsolateOnOpen($0) }
-            ))
-            .toggleStyle(.checkbox)
-            .font(.caption)
-            .accessibilityLabel(L("zones.auto_isolate_on_open"))
-            .accessibilityHint(L("a11y.auto_isolate_on_open.hint"))
-            .accessibilityIdentifier("inspector.auto_isolate_on_open_toggle")
+                    Spacer()
+
+                    Toggle(L("zones.show_overlay"), isOn: $viewModel.showZoneOverlay)
+                        .toggleStyle(.checkbox)
+                        .font(.caption)
+                        .accessibilityLabel(L("zones.show_overlay"))
+                        .accessibilityIdentifier("inspector.show_zone_overlay_toggle")
+                }
+            }
 
             if viewModel.activeTool == .autoMaskBrush || viewModel.activeTool == .protectBrush {
                 VStack(alignment: .leading, spacing: 6) {
@@ -456,32 +430,6 @@ public struct InspectorView: View {
             )
 
             sliderRow(
-                title: L("control.defocus_dust"),
-                valueText: "\(Int((viewModel.settings.defocusDustSensitivity * 100).rounded()))%",
-                value: Binding(
-                    get: { Double(viewModel.settings.defocusDustSensitivity) },
-                    set: { viewModel.setDefocusDustSensitivity(Float($0)) }
-                ),
-                range: 0.0...1.0,
-                step: 0.02,
-                identifier: "inspector.defocus_dust_slider",
-                hint: L("a11y.defocus_dust.hint")
-            )
-
-            sliderRow(
-                title: L("control.halo_refinement"),
-                valueText: "\(Int((viewModel.settings.haloRefinementStrength * 100).rounded()))%",
-                value: Binding(
-                    get: { Double(viewModel.settings.haloRefinementStrength) },
-                    set: { viewModel.setHaloRefinementStrength(Float($0)) }
-                ),
-                range: 0.0...1.0,
-                step: 0.05,
-                identifier: "inspector.halo_refinement_slider",
-                hint: L("a11y.halo_refinement.hint")
-            )
-
-            sliderRow(
                 title: L("control.restoration_intensity"),
                 valueText: "\(Int((viewModel.restorationIntensity * 100).rounded()))%",
                 value: Binding(
@@ -491,18 +439,6 @@ public struct InspectorView: View {
                 range: 0.0...1.0,
                 step: 0.01,
                 identifier: "inspector.intensity_slider"
-            )
-
-            sliderRow(
-                title: L("control.text_protection"),
-                valueText: "\(Int((viewModel.settings.textProtectionStrength * 100).rounded()))%",
-                value: Binding(
-                    get: { Double(viewModel.settings.textProtectionStrength) },
-                    set: { viewModel.setTextProtectionStrength(Float($0)) }
-                ),
-                range: 0.0...1.0,
-                step: 0.05,
-                identifier: "inspector.text_protection_slider"
             )
 
             sliderRow(
@@ -516,34 +452,6 @@ public struct InspectorView: View {
                 step: 1.0,
                 identifier: "inspector.brush_size_slider"
             )
-
-            HStack {
-                Toggle(L("control.ane_cascade"), isOn: Binding(
-                    get: { viewModel.settings.useANECascade },
-                    set: { viewModel.setUseANECascade($0) }
-                ))
-                .font(.caption)
-                .accessibilityLabel(L("control.ane_cascade"))
-                .accessibilityHint(L("a11y.ane_cascade.hint"))
-                .accessibilityIdentifier("inspector.ane_cascade_toggle")
-
-                Spacer()
-                let badgeText: String = {
-                    if let r = viewModel.aneTelemetry.dustSegReport, r.isANEActive {
-                        return LF("ane.pill.active", Double(r.aneFraction) * 100.0)
-                    }
-                    return viewModel.isClassifierCoreMLAvailable ? L("control.ane_ready") : L("control.ane_fallback")
-                }()
-                let badgeReady = (viewModel.aneTelemetry.dustSegReport?.isANEActive ?? false) || viewModel.isClassifierCoreMLAvailable
-                Text(badgeText)
-                    .font(.caption2.monospacedDigit())
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(badgeReady ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.15))
-                    .foregroundStyle(badgeReady ? Color.accentColor : .secondary)
-                    .clipShape(Capsule())
-                    .accessibilityIdentifier("inspector.ane_status_badge")
-            }
         }
     }
 
@@ -598,6 +506,109 @@ public struct InspectorView: View {
     private var advancedDisclosureSection: some View {
         DisclosureGroup(isExpanded: $isAdvancedExpanded) {
             VStack(alignment: .leading, spacing: 10) {
+                Toggle(L("control.smart_auto_foreground"), isOn: Binding(
+                    get: { viewModel.settings.smartAutoForeground },
+                    set: { viewModel.setSmartAutoForeground($0) }
+                ))
+                .font(.caption)
+                .accessibilityLabel(L("control.smart_auto_foreground"))
+                .accessibilityIdentifier("inspector.smart_auto_foreground_toggle")
+
+                Toggle(L("zones.auto_isolate_on_open"), isOn: Binding(
+                    get: { viewModel.settings.autoIsolateOnOpen },
+                    set: { viewModel.setAutoIsolateOnOpen($0) }
+                ))
+                .font(.caption)
+                .accessibilityLabel(L("zones.auto_isolate_on_open"))
+                .accessibilityHint(L("a11y.auto_isolate_on_open.hint"))
+                .accessibilityIdentifier("inspector.auto_isolate_on_open_toggle")
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(L("backend.label"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Picker(L("backend.label"), selection: Binding(
+                        get: { viewModel.settings.detectorBackend },
+                        set: { viewModel.setDetectorBackend($0) }
+                    )) {
+                        ForEach(DetectorBackend.allCases, id: \.self) { backend in
+                            Text(localizedBackendName(backend)).tag(backend)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityLabel(L("backend.label"))
+                    .accessibilityValue(localizedBackendName(viewModel.settings.detectorBackend))
+                    .accessibilityIdentifier("inspector.backend_picker")
+                }
+
+                sliderRow(
+                    title: L("control.defocus_dust"),
+                    valueText: "\(Int((viewModel.settings.defocusDustSensitivity * 100).rounded()))%",
+                    value: Binding(
+                        get: { Double(viewModel.settings.defocusDustSensitivity) },
+                        set: { viewModel.setDefocusDustSensitivity(Float($0)) }
+                    ),
+                    range: 0.0...1.0,
+                    step: 0.02,
+                    identifier: "inspector.defocus_dust_slider",
+                    hint: L("a11y.defocus_dust.hint")
+                )
+
+                sliderRow(
+                    title: L("control.halo_refinement"),
+                    valueText: "\(Int((viewModel.settings.haloRefinementStrength * 100).rounded()))%",
+                    value: Binding(
+                        get: { Double(viewModel.settings.haloRefinementStrength) },
+                        set: { viewModel.setHaloRefinementStrength(Float($0)) }
+                    ),
+                    range: 0.0...1.0,
+                    step: 0.05,
+                    identifier: "inspector.halo_refinement_slider",
+                    hint: L("a11y.halo_refinement.hint")
+                )
+
+                sliderRow(
+                    title: L("control.text_protection"),
+                    valueText: "\(Int((viewModel.settings.textProtectionStrength * 100).rounded()))%",
+                    value: Binding(
+                        get: { Double(viewModel.settings.textProtectionStrength) },
+                        set: { viewModel.setTextProtectionStrength(Float($0)) }
+                    ),
+                    range: 0.0...1.0,
+                    step: 0.05,
+                    identifier: "inspector.text_protection_slider"
+                )
+
+                HStack {
+                    Toggle(L("control.ane_cascade"), isOn: Binding(
+                        get: { viewModel.settings.useANECascade },
+                        set: { viewModel.setUseANECascade($0) }
+                    ))
+                    .font(.caption)
+                    .accessibilityLabel(L("control.ane_cascade"))
+                    .accessibilityHint(L("a11y.ane_cascade.hint"))
+                    .accessibilityIdentifier("inspector.ane_cascade_toggle")
+
+                    Spacer()
+                    let badgeText: String = {
+                        if let r = viewModel.aneTelemetry.dustSegReport, r.isANEActive {
+                            return LF("ane.pill.active", Double(r.aneFraction) * 100.0)
+                        }
+                        return viewModel.isClassifierCoreMLAvailable ? L("control.ane_ready") : L("control.ane_fallback")
+                    }()
+                    let badgeReady = (viewModel.aneTelemetry.dustSegReport?.isANEActive ?? false) || viewModel.isClassifierCoreMLAvailable
+                    Text(badgeText)
+                        .font(.caption2.monospacedDigit())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(badgeReady ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.15))
+                        .foregroundStyle(badgeReady ? Color.accentColor : .secondary)
+                        .clipShape(Capsule())
+                        .accessibilityIdentifier("inspector.ane_status_badge")
+                }
+
                 HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(L("control.min_area"))

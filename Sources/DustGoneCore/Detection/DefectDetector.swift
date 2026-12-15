@@ -110,7 +110,26 @@ public enum DefectDetector: Sendable {
 
         let resolvedZones: [RetouchZone] = {
             var list = zones
-            if profile == .autoMaterial && effectiveSettings.autoDetectMaterialZones {
+            let hasNonProtectZone = list.contains { $0.enabled && $0.kind != .protect }
+            if profile == .autoMaterial && effectiveSettings.useZoneMasking && effectiveSettings.smartAutoForeground && !hasNonProtectZone && max(width, height) >= 768 {
+                var internalSubject: RetouchZone? = list.first { $0.enabled && $0.kind == .subjectAuto }
+                if internalSubject == nil, let subj = try? SubjectIsolator.isolateSubject(in: buffer) {
+                    let px = subj.activePixelCount(imageSize: PixelSize(width: width, height: height))
+                    let frac = Double(px) / Double(max(1, width * height))
+                    if frac >= 0.02 && frac <= 0.88 {
+                        list.append(subj)
+                        internalSubject = subj
+                    }
+                }
+                let hasMaterialZones = list.contains {
+                    $0.enabled && ($0.kind == .materialFDM || $0.kind == .materialPlastic || $0.kind == .materialGlass || $0.materialOverride != nil)
+                }
+                if !hasMaterialZones,
+                   let autoZones = try? MaterialZoneClassifier.classifyZones(in: buffer, subjectZone: internalSubject),
+                   !autoZones.isEmpty {
+                    list.append(contentsOf: autoZones)
+                }
+            } else if profile == .autoMaterial && effectiveSettings.autoDetectMaterialZones {
                 let hasMaterialZones = list.contains {
                     $0.enabled && ($0.kind == .materialFDM || $0.kind == .materialPlastic || $0.kind == .materialGlass || $0.materialOverride != nil)
                 }

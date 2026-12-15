@@ -316,10 +316,14 @@ public final class PhotoCanvasAppKitView: NSView {
             if zones != oldValue { zoneOverlayDirty = true }
         }
     }
-    var showZoneOverlay: Bool = true {
+    var showZoneOverlay: Bool = false {
         didSet {
             if showZoneOverlay != oldValue {
-                zoneOverlayDirty = true
+                if !showZoneOverlay {
+                    zoneOverlayTask?.cancel()
+                    cachedZoneOverlayImage = nil
+                }
+                zoneOverlayDirty = showZoneOverlay
                 needsDisplay = true
             }
         }
@@ -333,6 +337,16 @@ public final class PhotoCanvasAppKitView: NSView {
         didSet {
             if selectedZoneID != oldValue { zoneOverlayDirty = true }
         }
+    }
+    public var effectiveShowsZoneOverlayForTesting: Bool {
+        showZoneOverlay && viewMode != .splitBeforeAfter && viewMode != .original && !isHoldingBeforePreview
+    }
+
+    public func currentSplitDividerXForTesting() -> CGFloat {
+        let imgRect = imageDisplayRect()
+        let refRect = splitReferenceRect(for: imgRect)
+        let clampedSplit = max(0.0, min(1.0, splitPosition))
+        return refRect.minX + refRect.width * CGFloat(clampedSplit)
     }
     var autoBrushRadius: Float = 24.0
     var haloRefinementEnabled: Bool = true {
@@ -532,8 +546,12 @@ public final class PhotoCanvasAppKitView: NSView {
 
     public override func resetCursorRects() {
         discardCursorRects()
-        if isSpacebarDown || isPanDragging {
+        if isDraggingSplitHandle {
+            addCursorRect(bounds, cursor: .resizeLeftRight)
+        } else if isSpacebarDown || isPanDragging {
             addCursorRect(bounds, cursor: isPanDragging ? .closedHand : .openHand)
+        } else if viewMode == .splitBeforeAfter, let pt = hoverViewPoint, isNearSplitDivider(pt) {
+            addCursorRect(bounds, cursor: .resizeLeftRight)
         } else if activeTool == .panInspect {
             addCursorRect(bounds, cursor: .arrow)
         } else {
@@ -578,8 +596,7 @@ public final class PhotoCanvasAppKitView: NSView {
         zoneOverlayGeneration &+= 1
         let gen = zoneOverlayGeneration
 
-        let shouldShow = showZoneOverlay || activeTool.isZoneTool
-        guard shouldShow, !zones.isEmpty, imagePixelWidth > 0, imagePixelHeight > 0 else {
+        guard showZoneOverlay, !zones.isEmpty, imagePixelWidth > 0, imagePixelHeight > 0 else {
             cachedZoneOverlayImage = nil
             return
         }
@@ -773,6 +790,20 @@ public final class PhotoCanvasAppKitView: NSView {
         case .custom(let z):
             return max(0.05, min(8.0, z))
         }
+    }
+
+    private func splitReferenceRect(for imgRect: CGRect) -> CGRect {
+        let vis = imgRect.intersection(bounds)
+        return vis.width > 20 ? vis : imgRect
+    }
+
+    private func isNearSplitDivider(_ pt: CGPoint) -> Bool {
+        guard viewMode == .splitBeforeAfter else { return false }
+        let imgRect = imageDisplayRect()
+        let refRect = splitReferenceRect(for: imgRect)
+        guard !refRect.isEmpty else { return false }
+        let splitX = refRect.minX + refRect.width * CGFloat(max(0.0, min(1.0, splitPosition)))
+        return abs(pt.x - splitX) <= 24.0
     }
 
     private func imageDisplayRect() -> CGRect {
@@ -974,9 +1005,10 @@ public final class PhotoCanvasAppKitView: NSView {
 
             case .splitBeforeAfter:
                 let clampedSplit = max(0.0, min(1.0, splitPosition))
-                let splitX = imgRect.minX + imgRect.width * CGFloat(clampedSplit)
+                let refRect = splitReferenceRect(for: imgRect)
+                let splitX = refRect.minX + refRect.width * CGFloat(clampedSplit)
 
-                // Left: Original
+                // Left: Original (pure unmasked comparison)
                 ctx.saveGState()
                 ctx.clip(to: CGRect(x: imgRect.minX, y: imgRect.minY, width: max(0, splitX - imgRect.minX), height: imgRect.height))
                 drawImageFlippedAware(origImg, in: imgRect, context: ctx)
@@ -985,17 +1017,16 @@ public final class PhotoCanvasAppKitView: NSView {
                 }
                 ctx.restoreGState()
 
-                // Right: Result
+                // Right: Result (pure unmasked comparison — zero zone overlays)
                 ctx.saveGState()
                 ctx.clip(to: CGRect(x: splitX, y: imgRect.minY, width: max(0, imgRect.maxX - splitX), height: imgRect.height))
                 drawImageFlippedAware(resImg, in: imgRect, context: ctx)
                 if !isSpotCheckEnabled {
                     drawHighResTileIfApplicable(showOriginal: false, imgRect: imgRect, scale: scale, context: ctx)
                 }
-                drawZoneOverlayIfEnabled(in: imgRect, context: ctx)
                 ctx.restoreGState()
 
-                drawSplitDivider(at: splitX, imgRect: imgRect, context: ctx)
+                drawSplitDivider(at: splitX, refRect: refRect, context: ctx)
 
             case .maskOverlay:
                 drawImageFlippedAware(resImg, in: imgRect, context: ctx)
@@ -1024,7 +1055,7 @@ public final class PhotoCanvasAppKitView: NSView {
     }
 
     private func drawZoneOverlayIfEnabled(in imgRect: CGRect, context ctx: CGContext) {
-        guard (showZoneOverlay || activeTool.isZoneTool),
+        guard showZoneOverlay,
               let zoneOverlay = cachedZoneOverlayImage else { return }
         ctx.saveGState()
         ctx.interpolationQuality = .high
@@ -1083,20 +1114,20 @@ public final class PhotoCanvasAppKitView: NSView {
         }
     }
 
-    private func drawSplitDivider(at splitX: CGFloat, imgRect: CGRect, context ctx: CGContext) {
-        let clampedX = max(imgRect.minX, min(imgRect.maxX, splitX))
+    private func drawSplitDivider(at splitX: CGFloat, refRect: CGRect, context ctx: CGContext) {
+        let clampedX = max(refRect.minX, min(refRect.maxX, splitX))
         ctx.saveGState()
 
         // Vertical divider line with subtle shadow
         ctx.setShadow(offset: .zero, blur: 4, color: NSColor.black.withAlphaComponent(0.55).cgColor)
         ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.95).cgColor)
         ctx.setLineWidth(1.5)
-        ctx.move(to: CGPoint(x: clampedX, y: imgRect.minY))
-        ctx.addLine(to: CGPoint(x: clampedX, y: imgRect.maxY))
+        ctx.move(to: CGPoint(x: clampedX, y: refRect.minY))
+        ctx.addLine(to: CGPoint(x: clampedX, y: refRect.maxY))
         ctx.strokePath()
 
-        // Center draggable pill handle
-        let midY = imgRect.midY
+        // Center draggable pill handle centered inside visible viewport
+        let midY = refRect.midY
         let handleRect = CGRect(x: clampedX - 13, y: midY - 22, width: 26, height: 44)
         let handlePath = CGPath(roundedRect: handleRect, cornerWidth: 13, cornerHeight: 13, transform: nil)
         ctx.setFillColor(NSColor.controlBackgroundColor.withAlphaComponent(0.92).cgColor)
@@ -1123,8 +1154,8 @@ public final class PhotoCanvasAppKitView: NSView {
         ctx.addLine(to: CGPoint(x: clampedX + 4, y: midY + 4))
         ctx.strokePath()
 
-        // BEFORE / AFTER pill labels near top of image
-        let badgeY = max(bounds.minY + 12, imgRect.minY + 12)
+        // BEFORE / AFTER pill labels near top of visible viewport
+        let badgeY = max(bounds.minY + 12, refRect.minY + 12)
         drawBadge(text: beforeBadgeTitle, rightAlignedTo: clampedX - 10, topY: badgeY)
         drawBadge(text: afterBadgeTitle, leftAlignedTo: clampedX + 10, topY: badgeY)
 
@@ -1304,6 +1335,9 @@ public final class PhotoCanvasAppKitView: NSView {
 
     public override func mouseMoved(with event: NSEvent) {
         hoverViewPoint = convert(event.locationInWindow, from: nil)
+        if viewMode == .splitBeforeAfter {
+            window?.invalidateCursorRects(for: self)
+        }
         if activeTool != .panInspect {
             needsDisplay = true
         }
@@ -1324,9 +1358,11 @@ public final class PhotoCanvasAppKitView: NSView {
 
         // 1. Check split divider handle drag
         if viewMode == .splitBeforeAfter && !imgRect.isEmpty {
-            let splitX = imgRect.minX + imgRect.width * CGFloat(splitPosition)
-            if abs(pt.x - splitX) <= 16.0 {
+            let refRect = splitReferenceRect(for: imgRect)
+            let splitX = refRect.minX + refRect.width * CGFloat(max(0.0, min(1.0, splitPosition)))
+            if abs(pt.x - splitX) <= 24.0 {
                 isDraggingSplitHandle = true
+                window?.invalidateCursorRects(for: self)
                 return
             }
         }
@@ -1369,8 +1405,9 @@ public final class PhotoCanvasAppKitView: NSView {
 
         if isDraggingSplitHandle {
             let imgRect = imageDisplayRect()
-            if imgRect.width > 1 {
-                let norm = Double((pt.x - imgRect.minX) / imgRect.width)
+            let refRect = splitReferenceRect(for: imgRect)
+            if refRect.width > 1 {
+                let norm = Double((pt.x - refRect.minX) / refRect.width)
                 let clamped = max(0.0, min(1.0, norm))
                 splitPosition = clamped
                 onSplitPositionChanged?(clamped)
@@ -1411,6 +1448,7 @@ public final class PhotoCanvasAppKitView: NSView {
     public override func mouseUp(with event: NSEvent) {
         if isDraggingSplitHandle {
             isDraggingSplitHandle = false
+            window?.invalidateCursorRects(for: self)
             return
         }
 

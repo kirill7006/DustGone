@@ -84,7 +84,7 @@
 
 /* Material Profiles */
 "profile.label" = "Material Profile";
-"profile.autoMaterial" = "Auto Material by Zone";
+"profile.autoMaterial" = "Auto (Recommended)";
 "profile.mattePlastic" = "Matte Plastic";
 "profile.glossyPlastic" = "Glossy Plastic";
 "profile.metal" = "Anodized / Smooth Metal";
@@ -111,7 +111,7 @@
 "zones.auto_isolate_on_open" = "Auto-Isolate Subject on Open";
 "a11y.auto_isolate_on_open.hint" = "Automatically runs subject isolation on image open so background wood or tables are not spotted.";
 "zones.clear_all" = "Clear All";
-"zones.empty" = "No masks (cleaning full frame). Add masks manually via Auto Brush (A), Protect Brush (P), SAM 2 (S), Select Subject, or Auto Zones.";
+"zones.empty" = "No masks (automatic smart subject cleaning). Paint masks manually only when needed: Auto Brush (A), Protect (P), or Select Subject.";
 "zones.coverage_badge" = "%.1f%% of frame";
 "zones.coverage_full" = "Full Frame (No Masks)";
 "zones.type_label" = "Mask Type";
@@ -182,6 +182,7 @@
 "control.ml_ready" = "Model Ready";
 "control.ml_not_installed" = "Not Installed";
 "control.ane_cascade" = "ANE Cascade Filter";
+"control.smart_auto_foreground" = "Smart Subject Focus (No Masks)";
 "control.ane_ready" = "ANE Ready";
 "control.ane_fallback" = "Swift Fallback";
 "control.halo_refinement" = "Halo Refinement";

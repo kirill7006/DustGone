@@ -262,7 +262,7 @@ struct DustGoneCLI {
             return
         }
         if subcommand == "--version" || subcommand == "-v" {
-            print("dustgone 0.8.0")
+            print("dustgone 1.0.0")
             return
         }
 
@@ -383,13 +383,29 @@ struct DustGoneCLI {
            let backend = parseDetectorBackend(rawBackend) {
             settings.detectorBackend = backend
         }
+        if let rawSens = parsed.option("sensitivity"), let sens = Float(rawSens) {
+            settings.sensitivity = min(max(sens, 0.10), 1.0)
+        }
+        if let rawHairSens = parsed.option("hair-sensitivity"), let hs = Float(rawHairSens) {
+            settings.hairSensitivity = min(max(hs, 0.10), 1.0)
+        }
+        if let rawConf = parsed.option("confidence-threshold"), let ct = Float(rawConf) {
+            settings.confidenceAutoThreshold = min(max(ct, 0.40), 0.95)
+        }
+        if parsed.hasFlag("no-smart-auto") {
+            settings.smartAutoForeground = false
+        } else if parsed.hasFlag("smart-auto") {
+            settings.smartAutoForeground = true
+        }
         if parsed.hasFlag("no-auto-subject") {
             settings.autoIsolateSubject = false
+            settings.smartAutoForeground = false
         } else if parsed.hasFlag("auto-subject") {
             settings.autoIsolateSubject = true
         }
         if parsed.hasFlag("no-auto-zones") {
             settings.autoDetectMaterialZones = false
+            settings.smartAutoForeground = false
         } else if parsed.hasFlag("auto-zones") {
             settings.autoDetectMaterialZones = true
         }
@@ -456,7 +472,7 @@ struct DustGoneCLI {
     // MARK: - Subcommands
 
     private static func runAnalyze(args: [String]) async throws {
-        let parsed = try parse(args, valueOptions: ["profile", "mode", "halo-strength", "backend", "detector", "mask-out", "text-protection", "inpaint-radius", "defocus-dust"])
+        let parsed = try parse(args, valueOptions: ["profile", "mode", "halo-strength", "backend", "detector", "mask-out", "text-protection", "inpaint-radius", "defocus-dust", "sensitivity", "hair-sensitivity", "confidence-threshold"])
         guard let inputPath = parsed.positionals.first else {
             fail("Usage: dustgone analyze <input> [--profile <name>] [--mode <mode>] [--backend <hybrid|classicalPhysics|denseANE>] [--defocus-dust <0..1>] [--no-hair-tip-tracking] [--auto-subject|--no-auto-subject] [--auto-zones|--no-auto-zones] [--mask-out <path>] [--no-ane-cascade] [--json]")
         }
@@ -466,10 +482,6 @@ struct DustGoneCLI {
         let maskOutPath = parsed.option("mask-out")
         let dryRun = parsed.hasFlag("dry-run")
         var settings = profile.defaultSettings
-        if profile == .autoMaterial {
-            settings.autoIsolateSubject = true
-            settings.autoDetectMaterialZones = true
-        }
         applyV020SettingsFlags(parsed, to: &settings)
 
         let url = URL(fileURLWithPath: inputPath)
@@ -527,7 +539,7 @@ struct DustGoneCLI {
     }
 
     private static func runMask(args: [String]) async throws {
-        let parsed = try parse(args, valueOptions: ["profile", "mode", "out", "mask-out", "expansion", "halo-strength", "backend", "detector", "text-protection", "inpaint-radius", "defocus-dust"])
+        let parsed = try parse(args, valueOptions: ["profile", "mode", "out", "mask-out", "expansion", "halo-strength", "backend", "detector", "text-protection", "inpaint-radius", "defocus-dust", "sensitivity", "hair-sensitivity", "confidence-threshold"])
         guard let inputPath = parsed.positionals.first else {
             fail("Usage: dustgone mask <input> [--out <mask.png>] [--profile <name>] [--backend <name>] [--include-uncertain] [--expansion <px>] [--no-ane-cascade] [--json]")
         }
@@ -538,10 +550,6 @@ struct DustGoneCLI {
         let dryRun = parsed.hasFlag("dry-run")
         let jsonOut = parsed.hasFlag("json")
         var settings = profile.defaultSettings
-        if profile == .autoMaterial {
-            settings.autoIsolateSubject = true
-            settings.autoDetectMaterialZones = true
-        }
         applyV020SettingsFlags(parsed, to: &settings)
 
         let inputURL = URL(fileURLWithPath: inputPath)
@@ -593,7 +601,7 @@ struct DustGoneCLI {
     }
 
     private static func runClean(args: [String]) async throws {
-        let parsed = try parse(args, valueOptions: ["profile", "mode", "algorithm", "out", "mask-out", "format", "intensity", "bit-depth", "halo-strength", "backend", "detector", "text-protection", "inpaint-radius", "defocus-dust", "naming-template", "subfolder", "collision"])
+        let parsed = try parse(args, valueOptions: ["profile", "mode", "algorithm", "out", "mask-out", "format", "intensity", "bit-depth", "halo-strength", "backend", "detector", "text-protection", "inpaint-radius", "defocus-dust", "sensitivity", "hair-sensitivity", "confidence-threshold", "naming-template", "subfolder", "collision"])
         guard let inputPath = parsed.positionals.first else {
             fail("Usage: dustgone clean <input> [--out <output>] [--mask-out <mask.png>] [--profile <name>] [--mode <mode>] [--backend <hybrid|classicalPhysics|denseANE>] [--algorithm <alg>] [--defocus-dust <0..1>] [--no-hair-tip-tracking] [--auto-subject|--no-auto-subject] [--auto-zones|--no-auto-zones] [--allow-ml] [--allow-micro-inpaint] [--no-ane-cascade] [--no-halo-refinement] [--no-linear-light] [--format <fmt>] [--dry-run] [--json]")
         }
@@ -634,10 +642,6 @@ struct DustGoneCLI {
         let maskOutPath = parsed.option("mask-out")
         let exportFormat = requestedFormat ?? inferImageFormat(for: outURL)
         var settings = profile.defaultSettings
-        if profile == .autoMaterial {
-            settings.autoIsolateSubject = true
-            settings.autoDetectMaterialZones = true
-        }
         applyV020SettingsFlags(parsed, to: &settings)
 
         let session = try await RetouchSession.load(url: inputURL, profile: profile, mode: mode, settings: settings)
@@ -706,7 +710,7 @@ struct DustGoneCLI {
     }
 
     private static func runBatch(args: [String]) async throws {
-        let parsed = try parse(args, valueOptions: ["profile", "mode", "algorithm", "out-dir", "format", "concurrency", "halo-strength", "backend", "detector", "text-protection", "inpaint-radius", "defocus-dust", "naming-template", "subfolder", "mirror-tree", "collision", "bit-depth"])
+        let parsed = try parse(args, valueOptions: ["profile", "mode", "algorithm", "out-dir", "format", "concurrency", "halo-strength", "backend", "detector", "text-protection", "inpaint-radius", "defocus-dust", "sensitivity", "hair-sensitivity", "confidence-threshold", "naming-template", "subfolder", "mirror-tree", "collision", "bit-depth"])
         guard !parsed.positionals.isEmpty else {
             fail("Usage: dustgone batch <dir-or-files...> [--out-dir <dir>] [--profile <name>] [--mode <mode>] [--backend <name>] [--algorithm <alg>] [--defocus-dust <0..1>] [--no-hair-tip-tracking] [--naming-template <tmpl>] [--subfolder <name>] [--mirror-tree <baseDir>] [--collision <suffix|skip|overwrite>] [--srgb] [--bit-depth <8|16>] [--auto-subject|--no-auto-subject] [--auto-zones|--no-auto-zones] [--allow-ml] [--allow-micro-inpaint] [--no-ane-cascade] [--no-halo-refinement] [--no-linear-light] [--concurrency <n>] [--dry-run] [--json]")
         }
@@ -745,10 +749,6 @@ struct DustGoneCLI {
         let collisionPolicy = parseCollisionPolicy(parsed.option("collision")) ?? .appendNumericSuffix
         let includeUncertain = parsed.hasFlag("include-uncertain")
         var settings = profile.defaultSettings
-        if profile == .autoMaterial {
-            settings.autoIsolateSubject = true
-            settings.autoDetectMaterialZones = true
-        }
         applyV020SettingsFlags(parsed, to: &settings)
 
         let outDir: URL

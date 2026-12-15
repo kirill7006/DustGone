@@ -1,6 +1,36 @@
-# DustGone Benchmark & Diagnostics Report (`v0.8.0`)
+# DustGone Benchmark & Diagnostics Report (`v1.0.0`)
 
-## 0. `v0.8.0` Release Summary (11-Regime Hair/Shadow Restoration, `DustSegANE_v8` Holdout Gate & Release Scaling)
+## 0. `v1.0.0` Final Release Summary (`smartAutoForeground`, UX Fix & Full Verification)
+
+Measured on final Release `build/Release/DustGone.app` (`1.0.0`, `230 MB`, ad-hoc signed, `codesign --verify --deep --strict` pass, `plutil -lint` OK) on Apple M2 Pro / `16.0 GB` Unified Memory:
+
+### 0A. `v1.0.0` 11-Regime Restoration & Shadow-Skirt Benchmark (`dustgone bench-restore`)
+
+- **`adaptive` (11 regimes):** **`45.39 dB`** PSNR, **`0.9758`** SSIM, **`0.81`** $\Delta E_{2000}$, **`79.88 dB`** `TrueCleanRingPSNR`, **`0`** `outsideChangedMaskDiffs`.
+- Key regimes (`adaptive`): `hair_with_shadow` **`36.28 dB`** (`SSIM 0.9765, dE 0.50`), `hair_defocused_wide` **`49.38 dB`**, `fdm_curved` **`42.01 dB`**, `real_macro_patches` **`48.85 dB`**, all `outDiff = 0`.
+
+### 0B. Mask-Free `Auto (Recommended)` Calibration (`eval_gt_private`, 5×24 MP Real Macro Holdout, `visibleZones = 0`)
+
+Evaluated headless (`dustgone mask --profile autoMaterial --backend hybrid`) comparing `v1.0.0` Pareto candidate settings with zero user-visible zones (`smartAutoForeground = true`):
+
+| Configuration (`smartAutoForeground = true`) | Mean Time / Frame | Visible Zones | Dust Recall | Hair Recall | ForbidFP_px (`expansion=1`) | PredPx | Verdict |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`sens=0.56, hair=0.72, thr=0.75`** | **`13.9 s`** | **0** | **`0.2810`** (`59/210`) | **`0.0870`** (`2/23`) | **`5,584 px`** | 17,508 | **Adopted (`v1.0.0` default)** |
+| `sens=0.60, hair=0.76, thr=0.74` | `14.1 s` | 0 | `0.2762` (`58/210`) | `0.0870` (`2/23`) | `5,802 px` | 18,077 | Rejected *(more FP & slower)* |
+
+### 0C. Fresh `v1.0.0` Release Scaling, Memory Leaks, Tests & Live GUI Verification
+
+- **`dustgone doctor --json`:** `dustgone 1.0.0`; `DustSegANE.mlmodelc` **`637 / 684` ops (`93.1%`) ANE**, `47` GPU, **`0` CPU** (`aneFraction = 0.9312866`).
+- **24 MP & 60 MP 16-bit TIFF Clean (`taskpolicy -b -c background nice -n 15`, `--profile autoMaterial --backend hybrid`, `zoneCount: 0`):**
+  - **24 MP (`6000×4000`, 16-bit):** `62.53 s` wall, Max RSS **`1.98 GiB`** (`2,130,690,048 B`), peak memory footprint **`2.12 GiB`** (`2,272,119,472 B`), `sourceBitDepth: 16`.
+  - **60 MP (`9504×6336`, 16-bit):** `128.51 s` wall, Max RSS **`2.27 GiB`** (`2,432,892,928 B`), peak memory footprint **`2.41 GiB`** (`2,586,463,088 B`), `sourceBitDepth: 16`.
+- **Memory Leaks (`/usr/bin/leaks --atExit` on 12 MP Release `dustgone clean`):** `139,307` nodes malloced, **`0 leaks for 0 total leaked bytes`** (`1.0G` phys footprint, `1.7G` peak).
+- **Live GUI Verification:** `--gui-functional-test` (`idleUpdateNSViewCount=0`, `hitTested=13/13 popUps=1 sliders=3 clicked=6 errors=[]`, verified clean mask-free startup, strict zone-overlay hiding while zone tool active, and viewport-clamped Split divider at 400% zoom) and `--verify-windowgroup-inspector` (`passed=true hitTested=13 popUps=1 clicked=6 idleUpdates=0 errors=[]`), plus refreshed Light/Dark EN/RU + Split + 200% Zoom screenshots in `docs/screenshots/`.
+- **Full Unit & Integration Tests:** **`69 / 69` PASS** across 12 suites (`swift test -j 2 --parallel --num-workers 2`, `0` failures).
+
+---
+
+## 0D. Historical `v0.8.0` Release Summary (11-Regime Hair/Shadow Restoration & `DustSegANE_v8` Holdout Gate)
 
 Measured on final Release `build/Release/DustGone.app` (`0.8.0`, `230 MB`, ad-hoc signed, `codesign --verify --deep --strict` pass) on Apple M2 Pro / `16.0 GB` Unified Memory (macOS `27.2.1`, Build `26B131`):
 

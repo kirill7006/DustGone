@@ -38,7 +38,7 @@ public enum MaterialProfile: String, Codable, CaseIterable, Sendable {
 
     public var displayName: String {
         switch self {
-        case .autoMaterial: return "Auto Material by Zone"
+        case .autoMaterial: return "Auto (Recommended)"
         case .mattePlastic: return "Matte Plastic"
         case .glossyPlastic: return "Glossy Plastic"
         case .metal: return "Anodized / Smooth Metal"
@@ -76,9 +76,11 @@ public enum MaterialProfile: String, Codable, CaseIterable, Sendable {
                 confidenceAutoThreshold: 0.75,
                 autoIsolateSubject: false,
                 autoDetectMaterialZones: false,
+                textProtectionStrength: 0.85,
                 defocusDustSensitivity: 0.58,
                 enableHairTipTracking: true,
                 autoIsolateOnOpen: false,
+                smartAutoForeground: true,
                 tangentFilterEnabled: true
             )
         case .mattePlastic:
@@ -317,6 +319,7 @@ public struct RetouchSettings: Codable, Equatable, Sendable {
     public var defocusDustSensitivity: Float
     public var enableHairTipTracking: Bool
     public var autoIsolateOnOpen: Bool
+    public var smartAutoForeground: Bool
     public var tangentFilterEnabled: Bool
     public var sessionCalibration: SessionCalibrationWeights?
 
@@ -349,6 +352,7 @@ public struct RetouchSettings: Codable, Equatable, Sendable {
         defocusDustSensitivity: Float = 0.55,
         enableHairTipTracking: Bool = true,
         autoIsolateOnOpen: Bool = false,
+        smartAutoForeground: Bool = false,
         tangentFilterEnabled: Bool = true,
         sessionCalibration: SessionCalibrationWeights? = nil
     ) {
@@ -380,6 +384,7 @@ public struct RetouchSettings: Codable, Equatable, Sendable {
         self.defocusDustSensitivity = defocusDustSensitivity
         self.enableHairTipTracking = enableHairTipTracking
         self.autoIsolateOnOpen = autoIsolateOnOpen
+        self.smartAutoForeground = smartAutoForeground
         self.tangentFilterEnabled = tangentFilterEnabled
         self.sessionCalibration = sessionCalibration
     }
@@ -414,6 +419,7 @@ public struct RetouchSettings: Codable, Equatable, Sendable {
         self.defocusDustSensitivity = try c.decodeIfPresent(Float.self, forKey: .defocusDustSensitivity) ?? 0.55
         self.enableHairTipTracking = try c.decodeIfPresent(Bool.self, forKey: .enableHairTipTracking) ?? true
         self.autoIsolateOnOpen = try c.decodeIfPresent(Bool.self, forKey: .autoIsolateOnOpen) ?? false
+        self.smartAutoForeground = try c.decodeIfPresent(Bool.self, forKey: .smartAutoForeground) ?? false
         self.tangentFilterEnabled = try c.decodeIfPresent(Bool.self, forKey: .tangentFilterEnabled) ?? true
         self.sessionCalibration = try c.decodeIfPresent(SessionCalibrationWeights.self, forKey: .sessionCalibration)
     }
@@ -914,6 +920,9 @@ public struct EditHistoryRecord: Codable, Equatable, Sendable {
 /// Compact non-destructive per-image edit recipe so `RetouchSession` and `BatchQueueManager`
 /// can save, restore, and replay exact edits without holding extra 16-bit buffers in RAM.
 public struct ImageEditState: Codable, Equatable, Sendable {
+    public static let currentSchemaVersion = 2
+
+    public var schemaVersion: Int
     public var profile: MaterialProfile
     public var mode: ProcessingMode
     public var settings: RetouchSettings
@@ -926,6 +935,7 @@ public struct ImageEditState: Codable, Equatable, Sendable {
     public var sampleDustSensitivityBoost: Float
 
     public init(
+        schemaVersion: Int = ImageEditState.currentSchemaVersion,
         profile: MaterialProfile = .autoMaterial,
         mode: ProcessingMode = .automatic,
         settings: RetouchSettings = MaterialProfile.autoMaterial.defaultSettings,
@@ -937,6 +947,7 @@ public struct ImageEditState: Codable, Equatable, Sendable {
         allowML: Bool = false,
         sampleDustSensitivityBoost: Float = 0.0
     ) {
+        self.schemaVersion = schemaVersion
         self.profile = profile
         self.mode = mode
         self.settings = settings
@@ -951,6 +962,7 @@ public struct ImageEditState: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
         self.profile = try c.decodeIfPresent(MaterialProfile.self, forKey: .profile) ?? .autoMaterial
         self.mode = try c.decodeIfPresent(ProcessingMode.self, forKey: .mode) ?? .automatic
         self.settings = try c.decodeIfPresent(RetouchSettings.self, forKey: .settings) ?? self.profile.defaultSettings

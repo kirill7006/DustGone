@@ -458,7 +458,7 @@ public actor BatchQueueManager {
                     if effectiveSettings.autoIsolateSubject || effectiveSettings.autoIsolateOnOpen {
                         _ = try await session.selectSubjectAuto()
                     }
-                    if effectiveSettings.autoDetectMaterialZones || profile == .autoMaterial {
+                    if effectiveSettings.autoDetectMaterialZones {
                         _ = try await session.autoDetectMaterialZones()
                     }
                 }

@@ -8,11 +8,13 @@
 
 ---
 
-## Key Highlights / Ключевые возможности (`v0.8.0`)
+## Key Highlights / Ключевые возможности (`v1.0.0`)
 
-- **Mask-Free Interactive Canvas & Full-Auto Untouched Batch (`v0.8.0`):**
-  - Photos open **clean with zero automatic masks** on first view so you can jump directly into manual retouching or add/switch zones on demand (`Object` / `FDM` / `Plastic` / `Brushed Metal` / `Glass` / `Protect`) via the inspector or `setZoneKind`.
-  - Dedicated **Full Auto (No Masks) for Untouched Photos** batch mode (`⌘⇧⌥E` / `BatchSheetView`) and headless CLI `--profile autoMaterial` automatically engage internal Vision Subject + Material + LCD Digit protection zones and Hybrid detection strictly for unedited photos while replaying manual edits/zones verbatim for edited frames.
+- **Clean Streamlined Studio UI, Fixed Overlay/Split Controls & Smart Mask-Free Auto Mode (`v1.0.0`):**
+  - **Streamlined Primary Inspector & Toolbar:** Everyday retouching stays focused on Mode, **`Auto (Recommended)`** profile, 3 primary sliders (`Sensitivity`, `Restoration Intensity`, `Brush Size`), Defect Types, and explicit Zone controls; specialized tuning (`DetectorBackend`, `Defocus Dust`, `Halo Refinement`, `Text & Digit Protection`, `ANE Cascade`, `Smart Subject Focus`, `Auto-Isolate on Open`) lives cleanly inside collapsed `Advanced Settings`.
+  - **Strict Overlay Hiding & Pure Before/After Split:** Hiding zone overlays (`Z` or eye button) immediately removes tints even while a zone brush is active; `Split` (`До / После`) renders 100% pure unmasked Before and After pixels and keeps the draggable divider clamped inside the visible viewport across `Fit`–`800%` zoom.
+  - **Layout-Independent RU/EN Shortcuts:** All single-key studio shortcuts (`V`, `J`, `L`, `B`, `E`, `K`, `A`, `P`, `S`, `H`, `M` Mask toggle, `Z` Zone toggle, `N`, `[`, `]`, Hold `\`) match physical ANSI keycodes so they work identically in Russian and English keyboard layouts.
+  - **Smart Silent Foreground Focus (`smartAutoForeground`):** Under **`Auto (Recommended)`** (`autoMaterial`) with zero user zones, `DefectDetector` silently isolates the product and classifies material/LCD zones internally (`session.zones` stays empty, `13.9 s/frame` on 24 MP real macro photos, `ImageEditState` `schemaVersion = 2`).
 - **Shadow-Aware Hair Removal Breakthrough (`HairMaskRefiner` + `RibbonHairInpainter`, `v0.8.0`):**
   - `HairMaskRefiner` expands curvilinear masks along orthogonal gradients to capture **one-sided opposite-polarity drop-shadow skirts** (stopped strictly at `edgeShield`/`textShield` boundaries) and bridges collinear `3–14 px` hair fragments; 4-scale `HairDetector` (`[1.0, 2.0, 3.2, 4.5]`) catches defocused wide strands.
   - `RibbonHairInpainter` selects direct `FrequencySelectiveInpainter` (2D FFT FSR), Criminisi `PatchTexture`, or orthogonal harmonic + sensor-noise synthesis inside a clean ribbon envelope (`+14.79 dB` PSNR `21.49 → 36.28 dB`, SSIM `0.3027 → 0.9765` on `hair_with_shadow`), lifting 11-regime `adaptive` restoration to **`45.39 dB`** (`0.9758` SSIM, **`0.81` dE2000**, **`79.88 dB`** `TrueCleanRingPSNR`, **`0`** outside-mask diffs).
@@ -86,7 +88,7 @@ open build/Release/DustGone.app
 
 > **Local Ad-Hoc Code Signing Note:** `scripts/build_app.sh` signs `build/Release/DustGone.app` locally with an ad-hoc signature (`codesign --force --deep --sign -`) and verifies it with `codesign --verify --deep --strict`. The app is **not** signed with a Developer ID certificate or Apple-notarized for public Gatekeeper distribution.
 
-> **Rollback Branches:** Previous releases preserved on `release/v0.7.0` (`v0.7.0`), `release/v0.6.0` (`v0.6.0`), `release/v0.5.1` (`v0.5.1`), `release/v0.4.0` (`v0.4.0`), and `release/v0.3.0` (`v0.3.0`).
+> **Rollback Branches:** Previous releases preserved on `release/v0.8.0` (`v0.8.0`), `release/v0.7.0` (`v0.7.0`), `release/v0.6.0` (`v0.6.0`), `release/v0.5.1` (`v0.5.1`), `release/v0.4.0` (`v0.4.0`), and `release/v0.3.0` (`v0.3.0`).
 
 ---
 
@@ -101,7 +103,7 @@ open build/Release/DustGone.app
 ### 11 Material Profiles (`MaterialProfile`)
 | Profile (`--profile`) | Target Surface / Поверхность | Key Tuning / Особенности |
 | :--- | :--- | :--- |
-| `autoMaterial` | **Auto Material by Zone** | Automatically routes `FDM`, `Plastic`, and `Glass / Display` zones per region |
+| `autoMaterial` | **Auto (Recommended)** | Smart silent subject + `FDM`/`Plastic`/`Glass`/`LCD` protection with zero visible masks (`smartAutoForeground: true`, `0.56` sens) |
 | `mattePlastic` | Matte / soft-touch plastic | Balanced dust & lint sensitivity (`0.62`), `adaptive` router |
 | `glossyPlastic` | Glossy plastic, acrylic | High specular highlight protection (`0.86`), `featherRadius: 2.0` |
 | `metal` | Anodized / smooth metal | Bevel edge (`0.82`) & specular highlight (`0.82`) protection |
@@ -114,8 +116,9 @@ open build/Release/DustGone.app
 | `custom` | User-tuned parameters | Starts from `mattePlastic` defaults; live-updates on slider/toggle edits |
 
 ### Studio Tools, Triage & Keyboard Shortcuts
-- **Canvas & Zone Tools:** Pan / Inspect (`V`), Auto Mask Brush (`A`), Protect Brush (`P`), SAM 2 Click Select (`S`), Sample Dust (`K`), Mask Brush (`B`), Mask Eraser (`E`), Spot Heal (`J`), Hair Trace (`L`), Brush Radius (`[` / `]`).
+- **Canvas & Zone Tools:** Pan / Inspect (`V`), Spot Heal (`J`), Hair Trace (`L`), Mask Brush (`B`), Mask Eraser (`E`), Sample Dust (`K`), Auto Mask Brush (`A`), Protect Brush (`P`), SAM 2 Click Select (`S`), Brush Radius (`[` / `]`) — physical-key mapped for both EN and RU layouts.
 - **Studio Inspection & Fast Triage:**
+  - **Mask Overlay (`M`) / Zone Overlay (`Z`) / Hold `\` Before Preview:** Instant single-key mask and zone visibility toggles plus pure unmasked Before/After `Split`.
   - **Spot Check (`H`):** Non-destructive high-contrast spot inspection overlay highlighting subtle dust & residual halos without mutating `workingBuffer`.
   - **Sample Dust (`K`):** Click any missed speck to probe CIE `L*` / tangent Z-score / ANE score, boost sensitivity, and promote matching defects.
   - **Fast Triage:** Next / Prev uncertain (`N` / `⇧N`), Approve & advance (`Return` / `Enter`), Reject & advance (`Delete`), Hold `\` for instant Original Before preview, `←` / `→` gallery navigation.

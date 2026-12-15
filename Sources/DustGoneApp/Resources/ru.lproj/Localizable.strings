@@ -84,7 +84,7 @@
 
 /* Material Profiles */
 "profile.label" = "Профиль материала";
-"profile.autoMaterial" = "Авто-материал по зонам";
+"profile.autoMaterial" = "Авто (рекомендуется)";
 "profile.mattePlastic" = "Матовый пластик";
 "profile.glossyPlastic" = "Глянцевый пластик";
 "profile.metal" = "Анодированный металл";
@@ -111,7 +111,7 @@
 "zones.auto_isolate_on_open" = "Автовыделение объекта при открытии";
 "a11y.auto_isolate_on_open.hint" = "Автоматически выделяет объект при открытии снимка, чтобы стол или дерево не обрабатывались.";
 "zones.clear_all" = "Очистить все";
-"zones.empty" = "Без масок (обработка всего кадра). При желании добавьте маски вручную: Автокисть (A), Защита (P), SAM 2 (S), Выделить объект или Авто-зоны.";
+"zones.empty" = "Без масок (автоматический поиск пыли на объекте). Маски нужны только для ручного уточнения: Автокисть (A), Защита (P) или Выделить объект.";
 "zones.coverage_badge" = "%.1f%% кадра";
 "zones.coverage_full" = "Весь кадр (без масок)";
 "zones.type_label" = "Тип маски";
@@ -182,6 +182,7 @@
 "control.ml_ready" = "Модель готова";
 "control.ml_not_installed" = "Не установлена";
 "control.ane_cascade" = "Каскад ANE";
+"control.smart_auto_foreground" = "Умный фокус на объекте (без масок)";
 "control.ane_ready" = "ANE готов";
 "control.ane_fallback" = "Резерв Swift";
 "control.halo_refinement" = "Уточнение гало";
