@@ -1,4 +1,4 @@
-# DustGone Architecture (`v0.7.0`)
+# DustGone Architecture (`v0.8.0`)
 
 ## 1. High-Level Modular Design
 
@@ -34,13 +34,15 @@ DustGone strictly separates core 16-bit image processing (`DustGoneCore`) from i
 │  │                       DustPatchClassifier (Stage 2 ANE Cascade)      │
 │  ├── MaskProcessing/     MaskProcessor (EDT dilation, 1-click hair trace│
 │  │                       along structure-tensor ridges),                │
-│  │                       HaloRefiner (defocus/USM + tangent FDM skirt)  │
+│  │                       HaloRefiner (defocus/USM + tangent FDM skirt), │
+│  │                       HairMaskRefiner (shadow-skirt + fragment bridge)│
 │  ├── Restoration/        RestorationRouter, PoissonBlender (blend +     │
 │  │                       Dirichlet seamlessHeal),                       │
 │  │                       FrequencySelectiveInpainter (vDSP 2D FFT FSR), │
 │  │                       DirectionalLayerInpainter (0°…180°, no-grain), │
 │  │                       DirectionalInpainter (RK2 streamline),         │
 │  │                       HarmonicInpainter (clean-ring biharmonic),     │
+│  │                       RibbonHairInpainter (shadow-aware ribbon fill),│
 │  │                       TeleaInpainter, NavierStokesInpainter,         │
 │  │                       PatchTextureInpainter (Criminisi + Top-3),     │
 │  │                       SensorNoiseModel, LaMaInpainter, MicroInpaint  │
@@ -131,7 +133,23 @@ All zones are stored as compact `RetouchZone` structs (`ZoneTypes.swift`) holdin
 
 ---
 
-## 6. Studio Architecture & Non-Blocking macOS `27.2.1` HIG GUI (`DustGoneApp`)
+## 6. `v0.8.0` Mask-Free Workflow, Shadow-Aware Hair Removal & Hybrid Recall Upgrade
+
+- **Mask-Free Interactive Startup vs. Full-Auto Batch & Headless CLI Separation:**
+  - `MaterialProfile.defaultSettings` and `RetouchSettings.init` set `autoIsolateOnOpen = false`, `autoIsolateSubject = false`, and `autoDetectMaterialZones = false`, so interactive GUI frames always start clean with zero auto-masks.
+  - `RetouchSession.setZoneKind(id:kind:)` supports live zone reclassification (`Object`, `FDM Surface`, `Plastic`, `Brushed Metal`, `Glass / Display`, `Protect`) with undo/redo.
+  - `BatchSheetView` (`batchFullAutoForUntouched`, `⌥⇧⌘E`) and `AppViewModel.startRecipeBatch` classify frames via `hasExplicitUserEdits(for:)`: untouched frames use `AppViewModel.fullAutoSettings` (`autoIsolateSubject = true`, `autoDetectMaterialZones = true`, `useZoneMasking = true`, `.hybrid`), while edited frames replay user zones/masks/overrides verbatim. Headless CLI `--profile autoMaterial` mirrors full-auto zone isolation (overridable via `--no-auto-subject` / `--no-auto-zones`).
+- **`HairMaskRefiner` + `RibbonHairInpainter` + 4-Scale `HairDetector`:**
+  - `HairDetector.extendedScales` (`[1.0, 2.0, 3.2, 4.5]`) activates on high-resolution frames (`>= 1024 px` with `defocusDustSensitivity >= 0.45`, `>= 2048 px`, or high-recall mode), capturing wider defocused lint strands while avoiding small synthetic text/barcode false positives.
+  - `HairMaskRefiner.refineHairMask` expands `.hairOrLint` masks orthogonally across both core width (`0.8 px/step`, up to `2 px`) and one-sided opposite-polarity drop-shadow skirts (`up to 4 px`), stopping strictly at `edgeShield`/`textShield` guards; `bridgeHairFragments` reconnects collinear fragments within `3–14 px` and `<= 28°`.
+  - `RibbonHairInpainter` routes `.hairOrLint` and manual `Hair Trace` (`L`) masks (`<= 220 px` span / `<= 4000 px` or tiled Voronoi `48×48` for mega-strands) through direct `FrequencySelectiveInpainter`, Criminisi `PatchTextureInpainter`, or orthogonal harmonic + sensor-noise ribbon synthesis, leaving pixels outside the refined mask bit-exact.
+- **Tightened `.hybrid` Dust & Hair Recall (`DefectDetector.swift`):**
+  - Tightened `isJointSubThresholdDust` (`aneMaxDust >= 0.36`, `dustPolZ >= 2.5`, `dustPolAmp >= 0.020`, shield guards), `isJointSubThresholdHair`, `jointAneBoost`, ANE-gated `0.5×` coarse soft-dust Pass B rescue, and ANE-corroborated `Sample Dust` (`K`) calibration; `isUltraCleanHairCandidate` enforces `area >= 8` to prevent single-character stroke FPs.
+  - Offline RAM-bounded (`<= 923 MB` RSS) `DustSegANE_v8` fine-tuning (`scripts/train_dustseg_v4.py --freeze-encoder`) was evaluated via the strict Pre-FT vs Post-FT real-macro holdout gate and rejected (`DustR 0.081 vs 0.2762`), keeping the proven `v0.6.0` `ConvNeXt_Small_UNet` (`93.1%` ANE) weights.
+
+---
+
+## 7. Studio Architecture & Non-Blocking macOS `27.2.1` HIG GUI (`DustGoneApp`)
 
 - **2-Column `NavigationSplitView` + Trailing `HSplitView` Inspector (`MainWorkspaceView`, `InspectorView`):**
   - Uses a native trailing `HSplitView` inside the detail column with `⌥⌘I` toggle (`280…380 pt`), drag-and-drop `.onDrop` scoped strictly to `sidebarGallery` and `centerCanvasStage`, `.pickerStyle(.menu)` (`NSPopUpButton` backed) pickers, and one-click **"Calibrate for Series / Подстроить под серию"** workflow controls (`23/24` verified `NSView.hitTest(_:)` controls across both `GUIRunner` and `WindowGroup`).

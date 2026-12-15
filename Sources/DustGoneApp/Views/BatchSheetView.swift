@@ -304,6 +304,12 @@ public struct ExportQueuePanelView: View {
                     }
                 }
 
+                Toggle(L("batch.full_auto_untouched"), isOn: $viewModel.batchFullAutoForUntouched)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+                    .disabled(viewModel.isBatchRunning)
+                    .accessibilityIdentifier("batch.full_auto_untouched_toggle")
+
                 HStack(spacing: 12) {
                     Toggle(L("recipe.convert_srgb"), isOn: convertToSRGBBinding)
                         .toggleStyle(.checkbox)
@@ -519,6 +525,16 @@ public struct ExportQueuePanelView: View {
                         viewModel.cancelBatch()
                     }
                     .accessibilityIdentifier("batch.cancel_button")
+                } else if let summary = viewModel.batchSummary,
+                          let firstOut = summary.items.first(where: { $0.status == .completed && !$0.skipped })?.outputPath {
+                    let outURL = URL(fileURLWithPath: firstOut)
+                    Button {
+                        NSWorkspace.shared.activateFileViewerSelecting([outURL])
+                    } label: {
+                        Label(L("recipe.post_action.reveal_in_finder"), systemImage: "folder")
+                    }
+                    .controlSize(.small)
+                    .accessibilityIdentifier("batch.reveal_output_button")
                 }
 
                 Spacer()

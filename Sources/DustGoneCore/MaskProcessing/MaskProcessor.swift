@@ -403,7 +403,7 @@ public enum MaskProcessor: Sendable {
         paintCapsuleChain(points: points, radius: radius, width: width, height: height, value: false, into: &mask)
     }
 
-    private static func paintCapsuleChain(
+    internal static func paintCapsuleChain(
         points: [MaskPoint],
         radius: Float,
         width: Int,
@@ -837,6 +837,23 @@ public enum MaskProcessor: Sendable {
         var localMask = BitMask(width: w, height: h)
         let halfW = max(0.75, brushWidth * 0.5)
         _ = paintCapsuleChain(points: snapped, radius: halfW, width: w, height: h, value: true, into: &localMask)
+
+        if let rawTight = localMask.boundingRect(), rawTight.area > 0 {
+            var targetMask = [Bool](repeating: false, count: w * h)
+            for y in 0..<h {
+                let row = y * w
+                for x in 0..<w where localMask[x, y] {
+                    targetMask[row + x] = true
+                }
+            }
+            let roi = buffer.extractFloat32ROI(rect: roiRect)
+            let refined = HairMaskRefiner.refineHairMask(
+                roi: roi,
+                targetMask: targetMask,
+                isPeriodicSurface: false
+            )
+            localMask = refined.coreMask
+        }
 
         guard let tight = localMask.boundingRect() else {
             return (.zero, BitMask(width: 0, height: 0))

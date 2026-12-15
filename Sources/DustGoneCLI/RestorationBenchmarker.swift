@@ -234,6 +234,9 @@ enum RestorationBenchmarker {
         if want("near_edge_1px") { cases.append(makeNearEdge1PxCase()) }
         if want("optical_halo_usm") { cases.append(makeOpticalHaloUSMCase()) }
         if want("curved_hair") { cases.append(makeCurvedHairCase()) }
+        if want("hair_with_shadow") { cases.append(makeHairWithShadowCase()) }
+        if want("hair_long_curved_fdm") { cases.append(makeHairLongCurvedFDMCase()) }
+        if want("hair_defocused_wide") { cases.append(makeHairDefocusedWideCase()) }
         if want("real_macro_patches"), let dir = realSamplesDir {
             if let realCase = try makeRealMacroCase(dir: dir) {
                 cases.append(realCase)
@@ -684,6 +687,95 @@ enum RestorationBenchmarker {
             candidates: buildCandidates(from: trueMask, defaultType: .hairOrLint),
             trueMask: trueMask,
             stripCenter: (130, 120)
+        )
+    }
+
+    private static func makeHairWithShadowCase() -> TestCase {
+        let w = 256, h = 256
+        var clean = makeFloatCanvas(width: w, height: h) { x, y in
+            let v = 0.48 + 0.16 * (Float(x) / Float(w)) - 0.06 * (Float(y) / Float(h))
+            return (v * 1.02, v, v * 0.96)
+        }
+        addGaussianNoise(&clean, sigma: 0.0012, seed: 801)
+        var dirty = clean
+        var trueMask = BitMask(width: w, height: h)
+        var coreOnlyMask = BitMask(width: w, height: h)
+        // Soft parallel drop shadow slightly below/right of the bright filament
+        paintCurvedHair(
+            onto: &dirty, mask: &trueMask, w: w, h: h,
+            p0: (56, 134), p1: (128, 92), p2: (198, 140),
+            halfWidth: 1.5, rgb: (0.14, 0.14, 0.15), opacity: 0.42
+        )
+        // Main bright hair filament (candidate mask knows only this core)
+        paintCurvedHair(
+            onto: &dirty, mask: &coreOnlyMask, w: w, h: h,
+            p0: (54, 131), p1: (126, 89), p2: (196, 137),
+            halfWidth: 1.0, rgb: (0.93, 0.92, 0.90), opacity: 0.92
+        )
+        trueMask.union(coreOnlyMask)
+        return TestCase(
+            name: "hair_with_shadow",
+            profile: .mattePlastic,
+            clean: makeBuffer16(width: w, height: h, floatRGB: clean),
+            dirty: makeBuffer16(width: w, height: h, floatRGB: dirty),
+            candidates: buildCandidates(from: coreOnlyMask, defaultType: .hairOrLint),
+            trueMask: trueMask,
+            stripCenter: (126, 94)
+        )
+    }
+
+    private static func makeHairLongCurvedFDMCase() -> TestCase {
+        let w = 256, h = 256
+        let ang: Float = 28.0 * .pi / 180.0
+        let ca = cosf(ang), sa = sinf(ang)
+        var clean = makeFloatCanvas(width: w, height: h) { x, y in
+            let coord = Float(x) * (-sa) + Float(y) * ca
+            let ridge = 0.055 * sinf(coord / 5.8 * 2.0 * .pi)
+            let v = 0.22 + 0.24 * (Float(x) / Float(w)) + ridge
+            return (v * 0.98, v, v * 1.03)
+        }
+        addGaussianNoise(&clean, sigma: 0.0018, seed: 802)
+        var dirty = clean
+        var trueMask = BitMask(width: w, height: h)
+        paintCurvedHair(
+            onto: &dirty, mask: &trueMask, w: w, h: h,
+            p0: (32, 168), p1: (128, 62), p2: (224, 156),
+            halfWidth: 1.0, rgb: (0.90, 0.89, 0.87), opacity: 0.90
+        )
+        return TestCase(
+            name: "hair_long_curved_fdm",
+            profile: .fdmPrint,
+            clean: makeBuffer16(width: w, height: h, floatRGB: clean),
+            dirty: makeBuffer16(width: w, height: h, floatRGB: dirty),
+            candidates: buildCandidates(from: trueMask, defaultType: .hairOrLint),
+            trueMask: trueMask,
+            stripCenter: (128, 108)
+        )
+    }
+
+    private static func makeHairDefocusedWideCase() -> TestCase {
+        let w = 256, h = 256
+        var clean = makeFloatCanvas(width: w, height: h) { x, y in
+            let brush = 0.015 * sinf(Float(y) * 1.1)
+            let v = 0.34 + 0.14 * (Float(x) / Float(w)) + brush
+            return (v * 1.01, v, v * 0.98)
+        }
+        addGaussianNoise(&clean, sigma: 0.0015, seed: 803)
+        var dirty = clean
+        var trueMask = BitMask(width: w, height: h)
+        paintCurvedHair(
+            onto: &dirty, mask: &trueMask, w: w, h: h,
+            p0: (58, 165), p1: (128, 112), p2: (196, 138),
+            halfWidth: 3.4, rgb: (0.86, 0.85, 0.84), opacity: 0.62
+        )
+        return TestCase(
+            name: "hair_defocused_wide",
+            profile: .mattePlastic,
+            clean: makeBuffer16(width: w, height: h, floatRGB: clean),
+            dirty: makeBuffer16(width: w, height: h, floatRGB: dirty),
+            candidates: buildCandidates(from: trueMask, defaultType: .hairOrLint),
+            trueMask: trueMask,
+            stripCenter: (128, 128)
         )
     }
 

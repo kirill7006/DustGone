@@ -454,11 +454,13 @@ public actor BatchQueueManager {
                     settings: settings
                 )
                 let effectiveSettings = settings ?? profile.defaultSettings
-                if effectiveSettings.autoIsolateSubject || effectiveSettings.autoIsolateOnOpen {
-                    _ = try await session.selectSubjectAuto()
-                }
-                if effectiveSettings.autoDetectMaterialZones || profile == .autoMaterial {
-                    _ = try await session.autoDetectMaterialZones()
+                if effectiveSettings.useZoneMasking {
+                    if effectiveSettings.autoIsolateSubject || effectiveSettings.autoIsolateOnOpen {
+                        _ = try await session.selectSubjectAuto()
+                    }
+                    if effectiveSettings.autoDetectMaterialZones || profile == .autoMaterial {
+                        _ = try await session.autoDetectMaterialZones()
+                    }
                 }
                 detection = try await session.detect(includeProtectionMaps: false)
                 if includeUncertainInBatch {

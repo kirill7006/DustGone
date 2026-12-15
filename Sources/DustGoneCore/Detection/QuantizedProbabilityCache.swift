@@ -142,7 +142,7 @@ public struct CachedDetectionCandidate: Sendable {
     public let basePhysConf: Float
     public let allowPhysBoost: Bool
     public let usesClassicalFallback: Bool
-    public let baseConfidence: Float
+    public var baseConfidence: Float
 
     public init(
         baseCandidate: DefectCandidate,

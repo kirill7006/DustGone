@@ -22,12 +22,14 @@ public struct HairDetectionResult: Sendable {
 /// Steger subpixel centerline gating, Bilateral Background Symmetry verification,
 /// and tangent-guided hysteresis linking.
 public enum HairDetector: Sendable {
+    public static let standardScales: [Float] = [1.0, 2.0, 3.2]
+    public static let extendedScales: [Float] = [1.0, 2.0, 3.2, 4.5]
 
     public static func detect(
         luma: [Float],
         width: Int,
         height: Int,
-        scales: [Float] = [1.0, 2.0, 3.2],
+        scales: [Float] = HairDetector.standardScales,
         sensitivity: Float = 0.65,
         localNoiseSigma: [Float]? = nil,
         highRecall: Bool = false

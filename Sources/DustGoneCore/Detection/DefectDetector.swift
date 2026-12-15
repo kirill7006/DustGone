@@ -823,11 +823,14 @@ public enum DefectDetector: Sendable {
 
         try Task.checkCancellation()
         let effectiveHairSens = highRecallMode ? max(0.72, min(1.0, settings.hairSensitivity + 0.12)) : settings.hairSensitivity
+        let hairScales = (max(buffer.width, buffer.height) >= 2048 || highRecallMode || (max(buffer.width, buffer.height) >= 1024 && settings.defocusDustSensitivity >= 0.45))
+            ? HairDetector.extendedScales
+            : HairDetector.standardScales
         let hair = HairDetector.detect(
             luma: analysisLuma,
             width: w,
             height: h,
-            scales: [1.0, 2.0, 3.2],
+            scales: hairScales,
             sensitivity: effectiveHairSens,
             localNoiseSigma: bgNoise,
             highRecall: highRecallMode
@@ -836,7 +839,8 @@ public enum DefectDetector: Sendable {
         try Task.checkCancellation()
 
         // Multi-scale White & Black Top-Hat on destriped luma for bright/dark dust (scoped to free temp buffers)
-        let down2x = highRecallMode ? MorphologyEngine.downsample2xMean(analysisLuma, width: w, height: h) : (data: [Float](), width: 0, height: 0)
+        let enableCoarseRescue = highRecallMode || (aneMaps != nil && settings.defocusDustSensitivity >= 0.40)
+        let down2x = enableCoarseRescue ? MorphologyEngine.downsample2xMean(analysisLuma, width: w, height: h) : (data: [Float](), width: 0, height: 0)
         let (wthMax, bthMax, wth4): ([Float], [Float], [Float]) = {
             let w4 = MorphologyEngine.whiteTopHat(analysisLuma, width: w, height: h, radius: 4, usePyramidForLargeRadii: false)
             let wth10 = MorphologyEngine.whiteTopHat(analysisLuma, width: w, height: h, radius: 10, usePyramidForLargeRadii: false)
@@ -1295,6 +1299,11 @@ public enum DefectDetector: Sendable {
                 //    zero-shield ANE-corroborated specks on clean woven texture); suppress all noisy classical clutter BEFORE CCL.
                 if aneMaps != nil {
                     let aneDef = max(aneBright, max(aneDark, aneHair))
+                    let aneMaxDust = max(aneBright, aneDark)
+                    let dustPolZ = max(settings.dustLightDetection ? zWhite[tIdx] : 0.0,
+                                       settings.dustDarkDetection ? zBlack[tIdx] : 0.0)
+                    let dustPolAmp = max(settings.dustLightDetection ? wthMax[tIdx] : 0.0,
+                                         settings.dustDarkDetection ? bthMax[tIdx] : 0.0)
                     let hystCls = aneHystType[cIdx]
                     let aneActive = (hystCls != 0) && (maps.textShield[tIdx] < 0.65 || aneProt < 0.25)
                     let isUltraCleanCompact = (role != 0 && (role & 4) == 0 && bgNoise[tIdx] < 0.002
@@ -1308,8 +1317,24 @@ public enum DefectDetector: Sendable {
                         && maps.edgeShield[tIdx] < 0.05 && maps.textShield[tIdx] < 0.05 && maps.textureShield[tIdx] < 0.05
                         && zBest >= 4.5 && cBest >= 0.08
                         && aneDef >= 0.16 && aneProt < 0.35)
+                    let isJointSubThresholdDust = (aneMaxDust >= 0.36
+                        && dustPolZ >= 2.5
+                        && dustPolAmp >= 0.020
+                        && maps.edgeShield[tIdx] < 0.18
+                        && maps.edgeBand16[tIdx] < 0.22
+                        && maps.textShield[tIdx] < 0.18
+                        && maps.textureShield[tIdx] < 0.25
+                        && aneProt < 0.22)
+                    let isJointSubThresholdHair = (settings.hairSensitivity > 0.05
+                        && aneHair >= 0.26
+                        && hair.ridgeStrength[tIdx] >= 1.40
+                        && maps.edgeShield[tIdx] < 0.25
+                        && maps.textShield[tIdx] < 0.20
+                        && aneProt < 0.25
+                        && (hair.brightHairMask[tx, ty] || hair.darkHairMask[tx, ty]
+                            || (hair.ridgeStrength[tIdx] >= 1.8 && max(wthMax[tIdx], bthMax[tIdx]) >= 0.012)))
 
-                    if !aneActive && !isUltraCleanCompact && !isUltraCleanHair && !isZeroShieldTexturedDust {
+                    if !aneActive && !isUltraCleanCompact && !isUltraCleanHair && !isZeroShieldTexturedDust && !isJointSubThresholdDust && !isJointSubThresholdHair {
                         if role != 0 {
                             suppressedProtectCount += 1
                         }
@@ -1332,6 +1357,19 @@ public enum DefectDetector: Sendable {
                             zBest = max(zBest, 3.8 + 4.5 * aneDark)
                             cBest = max(cBest, max(0.040, bthMax[tIdx]))
                         }
+                    } else if isJointSubThresholdHair {
+                        role |= 4
+                        let wantBright = wthMax[tIdx] >= bthMax[tIdx]
+                        if (wantBright && settings.dustLightDetection) || (!wantBright && settings.dustDarkDetection) {
+                            role |= (wantBright ? 1 : 2)
+                        }
+                        zBest = max(zBest, max(hair.ridgeStrength[tIdx], 2.8 + 3.0 * aneHair))
+                        cBest = max(cBest, max(0.022, max(wthMax[tIdx], bthMax[tIdx])))
+                    } else if isJointSubThresholdDust {
+                        let pickBright = settings.dustLightDetection && (!settings.dustDarkDetection || aneBright >= aneDark)
+                        role |= (pickBright ? 1 : 2)
+                        zBest = max(zBest, max(dustPolZ, 2.8 + 3.0 * aneMaxDust))
+                        cBest = max(cBest, max(0.025, dustPolAmp))
                     }
                 }
 
@@ -1542,10 +1580,10 @@ public enum DefectDetector: Sendable {
         }
         }
 
-        // Pass B (High-Recall mode only): 2x-downsampled coarse smoothed-luma (sigma = 1.1 @ 2x, r = 6, 12)
-        // rescuing >= 24 px dust on 2D knurled weave / defocused optical blur at 4x speed/memory
+        // Pass B (High-Recall mode OR conservative 0.5x soft-dust rescue in .hybrid):
+        // 2x-downsampled coarse smoothed-luma (sigma = 1.1 @ 2x, r = 6, 12) rescuing >= 24 px soft dust
         // without smearing Pass A sharp specks (enforced via a 4 px moat around all Pass A pixels).
-        if highRecallMode, down2x.width >= 8, down2x.height >= 8 {
+        if enableCoarseRescue, down2x.width >= 8, down2x.height >= 8 {
             try Task.checkCancellation()
             let dw = down2x.width
             let dh = down2x.height
@@ -1602,14 +1640,30 @@ public enum DefectDetector: Sendable {
                     guard effectiveZone[tIdx] != 0, !specOut.digitProtectMask[tx, ty] else { continue }
                     let edgePen = maps.edgeShield[tIdx] * settings.edgeProtectionStrength
                     let textPen = maps.textShield[tIdx] * textProtScale
-                    guard edgePen < 0.50 && textPen < 0.55 else { continue }
+                    if highRecallMode {
+                        guard edgePen < 0.50 && textPen < 0.55 else { continue }
+                    } else {
+                        guard maps.edgeShield[tIdx] < 0.18
+                            && maps.edgeBand16[tIdx] < 0.20
+                            && maps.textShield[tIdx] < 0.18
+                            && maps.textureShield[tIdx] < 0.18 else { continue }
+                        if let aMaps = aneMaps, aMaps.protect[tIdx] >= 0.22 { continue }
+                    }
 
                     let dx2 = min(tx >> 1, dw - 1)
                     let dIdx = dRow + dx2
+                    let aneB = aneMaps?.brightDust[tIdx] ?? 0.0
+                    let aneD = aneMaps?.darkDust[tIdx] ?? 0.0
+                    let brightCoarseGate = highRecallMode || aneB >= 0.24
+                    let darkCoarseGate = highRecallMode || aneD >= 0.24
+
                     var roleC: UInt8 = 0
                     var zC: Float = 0
                     var aC: Float = 0
-                    if zWC[dIdx] >= 2.55 && wthCoarse[dIdx] >= 0.014
+                    if settings.dustLightDetection
+                        && brightCoarseGate
+                        && zWC[dIdx] >= 2.55
+                        && wthCoarse[dIdx] >= 0.014
                         && passesSymmetricBaselineCheck(
                             luma: coarseLuma, width: dw, height: dh,
                             x: dx2, y: dy2, isBright: true,
@@ -1621,7 +1675,10 @@ public enum DefectDetector: Sendable {
                         roleC = 1
                         zC = zWC[dIdx]
                         aC = wthCoarse[dIdx]
-                    } else if zBC[dIdx] >= 2.55 && bthCoarse[dIdx] >= 0.014
+                    } else if settings.dustDarkDetection
+                        && darkCoarseGate
+                        && zBC[dIdx] >= 2.55
+                        && bthCoarse[dIdx] >= 0.014
                         && passesSymmetricBaselineCheck(
                             luma: coarseLuma, width: dw, height: dh,
                             x: dx2, y: dy2, isBright: false,
@@ -1667,7 +1724,13 @@ public enum DefectDetector: Sendable {
                         guard effectiveZone[tIdx] != 0, !specOut.digitProtectMask[tx, ty] else { continue }
                         let edgePen = maps.edgeShield[tIdx] * settings.edgeProtectionStrength
                         let textPen = maps.textShield[tIdx] * textProtScale
-                        guard edgePen < 0.48 && textPen < 0.52 else { continue }
+                        if highRecallMode {
+                            guard edgePen < 0.48 && textPen < 0.52 else { continue }
+                        } else {
+                            guard maps.edgeShield[tIdx] < 0.20
+                                && maps.textShield[tIdx] < 0.20
+                                && maps.textureShield[tIdx] < 0.25 else { continue }
+                        }
                         let dIdx = min(ty >> 1, dh - 1) * dw + min(tx >> 1, dw - 1)
                         if sRole == 1 && zWC[dIdx] >= 2.10 && wthCoarse[dIdx] >= 0.011 {
                             coarseRole[nCore] = 1
@@ -3027,7 +3090,10 @@ public enum DefectDetector: Sendable {
                 let tangentBoost: Float = (item.compactTangentVotes > 0 && meanTangentZ >= 4.8 && e.meanRawContrast >= 0.05)
                     ? min(0.14, (meanTangentZ - 4.8) * 0.05)
                     : 0.0
-                let basePhysConf = min(max(e.stage1Confidence + chromaBoost + tangentBoost, 0.0), 0.99)
+                let jointAneBoost: Float = (aneDefMax >= 0.28 && aneProtMean < 0.30 && meanEdge < 0.22 && meanText < 0.20)
+                    ? min(0.22, (aneDefMax - 0.20) * 0.65)
+                    : 0.0
+                let basePhysConf = min(max(e.stage1Confidence + chromaBoost + tangentBoost + jointAneBoost, 0.0), 0.99)
 
                 var finalType = e.defectType
                 var finalRecAlgo = e.recommendedAlgorithm
@@ -3156,6 +3222,7 @@ public enum DefectDetector: Sendable {
 
                 let crossTexFrac2 = item.sumCrossTexture / fArea
                 let isUltraCleanHairCandidate = (e.defectType == .hairOrLint)
+                    && (e.area >= 8)
                     && (meanBgNoise < 0.002)
                     && (meanEdge < 0.20 && meanText < 0.12)
                     && (e.meanZ >= 5.5 && e.meanRawContrast >= 0.14)
@@ -3171,7 +3238,27 @@ public enum DefectDetector: Sendable {
                     && (aneDefMax >= 0.36 && aneProtMean < 0.35)
                     && e.passesClassicalGuards
 
-                let passesPath2 = isUltraCleanCompactSpeck || isZeroShieldTexturedSpeck || isUltraCleanHairCandidate
+                let isJointANEPhysicsSpeck = (e.defectType != .hairOrLint)
+                    && (e.area >= minPinpointArea && e.area <= 240)
+                    && (e.aspectRatio < 2.2)
+                    && (meanEdge < 0.18 && meanEdgeBand16 < 0.25 && meanText < 0.18 && e.meanTexture < 0.25)
+                    && (aneDefMax >= 0.28 && aneProtMean < 0.25)
+                    && (e.meanZ >= 2.6 && e.meanRawContrast >= 0.022)
+                    && (meanBilateralSym >= 0.42 && e.passesClassicalGuards)
+
+                let isJointANEPhysicsHair = (e.defectType == .hairOrLint)
+                    && (e.area >= 8 && e.area <= 1800)
+                    && (e.aspectRatio >= 2.4)
+                    && (meanEdge < 0.22 && meanText < 0.18 && aneProtMean < 0.28)
+                    && (aneDefMax >= 0.28 && e.meanZ >= 2.0 && e.meanRawContrast >= 0.015)
+                    && (e.meanTexture < 0.25 || (crossTexFrac2 >= 0.22 && e.texAlignDot < 0.88))
+                    && e.passesClassicalGuards
+
+                let passesPath2 = isUltraCleanCompactSpeck
+                    || isZeroShieldTexturedSpeck
+                    || isUltraCleanHairCandidate
+                    || isJointANEPhysicsSpeck
+                    || isJointANEPhysicsHair
                 guard passesPath1Guards || passesPath2 else { continue }
 
                 let semClass = DustPatchClassifier.semanticClass(from: finalType)
@@ -3692,15 +3779,50 @@ public enum DefectDetector: Sendable {
         return max(1, count)
     }
 
-    private static func refineCachedCandidates(
+    private static func bridgeCachedHairFragments(
         _ pool: [CachedDetectionCandidate],
+        imageWidth: Int,
+        imageHeight: Int,
+        tileMaps: ProtectionMapSet?
+    ) -> [CachedDetectionCandidate] {
+        guard pool.count >= 2 else { return pool }
+        let hasFullMaps = tileMaps != nil && tileMaps!.width == imageWidth && tileMaps!.height == imageHeight
+        let bridged = HairMaskRefiner.bridgeHairFragments(
+            pool.map { $0.baseCandidate },
+            maxGapPx: 14.0,
+            maxAngleDiffDeg: 28.0,
+            imageWidth: imageWidth,
+            imageHeight: imageHeight,
+            edgeShield: hasFullMaps ? tileMaps?.edgeShield : nil,
+            textShield: hasFullMaps ? tileMaps?.textShield : nil
+        )
+        let byId = Dictionary(uniqueKeysWithValues: pool.map { ($0.baseCandidate.id, $0) })
+        var out: [CachedDetectionCandidate] = []
+        out.reserveCapacity(bridged.count)
+        for cand in bridged {
+            guard var item = byId[cand.id] else { continue }
+            item.baseCandidate = cand
+            item.baseConfidence = max(item.baseConfidence, cand.confidence)
+            out.append(item)
+        }
+        return out
+    }
+
+    private static func refineCachedCandidates(
+        _ inputPool: [CachedDetectionCandidate],
         activeCandidatesForMask: [DefectCandidate],
         buffer: ImageBuffer16,
         tileMaps: ProtectionMapSet?,
         settings: RetouchSettings,
         zones: [RetouchZone]
     ) throws -> [CachedDetectionCandidate] {
-        guard !pool.isEmpty else { return [] }
+        guard !inputPool.isEmpty else { return [] }
+        let pool = bridgeCachedHairFragments(
+            inputPool,
+            imageWidth: buffer.width,
+            imageHeight: buffer.height,
+            tileMaps: tileMaps
+        )
         let refinedCands = try refineCandidatesWithHaloRefiner(
             pool.map(\.baseCandidate),
             activeMaskOverride: activeCandidatesForMask,
@@ -3800,21 +3922,39 @@ public enum DefectDetector: Sendable {
                 localText = tSlice
             }
 
-            let res = HaloRefiner.refineCandidateMask(
-                roi: roi,
-                targetMask: targetMask,
-                otherDefectsMask: otherMask,
-                edgeShield: localEdge,
-                textShield: localText,
-                haloRefinementStrength: settings.haloRefinementStrength,
-                featherRadius: 0.0,
-                settings: settings
-            )
+            let refinedBitMask: BitMask
+            let addedPixels: Int
+            if candidate.type == .hairOrLint {
+                let hairRes = HairMaskRefiner.refineHairMask(
+                    roi: roi,
+                    targetMask: targetMask,
+                    otherDefectsMask: otherMask,
+                    edgeShield: localEdge,
+                    textShield: localText,
+                    isPeriodicSurface: settings.preservePeriodicRidges,
+                    settings: settings
+                )
+                refinedBitMask = hairRes.coreMask
+                addedPixels = hairRes.addedWidthPixels + hairRes.addedShadowPixels
+            } else {
+                let res = HaloRefiner.refineCandidateMask(
+                    roi: roi,
+                    targetMask: targetMask,
+                    otherDefectsMask: otherMask,
+                    edgeShield: localEdge,
+                    textShield: localText,
+                    haloRefinementStrength: settings.haloRefinementStrength,
+                    featherRadius: 0.0,
+                    settings: settings
+                )
+                refinedBitMask = res.coreMask
+                addedPixels = res.addedHaloPixelCount
+            }
 
-            if res.addedHaloPixelCount > 0, let tight = res.coreMask.boundingRect() {
+            if addedPixels > 0, let tight = refinedBitMask.boundingRect() {
                 var cropped = BitMask(width: tight.width, height: tight.height)
                 for y in 0..<tight.height {
-                    for x in 0..<tight.width where res.coreMask[tight.x + x, tight.y + y] {
+                    for x in 0..<tight.width where refinedBitMask[tight.x + x, tight.y + y] {
                         cropped.set(x, y, true)
                     }
                 }
@@ -3956,9 +4096,10 @@ public enum DefectDetector: Sendable {
         }
 
         let polarity: DefectType = signedPeakRes >= 0 ? .brightDust : .darkDust
-        // Compute gentle calibrated sensitivity boost based on how faint the missed speck is
+        // Compute gentle calibrated sensitivity boost based on how faint the missed speck is + ANE agreement
         let zDeficit = max(0.0, 4.8 - peakZ)
-        let boost = min(0.28, max(0.06, 0.06 + 0.045 * zDeficit + (peakAbsRes < 0.04 ? 0.04 : 0.0)))
+        let aneBonus: Float = (localAne >= 0.16 && localAne < 0.55 && peakZ >= 1.8) ? 0.05 : 0.0
+        let boost = min(0.32, max(0.06, 0.06 + 0.045 * zDeficit + (peakAbsRes < 0.04 ? 0.04 : 0.0) + aneBonus))
 
         return SampleDustCalibrationResult(
             point: point,

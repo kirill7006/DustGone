@@ -1,6 +1,6 @@
 # DustGone Project State & Readiness Assessment
 
-**Version:** `0.7.0` | **Platform:** macOS 15.0+ (Apple Silicon `arm64`) | **Build:** Swift 6 Release (`230 MB` `.app` bundle)
+**Version:** `0.8.0` | **Platform:** macOS 15.0+ (Apple Silicon `arm64`) | **Build:** Swift 6 Release (`230 MB` `.app` bundle)
 
 ---
 
@@ -17,9 +17,11 @@
 | **macOS 27.2.1 Non-Blocking `HSplitView` Inspector & Canvas** | `idleUpdateNSViewCount == 0`, strict `NSThemeFrame.hitTest` & real `NSEvent` clicks inside `WindowGroup` | **PASS** | `--gui-functional-test`: `passed=true` (`23/24` hitTested, `0` errors); `--verify-windowgroup-inspector`: `passed=true` (`23` hitTested, `0` errors) |
 | **GUI Screenshots & Localization** | Crisp Retina screenshots in Light EN, Dark EN, Light RU, Dark RU, Split, and 200% Zoom using public CC0 imagery | **PASS** | 6 freshly captured PNGs in `docs/screenshots/` (`ANE 93.1%`, `Calibrate for Series / Подстроить под серию` visible, `plutil -lint` OK) |
 | **Zero Clean-Neighbor Collateral & Restoration (`v0.7.0`)** | `FrequencySelectiveInpainter` (2D FFT FSR), `PoissonBlender.seamlessHeal`, single-pass `HaloRefiner`, zero outer-feather bloat | **PASS** | `bench-restore` (`adaptive`): **`46.21 dB`** (`+0.60 dB` vs `v0.6.0`), Collateral **`7.1×` lower** (`1.763 → 0.248`), `TrueCleanCollat=0.027`, `TrueCleanRingPSNR=70.85 dB`, `OutDiff=0` |
-| **Resolution Scaling & Idle Footprint (`12–60 MP`)** | Bounded Peak RAM `<= 3.5 GB`, idle physical footprint `< 150 MB`, ICC & 16-bit preserved, `0` outside diffs | **PASS** | `24 MP` RSS **`1,740.1 MB`** (`2.11 GiB` peak footprint); `60 MP` RSS **`2,080.8 MB`** (`2.33 GiB` peak footprint); `outDiffs=0` |
-| **Memory Leak Checks (`Release dustgone`)** | `0` leaks with `/usr/bin/leaks --atExit` on Release CLI | **PASS** | `/usr/bin/leaks --atExit`: **`0 leaks for 0 total leaked bytes`** (`133,647` nodes, `1.2G` phys / `2.1G` peak) |
-| **Full Unit & Integration Test Suite** | `swift test -j 2 --parallel --num-workers 2` clean pass | **PASS** | **`60/60`** tests pass across 10 suites (`0` failures) |
+| **Mask-Free Canvas & Full-Auto Batch Separation (`v0.8.0`)** | Zero auto-masks on interactive GUI open (`autoIsolateOnOpen = false`); inspector `ZoneKind` switching + undo/redo; seamless Full-Auto Batch for untouched frames & CLI `autoMaterial` | **PASS** | `V080HairAndWorkflowTests` (`testAllProfilesDefaultToMaskFreeInteractiveStartup`, `setZoneKind` Undo/Redo, 16-bit full-auto batch) |
+| **Shadow-Aware Hair Removal (`v0.8.0`)** | Capture parallel opposite-polarity drop-shadow skirt & bridge collinear fragments (`HairMaskRefiner`) + ribbon synthesis (`RibbonHairInpainter`) across 11 regimes | **PASS** | `bench-restore` (`adaptive`, `0.8.0`): **`45.39 dB`** (vs `43.96`), SSIM **`0.9758`** (vs `0.9148`), `hair_with_shadow` **`21.49 → 36.28 dB`** (`SSIM 0.3027 → 0.9765`), `OutDiff=0` |
+| **Resolution Scaling & Idle Footprint (`12–60 MP`)** | Bounded Peak RAM `<= 3.5 GB`, idle physical footprint `< 150 MB`, ICC & 16-bit preserved, `0` outside diffs | **PASS** | Release `0.8.0` CLI: `24 MP` **`2.00 GiB` RSS (`2.11 GiB` peak footprint)**; `60 MP` **`2.22 GiB` RSS (`2.39 GiB` peak footprint)**; `bits=16`, `outDiffs=0` |
+| **Memory Leak Checks (`Release dustgone`)** | `0` leaks with `/usr/bin/leaks --atExit` on Release CLI | **PASS** | `/usr/bin/leaks --atExit` (12 MP): **`0 leaks for 0 total leaked bytes`** (`139,204` nodes, `1.0G` phys / `1.7G` peak) |
+| **Full Unit & Integration Test Suite** | `swift test -j 2 --parallel --num-workers 2` clean pass | **PASS** | **`66/66`** tests pass across 11 suites (`0` failures) |
 
 ---
 
@@ -35,7 +37,7 @@
 ## 3. Honest Limitations & Known Trade-Offs
 
 1. **Unseen Real Macro Holdout Trade-Offs (24 MP FDM + Beveled Plastic):**
-   - Upgrading to `ConvNeXt_Small_UNet` + diagonal Zhang-Suen tolerance + macro-bevel invariants improved real-macro dust recall **`5.8×`** (`0.0476 → 0.2762`) and hair recall (`0.0 → 0.1304`) while cutting forbidden-geometry FPs (`11,933 → 9,589 px`). Remaining hairline segments near sharp bevel contrast transitions or dense chamfer fillets can still require a single click with the updated bidirectional `Hair Trace` (`L`) or exclusion via `Protect Brush` (`P`).
+   - Upgrading to `ConvNeXt_Small_UNet` + diagonal Zhang-Suen tolerance + macro-bevel invariants + strict internal `autoMaterial` zone isolation on full-auto frames lifts real-macro dust recall (`0.2762`), cuts forbidden structural FPs by **`65%`** (`9,589 → 3,353 px`), and maintains clean LCD/edge safety. Tightly gated `DustSegANE_v8` fine-tuning (`<= 923 MB` RSS) scored lower on real macro holdout (`DustR=0.081` vs `0.2762`, `HairR=0.000` vs `0.0870`), so the adopt-only-if-better gate retained the proven `v0.6.0` ANE weights (`637/684` ops = `93.1%` ANE). Remaining very faint hairline segments in high-glare bevels can be healed in one click via the upgraded `Hair Trace` (`L`, now shadow-skirt aware).
 2. **Macro Anomaly Filtering vs Dust Focus on Industrial Datasets:**
    - Because `v0.6.0` applies a diagonal-span macro-bevel invariant (`area >= 550 && area / hypot(w, h) >= 6.8`) to protect molded seams and wall rims on product photos, large structural anomalies (`> 550 px` cracked capsules or missing hardware parts in `VisA`/`MVTec`) are intentionally filtered, reducing pixel F1 on industrial anomaly benchmarks while protecting real studio casings.
 3. **No Built-in Camera RAW Demosaicing:** DustGone operates exclusively on rendered 16-bit/8-bit raster files (`TIFF`, `PNG`, `JPEG`) rather than raw camera sensor formats (`.CR3`/`.NEF`/`.ARW`/`.IIQ`).

@@ -262,7 +262,7 @@ struct DustGoneCLI {
             return
         }
         if subcommand == "--version" || subcommand == "-v" {
-            print("dustgone 0.7.0")
+            print("dustgone 0.8.0")
             return
         }
 
@@ -466,6 +466,10 @@ struct DustGoneCLI {
         let maskOutPath = parsed.option("mask-out")
         let dryRun = parsed.hasFlag("dry-run")
         var settings = profile.defaultSettings
+        if profile == .autoMaterial {
+            settings.autoIsolateSubject = true
+            settings.autoDetectMaterialZones = true
+        }
         applyV020SettingsFlags(parsed, to: &settings)
 
         let url = URL(fileURLWithPath: inputPath)
@@ -534,6 +538,10 @@ struct DustGoneCLI {
         let dryRun = parsed.hasFlag("dry-run")
         let jsonOut = parsed.hasFlag("json")
         var settings = profile.defaultSettings
+        if profile == .autoMaterial {
+            settings.autoIsolateSubject = true
+            settings.autoDetectMaterialZones = true
+        }
         applyV020SettingsFlags(parsed, to: &settings)
 
         let inputURL = URL(fileURLWithPath: inputPath)
@@ -626,6 +634,10 @@ struct DustGoneCLI {
         let maskOutPath = parsed.option("mask-out")
         let exportFormat = requestedFormat ?? inferImageFormat(for: outURL)
         var settings = profile.defaultSettings
+        if profile == .autoMaterial {
+            settings.autoIsolateSubject = true
+            settings.autoDetectMaterialZones = true
+        }
         applyV020SettingsFlags(parsed, to: &settings)
 
         let session = try await RetouchSession.load(url: inputURL, profile: profile, mode: mode, settings: settings)
@@ -733,6 +745,10 @@ struct DustGoneCLI {
         let collisionPolicy = parseCollisionPolicy(parsed.option("collision")) ?? .appendNumericSuffix
         let includeUncertain = parsed.hasFlag("include-uncertain")
         var settings = profile.defaultSettings
+        if profile == .autoMaterial {
+            settings.autoIsolateSubject = true
+            settings.autoDetectMaterialZones = true
+        }
         applyV020SettingsFlags(parsed, to: &settings)
 
         let outDir: URL

@@ -8,7 +8,14 @@
 
 ---
 
-## Key Highlights / Ключевые возможности (`v0.7.0`)
+## Key Highlights / Ключевые возможности (`v0.8.0`)
+
+- **Mask-Free Interactive Canvas & Full-Auto Untouched Batch (`v0.8.0`):**
+  - Photos open **clean with zero automatic masks** on first view so you can jump directly into manual retouching or add/switch zones on demand (`Object` / `FDM` / `Plastic` / `Brushed Metal` / `Glass` / `Protect`) via the inspector or `setZoneKind`.
+  - Dedicated **Full Auto (No Masks) for Untouched Photos** batch mode (`⌘⇧⌥E` / `BatchSheetView`) and headless CLI `--profile autoMaterial` automatically engage internal Vision Subject + Material + LCD Digit protection zones and Hybrid detection strictly for unedited photos while replaying manual edits/zones verbatim for edited frames.
+- **Shadow-Aware Hair Removal Breakthrough (`HairMaskRefiner` + `RibbonHairInpainter`, `v0.8.0`):**
+  - `HairMaskRefiner` expands curvilinear masks along orthogonal gradients to capture **one-sided opposite-polarity drop-shadow skirts** (stopped strictly at `edgeShield`/`textShield` boundaries) and bridges collinear `3–14 px` hair fragments; 4-scale `HairDetector` (`[1.0, 2.0, 3.2, 4.5]`) catches defocused wide strands.
+  - `RibbonHairInpainter` selects direct `FrequencySelectiveInpainter` (2D FFT FSR), Criminisi `PatchTexture`, or orthogonal harmonic + sensor-noise synthesis inside a clean ribbon envelope (`+14.79 dB` PSNR `21.49 → 36.28 dB`, SSIM `0.3027 → 0.9765` on `hair_with_shadow`), lifting 11-regime `adaptive` restoration to **`45.39 dB`** (`0.9758` SSIM, **`0.81` dE2000**, **`79.88 dB`** `TrueCleanRingPSNR`, **`0`** outside-mask diffs).
 
 - **16-bit End-to-End Precision (48-bpp RGB / 64-bpp RGBA):** Lossless decoding and export via `ImageIO` / `CoreGraphics` for 16-bit TIFF (`Uncompressed`, `LZW`, `PackBits`), 16-bit PNG, and 8-bit TIFF/PNG/JPEG without intermediate `uint8` rounding.
 - **100% Bit-Exact Background Invariance & Zero Clean-Neighbor Collateral (`v0.7.0`):**
@@ -79,7 +86,7 @@ open build/Release/DustGone.app
 
 > **Local Ad-Hoc Code Signing Note:** `scripts/build_app.sh` signs `build/Release/DustGone.app` locally with an ad-hoc signature (`codesign --force --deep --sign -`) and verifies it with `codesign --verify --deep --strict`. The app is **not** signed with a Developer ID certificate or Apple-notarized for public Gatekeeper distribution.
 
-> **Rollback Branches:** Previous releases preserved on `release/v0.6.0` (`v0.6.0`), `release/v0.5.1` (`v0.5.1`), `release/v0.4.0` (`v0.4.0`), and `release/v0.3.0` (`v0.3.0`).
+> **Rollback Branches:** Previous releases preserved on `release/v0.7.0` (`v0.7.0`), `release/v0.6.0` (`v0.6.0`), `release/v0.5.1` (`v0.5.1`), `release/v0.4.0` (`v0.4.0`), and `release/v0.3.0` (`v0.3.0`).
 
 ---
 
@@ -145,7 +152,7 @@ dustgone batch ./01_To_Clean --out-dir ./02_Cleaned --profile autoMaterial --for
 # List all 11 profiles & tuned settings
 dustgone profiles --json
 
-# Run pure 8-regime restoration accuracy & clean-neighbor benchmark (`v0.7.0`)
+# Run pure 11-regime restoration accuracy & clean-neighbor benchmark (`v0.8.0`)
 dustgone bench-restore --out restore_report.json --strips-dir ./qa_strips
 
 # Check live MLComputePlan ANE dispatch & optional model status

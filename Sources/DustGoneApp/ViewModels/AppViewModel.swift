@@ -436,6 +436,7 @@ public final class AppViewModel {
     public var batchOutputFolder: URL?
     public var batchFormatOption: BatchExportFormatOption = .tiffLZW16
     public var batchIncludeUncertain: Bool = false
+    public var batchFullAutoForUntouched: Bool = true
     public var isBatchRunning: Bool = false
     public var batchCompletedCount: Int = 0
     public var batchTotalCount: Int = 0
@@ -1825,6 +1826,22 @@ public final class AppViewModel {
         }
     }
 
+    public func setZoneKind(id: UUID, kind: ZoneKind) {
+        guard let session else { return }
+        let gen = sessionGeneration
+        Task { [weak self] in
+            guard let self else { return }
+            await session.setZoneKind(id: id, kind: kind)
+            if await session.hasProbabilityCache {
+                _ = await session.rethresholdFromCache(settings: self.settings)
+                let opts = self.currentRestorationOptions()
+                _ = try? await session.restore(options: opts)
+            }
+            await self.refreshSessionOutputs(session: session, generation: gen)
+            await self.saveCurrentEditState()
+        }
+    }
+
     public func deleteZone(id: UUID) {
         guard let session else { return }
         let gen = sessionGeneration
@@ -2435,6 +2452,28 @@ public final class AppViewModel {
         }
     }
 
+    public func openFullAutoBatchExport() {
+        batchFullAutoForUntouched = true
+        syncBatchItemsWithGallery()
+        isExportQueuePresented = true
+    }
+
+    private func hasExplicitUserEdits(_ state: ImageEditState?) -> Bool {
+        guard let state else { return false }
+        if !state.zones.isEmpty || !state.candidateOverrides.isEmpty || !state.manualActions.isEmpty { return true }
+        if state.profile != .autoMaterial || state.mode != .automatic { return true }
+        if abs(state.restorationIntensity - 1.0) > 0.01 || state.maskExpansion != 0 { return true }
+        if abs(state.sampleDustSensitivityBoost) > 0.001 || state.allowML { return true }
+        let base = MaterialProfile.autoMaterial.defaultSettings
+        if abs(state.settings.sensitivity - base.sensitivity) > 0.01 ||
+           abs(state.settings.hairSensitivity - base.hairSensitivity) > 0.01 ||
+           state.settings.dustLightDetection != base.dustLightDetection ||
+           state.settings.dustDarkDetection != base.dustDarkDetection {
+            return true
+        }
+        return false
+    }
+
     public func startRecipeBatch(scope: ExportQueueScope) {
         guard !isBatchRunning else { return }
         syncBatchItemsWithGallery()
@@ -2454,10 +2493,17 @@ public final class AppViewModel {
         guard !chosenUIItems.isEmpty else { return }
 
         let recipeSnapshot = activeExportRecipe
-        let currentProfile = profile
-        let currentMode = mode
-        let currentSettings = settings
-        let currentOptions = currentRestorationOptions()
+        let useFullAutoForUntouched = batchFullAutoForUntouched
+        let currentProfile = useFullAutoForUntouched ? MaterialProfile.autoMaterial : profile
+        let currentMode = useFullAutoForUntouched ? ProcessingMode.automatic : mode
+        var fullAutoSettings = MaterialProfile.autoMaterial.defaultSettings
+        fullAutoSettings.autoIsolateOnOpen = false
+        fullAutoSettings.autoIsolateSubject = true
+        fullAutoSettings.autoDetectMaterialZones = true
+        fullAutoSettings.useZoneMasking = true
+        fullAutoSettings.detectorBackend = .hybrid
+        let currentSettings = useFullAutoForUntouched ? fullAutoSettings : settings
+        let currentOptions = useFullAutoForUntouched ? RestorationOptions(allowML: allowML) : currentRestorationOptions()
         let includeUncertain = batchIncludeUncertain
         let manager = batchManager
 
@@ -2492,7 +2538,8 @@ public final class AppViewModel {
             var specIDToUIID: [UUID: UUID] = [:]
 
             for (index, ui) in chosenUIItems.enumerated() {
-                let state = self.editState(for: ui.inputURL)
+                let rawState = self.editState(for: ui.inputURL)
+                let state = (!useFullAutoForUntouched || self.hasExplicitUserEdits(rawState)) ? rawState : nil
                 let itemProfile = state?.profile ?? currentProfile
                 do {
                     let res = try recipeSnapshot.resolveOutputURL(

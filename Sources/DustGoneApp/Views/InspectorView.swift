@@ -386,21 +386,44 @@ public struct InspectorView: View {
                 .accessibilityIdentifier("inspector.zone_delete_\(zone.id.uuidString)")
             }
 
-            if zone.kind != .protect {
-                Picker("", selection: Binding<MaterialProfile?>(
-                    get: { zone.materialOverride },
-                    set: { viewModel.updateZoneMaterial(id: zone.id, material: $0) }
+            HStack(spacing: 6) {
+                Picker("", selection: Binding<ZoneKind>(
+                    get: { zone.kind },
+                    set: { viewModel.setZoneKind(id: zone.id, kind: $0) }
                 )) {
-                    Text(L("zones.material_inherit")).tag(MaterialProfile?.none)
-                    ForEach(MaterialProfile.allCases.filter { $0 != .custom }, id: \.self) { prof in
-                        Text(localizedProfileName(prof)).tag(MaterialProfile?.some(prof))
+                    Text(localizedZoneKindName(.autoBrush)).tag(ZoneKind.autoBrush)
+                    Text(localizedZoneKindName(.protect)).tag(ZoneKind.protect)
+                    Text(localizedZoneKindName(.materialFDM)).tag(ZoneKind.materialFDM)
+                    Text(localizedZoneKindName(.materialPlastic)).tag(ZoneKind.materialPlastic)
+                    Text(localizedZoneKindName(.materialGlass)).tag(ZoneKind.materialGlass)
+                    if zone.kind == .subjectAuto {
+                        Text(localizedZoneKindName(.subjectAuto)).tag(ZoneKind.subjectAuto)
+                    } else if zone.kind == .manualZone {
+                        Text(localizedZoneKindName(.manualZone)).tag(ZoneKind.manualZone)
                     }
                 }
                 .pickerStyle(.menu)
                 .labelsHidden()
                 .controlSize(.mini)
-                .accessibilityLabel("\(zone.name) \(L("profile.label"))")
-                .accessibilityIdentifier("inspector.zone_material_\(zone.id.uuidString)")
+                .accessibilityLabel("\(zone.name) \(L("zones.type_label"))")
+                .accessibilityIdentifier("inspector.zone_kind_\(zone.id.uuidString)")
+
+                if zone.kind != .protect {
+                    Picker("", selection: Binding<MaterialProfile?>(
+                        get: { zone.materialOverride },
+                        set: { viewModel.updateZoneMaterial(id: zone.id, material: $0) }
+                    )) {
+                        Text(L("zones.material_inherit")).tag(MaterialProfile?.none)
+                        ForEach(MaterialProfile.allCases.filter { $0 != .custom }, id: \.self) { prof in
+                            Text(localizedProfileName(prof)).tag(MaterialProfile?.some(prof))
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .controlSize(.mini)
+                    .accessibilityLabel("\(zone.name) \(L("profile.label"))")
+                    .accessibilityIdentifier("inspector.zone_material_\(zone.id.uuidString)")
+                }
             }
         }
         .padding(.horizontal, 8)

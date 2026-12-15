@@ -49,7 +49,7 @@ public enum MCPServer {
                     ],
                     "serverInfo": [
                         "name": "dustgone",
-                        "version": "0.7.0"
+                        "version": "0.8.0"
                     ]
                 ]
             ]
@@ -106,8 +106,8 @@ public enum MCPServer {
                         "detectorBackend": ["type": "string", "description": "Detector backend (hybrid, classicalPhysics, denseANE)"],
                         "defocusDustSensitivity": ["type": "number", "description": "Out-of-focus bokeh dust sensitivity 0.0-1.0"],
                         "enableHairTipTracking": ["type": "boolean", "description": "Enable geodesic hair-tip tracking (default: true)"],
-                        "autoIsolateSubject": ["type": "boolean", "description": "Auto-isolate foreground subject via Vision ANE (default: true)"],
-                        "autoDetectMaterialZones": ["type": "boolean", "description": "Auto-classify FDM/Plastic/Glass & LCD digit zones (default: true)"],
+                        "autoIsolateSubject": ["type": "boolean", "description": "Auto-isolate foreground subject via Vision ANE (default: false)"],
+                        "autoDetectMaterialZones": ["type": "boolean", "description": "Auto-classify FDM/Plastic/Glass & LCD digit zones (default: false)"],
                         "useZoneMasking": ["type": "boolean", "description": "Restrict detection/restoration to active inclusion zones (default: true)"],
                         "dustLightDetection": ["type": "boolean", "description": "Enable bright dust detection"],
                         "dustDarkDetection": ["type": "boolean", "description": "Enable dark dust detection"],
@@ -132,8 +132,8 @@ public enum MCPServer {
                         "detectorBackend": ["type": "string", "description": "Detector backend (hybrid, classicalPhysics, denseANE)"],
                         "defocusDustSensitivity": ["type": "number", "description": "Out-of-focus bokeh dust sensitivity 0.0-1.0"],
                         "enableHairTipTracking": ["type": "boolean", "description": "Enable geodesic hair-tip tracking (default: true)"],
-                        "autoIsolateSubject": ["type": "boolean", "description": "Auto-isolate foreground subject via Vision ANE (default: true)"],
-                        "autoDetectMaterialZones": ["type": "boolean", "description": "Auto-classify FDM/Plastic/Glass & LCD digit zones (default: true)"],
+                        "autoIsolateSubject": ["type": "boolean", "description": "Auto-isolate foreground subject via Vision ANE (default: false)"],
+                        "autoDetectMaterialZones": ["type": "boolean", "description": "Auto-classify FDM/Plastic/Glass & LCD digit zones (default: false)"],
                         "useZoneMasking": ["type": "boolean", "description": "Restrict detection/restoration to active inclusion zones (default: true)"],
                         "dustLightDetection": ["type": "boolean", "description": "Enable bright dust detection"],
                         "dustDarkDetection": ["type": "boolean", "description": "Enable dark dust detection"],
@@ -169,8 +169,8 @@ public enum MCPServer {
                         "collisionPolicy": ["type": "string", "description": "Collision handling: suffix, skip, overwrite"],
                         "convertToSRGB": ["type": "boolean", "description": "Convert output image to sRGB color profile"],
                         "bitDepth": ["type": "integer", "description": "Target bit depth (8 or 16 when supported)"],
-                        "autoIsolateSubject": ["type": "boolean", "description": "Auto-isolate foreground subject via Vision ANE (default: true)"],
-                        "autoDetectMaterialZones": ["type": "boolean", "description": "Auto-classify FDM/Plastic/Glass & LCD digit zones (default: true)"],
+                        "autoIsolateSubject": ["type": "boolean", "description": "Auto-isolate foreground subject via Vision ANE (default: false)"],
+                        "autoDetectMaterialZones": ["type": "boolean", "description": "Auto-classify FDM/Plastic/Glass & LCD digit zones (default: false)"],
                         "useZoneMasking": ["type": "boolean", "description": "Restrict detection/restoration to active inclusion zones (default: true)"],
                         "dustLightDetection": ["type": "boolean", "description": "Enable bright dust detection"],
                         "dustDarkDetection": ["type": "boolean", "description": "Enable dark dust detection"],

@@ -411,10 +411,35 @@ class DustSegConvNeXtUNet(nn.Module):
         self.dec512 = DecoderStage(48 + 32, 32, use_gn=True)
         self.head = nn.Sequential(ResBlock(32, use_gn=True), nn.Conv2d(32, 4, 1))
         self.use_grad_ckpt = False
+        self.freeze_early_stages = False
         with torch.no_grad():
             self.head[-1].bias.copy_(torch.tensor([-3.0, -3.0, -2.2, -1.2]))
 
     def forward_logits(self, x: torch.Tensor) -> torch.Tensor:
+        if self.freeze_early_stages:
+            with torch.no_grad():
+                s1 = self.stage1(x).detach()
+                s2 = self.stage2(s1).detach()
+                s3 = self.stage3(s2).detach()
+            if self.use_grad_ckpt and self.training:
+                d512 = grad_ckpt(self.det512, x, use_reentrant=False)
+                d256 = grad_ckpt(self.det256, d512, use_reentrant=False)
+                s4 = self.aspp(self.stage4(s3))
+                u3 = self.dec3(s4, s3)
+                u2 = self.dec2(u3, s2)
+                u1 = grad_ckpt(self.dec1, u2, s1, use_reentrant=False)
+                u256 = grad_ckpt(self.dec256, u1, d256, use_reentrant=False)
+                u512 = grad_ckpt(self.dec512, u256, d512, use_reentrant=False)
+                return grad_ckpt(self.head, u512, use_reentrant=False)
+            d512 = self.det512(x)
+            d256 = self.det256(d512)
+            s4 = self.aspp(self.stage4(s3))
+            u3 = self.dec3(s4, s3)
+            u2 = self.dec2(u3, s2)
+            u1 = self.dec1(u2, s1)
+            u256 = self.dec256(u1, d256)
+            u512 = self.dec512(u256, d512)
+            return self.head(u512)
         if self.use_grad_ckpt and self.training:
             d512 = grad_ckpt(self.det512, x, use_reentrant=False)
             d256 = grad_ckpt(self.det256, d512, use_reentrant=False)
@@ -780,6 +805,12 @@ def train(args: argparse.Namespace) -> None:
 
     model = build_arch(args.arch, pretrained=True).to(device)
     model.use_grad_ckpt = bool(args.grad_ckpt)
+    if getattr(args, "freeze_encoder", False) and hasattr(model, "stage1"):
+        for mod in (model.stage1, model.stage2, model.stage3):
+            for p in mod.parameters():
+                p.requires_grad = False
+        model.freeze_early_stages = True
+        print("[FreezeEncoder] Frozen stage1..stage3; fine-tuning stage4 + aspp + detail + decoder + head", flush=True)
     opt = torch.optim.AdamW(model.split_param_groups(args.lr), weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs), eta_min=1.5e-5)
 
@@ -810,6 +841,10 @@ def train(args: argparse.Namespace) -> None:
     for ep in range(start_ep, args.epochs + 1):
         t_ep = time.perf_counter()
         model.train()
+        if getattr(model, "freeze_early_stages", False) and hasattr(model, "stage1"):
+            model.stage1.eval()
+            model.stage2.eval()
+            model.stage3.eval()
         opt.zero_grad(set_to_none=True)
         shard_order = rng.permutation(len(shard_files)).tolist()
         running_loss = 0.0
@@ -873,7 +908,7 @@ def train(args: argparse.Namespace) -> None:
                     opt.zero_grad(set_to_none=True)
 
                 del bx, by, bsw, logits, loss
-                if steps % 32 == 0 or (device.type == "mps" and torch.mps.current_allocated_memory() > 1_800_000_000):
+                if steps % 4 == 0 or (device.type == "mps" and torch.mps.current_allocated_memory() > 1_800_000_000):
                     if device.type == "mps":
                         torch.mps.empty_cache()
                     gc.collect()
@@ -936,6 +971,7 @@ def main() -> None:
     p.add_argument("--rss-cap-mb", type=float, default=4250.0)
     p.add_argument("--fp16", action="store_true")
     p.add_argument("--grad-ckpt", action="store_true")
+    p.add_argument("--freeze-encoder", action="store_true")
     p.add_argument("--tiles-per-shard", type=int, default=0)
     p.add_argument("--max-steps", type=int, default=0)
     p.add_argument("--checkpoint-dir", type=Path, default=Path("/tmp/dustgone_ckpt"))

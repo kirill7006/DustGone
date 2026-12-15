@@ -282,20 +282,42 @@ public struct RestorationRouter: Sendable {
                 localDefocusSigma = nil
             }
 
-            // Refine mask radially only if not already refined during detection; do not expand feather outside clean boundary.
-            let refinement = HaloRefiner.refineCandidateMask(
-                roi: roi,
-                targetMask: targetMask,
-                otherDefectsMask: pendingSlice,
-                edgeShield: localEdgeShield,
-                textShield: localTextShield,
-                haloRefinementStrength: candidate.isHaloRefined ? 0.0 : settings.haloRefinementStrength,
-                featherRadius: 0.0,
-                localDefocusSigma: localDefocusSigma,
-                settings: settings
-            )
-
-            let activeCoreMask = refinement.coreBoolMask
+            // Refine hair strands via orthogonal width + parallel shadow-skirt capture;
+            // refine compact/other defects radially only if not already refined during detection.
+            let activeCoreMask: [Bool]
+            if candidate.type == .hairOrLint && !candidate.isHaloRefined {
+                let isPeriodic = (
+                    effectiveProfile == .fdmPrint ||
+                    effectiveProfile == .fdmDark ||
+                    effectiveProfile == .fdmLight ||
+                    effectiveProfile == .brushedMetal ||
+                    zoneLayerAngle != nil
+                )
+                let hairRef = HairMaskRefiner.refineHairMask(
+                    roi: roi,
+                    targetMask: targetMask,
+                    otherDefectsMask: pendingSlice,
+                    edgeShield: localEdgeShield,
+                    textShield: localTextShield,
+                    localDefocusSigma: localDefocusSigma,
+                    isPeriodicSurface: isPeriodic,
+                    settings: settings
+                )
+                activeCoreMask = hairRef.coreBoolMask
+            } else {
+                let refinement = HaloRefiner.refineCandidateMask(
+                    roi: roi,
+                    targetMask: targetMask,
+                    otherDefectsMask: pendingSlice,
+                    edgeShield: localEdgeShield,
+                    textShield: localTextShield,
+                    haloRefinementStrength: candidate.isHaloRefined ? 0.0 : settings.haloRefinementStrength,
+                    featherRadius: 0.0,
+                    localDefocusSigma: localDefocusSigma,
+                    settings: settings
+                )
+                activeCoreMask = refinement.coreBoolMask
+            }
             var rawApplyAlpha = [Float](repeating: 0.0, count: activeCoreMask.count)
             for i in 0..<activeCoreMask.count where activeCoreMask[i] {
                 rawApplyAlpha[i] = intensity
@@ -345,6 +367,9 @@ public struct RestorationRouter: Sendable {
             )
             if useMicroInpaintHook { microInpaintCount += 1 }
 
+            let useRibbonHair = (candidate.type == .hairOrLint)
+                && (options.algorithmOverride == nil || options.algorithmOverride == .adaptive)
+                && !useMicroInpaintHook
             let restoredROI = try await runAlgorithm(
                 chosenAlgo,
                 roi: roi,
@@ -355,6 +380,7 @@ public struct RestorationRouter: Sendable {
                 annulusStats: annulusStats,
                 linearLight: settings.linearLightRestoration,
                 useMicroInpaintHook: useMicroInpaintHook,
+                useRibbonHair: useRibbonHair,
                 defectID: candidate.id,
                 zoneLayerAngleDeg: zoneLayerAngle,
                 edgeShield: localEdgeShield,
@@ -453,8 +479,36 @@ public struct RestorationRouter: Sendable {
                 }
             }
 
+            let manualEdgeShield = manualType == .hairOrLint
+                ? sliceProtectionMap(protectionMaps?.edgeShield, mapWidth: buffer.width, mapHeight: buffer.height, rect: roiRect)
+                : nil
+            let manualTextShield = manualType == .hairOrLint
+                ? sliceProtectionMap(protectionMaps?.textShield, mapWidth: buffer.width, mapHeight: buffer.height, rect: roiRect)
+                : nil
+
+            let refinedManualMask: [Bool]
+            if manualType == .hairOrLint {
+                let isPeriodic = (
+                    effectiveProfile == .fdmPrint ||
+                    effectiveProfile == .fdmDark ||
+                    effectiveProfile == .fdmLight ||
+                    effectiveProfile == .brushedMetal ||
+                    zoneLayerAngle != nil
+                )
+                refinedManualMask = HairMaskRefiner.refineHairMask(
+                    roi: roi,
+                    targetMask: targetMask,
+                    edgeShield: manualEdgeShield,
+                    textShield: manualTextShield,
+                    isPeriodicSurface: isPeriodic,
+                    settings: settings
+                ).coreBoolMask
+            } else {
+                refinedManualMask = targetMask
+            }
+
             var featherAlpha = ROIOps.buildFeatheredAlpha(
-                defectMask: targetMask,
+                defectMask: refinedManualMask,
                 width: roiRect.width,
                 height: roiRect.height,
                 featherRadius: featherRadius,
@@ -495,6 +549,9 @@ public struct RestorationRouter: Sendable {
                 options: options
             )
             if useMicroInpaintHook { microInpaintCount += 1 }
+            let useRibbonHair = (manualType == .hairOrLint)
+                && (options.algorithmOverride == nil || options.algorithmOverride == .adaptive)
+                && !useMicroInpaintHook
 
             let restoredROI = try await runAlgorithm(
                 chosenAlgo,
@@ -506,8 +563,11 @@ public struct RestorationRouter: Sendable {
                 annulusStats: annulusStats,
                 linearLight: settings.linearLightRestoration,
                 useMicroInpaintHook: useMicroInpaintHook,
+                useRibbonHair: useRibbonHair,
                 defectID: comp.id,
-                zoneLayerAngleDeg: zoneLayerAngle
+                zoneLayerAngleDeg: zoneLayerAngle,
+                edgeShield: manualEdgeShield,
+                textShield: manualTextShield
             )
 
             let (finalManualROI, finalManualAlpha) = blendFractionalInLinearLightIfNeeded(
@@ -857,6 +917,7 @@ public struct RestorationRouter: Sendable {
         annulusStats: (theta: Float, coherence: Float, highFreqStdDev: Float),
         linearLight: Bool,
         useMicroInpaintHook: Bool,
+        useRibbonHair: Bool = false,
         defectID: UUID? = nil,
         zoneLayerAngleDeg: Float? = nil,
         edgeShield: [Float]? = nil,
@@ -888,6 +949,18 @@ public struct RestorationRouter: Sendable {
 
         let restoredWorking: PlanarFloatROI
         let noiseSeed = UInt64(abs(roi.rect.x &* 73856093 ^ roi.rect.y &* 19349663 ^ roi.rect.area))
+        if useRibbonHair && algorithm != .telea && algorithm != .navierStokes {
+            restoredWorking = RibbonHairInpainter.inpaint(
+                roi: workingROI,
+                mask: mask,
+                profile: profile,
+                annulusStats: workingStats,
+                zoneLayerAngleDeg: zoneLayerAngleDeg,
+                defectID: defectID,
+                edgeShield: edgeShield,
+                textShield: textShield
+            )
+        } else {
         switch algorithm {
         case .harmonic, .adaptive:
             let base = HarmonicInpainter.inpaint(
@@ -998,6 +1071,7 @@ public struct RestorationRouter: Sendable {
 
         case .lamaCoreML:
             restoredWorking = workingROI
+        }
         }
 
         var restored = linearLight

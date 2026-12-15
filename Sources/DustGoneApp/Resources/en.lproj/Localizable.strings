@@ -8,6 +8,7 @@
 "menu.open_folder" = "Open Folder…";
 "menu.export" = "Export Image…";
 "menu.batch_export" = "Batch Export…";
+"menu.batch_export_full_auto" = "Export All (Full Auto)…";
 "menu.undo" = "Undo";
 "menu.redo" = "Redo";
 "menu.reset" = "Reset to Original";
@@ -110,9 +111,10 @@
 "zones.auto_isolate_on_open" = "Auto-Isolate Subject on Open";
 "a11y.auto_isolate_on_open.hint" = "Automatically runs subject isolation on image open so background wood or tables are not spotted.";
 "zones.clear_all" = "Clear All";
-"zones.empty" = "No zones yet. Use Select Subject, Auto Zones, or Auto Brush (A) to isolate your product.";
+"zones.empty" = "No masks (cleaning full frame). Add masks manually via Auto Brush (A), Protect Brush (P), SAM 2 (S), Select Subject, or Auto Zones.";
 "zones.coverage_badge" = "%.1f%% of frame";
-"zones.coverage_full" = "100% of frame";
+"zones.coverage_full" = "Full Frame (No Masks)";
+"zones.type_label" = "Mask Type";
 "zones.material_inherit" = "Global Profile";
 "zones.invert" = "Invert Zone";
 "zones.toggle_enable" = "Toggle Zone";
@@ -275,6 +277,7 @@
 "batch.format.jpeg95" = "JPEG (95% Quality)";
 "batch.format.jpeg" = "JPEG";
 "batch.include_uncertain" = "Include uncertain defects automatically";
+"batch.full_auto_untouched" = "Full Auto (no masks) for unedited photos";
 "batch.col.file" = "File";
 "batch.col.status" = "Status";
 "batch.col.defects" = "Fixed";

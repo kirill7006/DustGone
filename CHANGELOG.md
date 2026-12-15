@@ -4,6 +4,33 @@ All notable changes to **DustGone** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-15
+
+Mask-Free Interactive Startup & Full-Auto Untouched Batch Separation, Shadow-Aware Hair Removal Breakthrough (`HairMaskRefiner` + `RibbonHairInpainter` + 4-Scale `HairDetector`), Tightened `.hybrid` Recall Lift, `ZoneKind` Inspector Switching, and RAM-Bounded `DustSegANE_v8` Holdout Gate.
+
+### Added
+
+- **Mask-Free Interactive Open & Full-Auto Batch Separation (`RetouchTypes.swift`, `RetouchSession.swift`, `AppViewModel.swift`, `BatchSheetView.swift`, `BatchQueueManager.swift`, `DustGoneCLI.swift`):**
+  - Set `autoIsolateOnOpen = false`, `autoIsolateSubject = false`, and `autoDetectMaterialZones = false` across all `MaterialProfile.defaultSettings` so GUI opens photos cleanly with zero automatic masks.
+  - Added `RetouchSession.setZoneKind(id:kind:)` + inline inspector `ZoneKind` menu (`InspectorView.swift`, EN/RU localization) with full Undo/Redo support.
+  - Added `batchFullAutoForUntouched` (`⌘⇧⌥E`, `menu.batch_export_full_auto`) and `hasExplicitUserEdits(for:)` in `AppViewModel`: untouched frames automatically run internal Vision Subject + Material + LCD Digit zones with `.hybrid` detection, while edited frames preserve user edits/zones verbatim; headless CLI `--profile autoMaterial` mirrors full-auto zone setup by default (`--no-auto-*` still overrides).
+- **Shadow-Aware Hair Refiner & Ribbon Inpainter (`HairMaskRefiner.swift`, `RibbonHairInpainter.swift`, `MaskProcessor.swift`, `RestorationRouter.swift`):**
+  - Added `HairMaskRefiner` (`refineHairMask` expanding orthogonal width + one-sided opposite-polarity drop-shadow skirts bounded strictly by `edgeShield`/`textShield`, plus `bridgeHairFragments` linking collinear strands within `3–14 px` and `<= 28°`) wired into `.hairOrLint` candidates and single-click `Hair Trace` (`L`).
+  - Added `RibbonHairInpainter` for thin and curved hair envelopes (`FrequencySelectiveInpainter`, Criminisi `PatchTextureInpainter`, orthogonal harmonic + sensor noise, and Voronoi `48×48` + `PoissonBlender.seamlessHeal` tiling for mega-strands).
+  - Expanded `RestorationBenchmarker` (`bench-restore`) from 8 to **11 regimes** adding `hair_with_shadow`, `hair_long_curved_fdm`, and `hair_defocused_wide`.
+- **New Unit Tests (`Tests/DustGoneTests/V080HairAndWorkflowTests.swift`):**
+  - Added 6 tests verifying mask-free startup defaults, `setZoneKind` Undo/Redo, `HairMaskRefiner` drop-shadow capture + shield stop, collinear fragment bridging, `RibbonHairInpainter` PSNR & `0` outside diffs, and 16-bit non-destructive full-auto batch (**`66/66`** total Swift tests pass).
+
+### Improved & Evaluated
+
+- **Hair Restoration & Hybrid Recall (`HairDetector.swift`, `DefectDetector.swift`):**
+  - Added 4-scale `HairDetector.extendedScales` (`[1.0, 2.0, 3.2, 4.5]`) for large/high-recall frames, tightened `.hybrid` Joint Sub-Threshold `ANE × Physics` + ANE-gated `0.5×` Pass B rescue, ANE-boosted `Sample Dust` (`K`), and `area >= 8` guard on `isUltraCleanHairCandidate` (`0` text/barcode FPs).
+  - Measured 11-regime `bench-restore` (`adaptive` `0.8.0` vs `0.7.0`): PSNR **`43.96 → 45.39 dB`**, SSIM **`0.9148 → 0.9758`**, dE2000 **`1.37/3.01 → 0.81/1.52`**, `TrueCleanRingPSNR` **`77.47 → 79.88 dB`**, **`hair_with_shadow` `+14.79 dB` (`21.49 → 36.28 dB`, SSIM `0.3027 → 0.9765`, dE `6.54 → 0.50`)**, `fdm_curved` **`39.29 → 42.01 dB`**, `hair_defocused_wide` **`47.15 → 49.38 dB`**, `OutDiff = 0`.
+- **RAM-Bounded `DustSegANE_v8` Fine-Tune & Adopt-Only-If-Better Gate (`scripts/prepare_v8_hair_dust_shards.py`, `scripts/train_dustseg_v4.py --freeze-encoder`):**
+  - Trained 4-epoch fine-tune candidate (`RSS <= 923.1 MB`, `MPS <= 463.0 MB`, `637/684` ops = `93.1%` ANE) and benchmarked Pre-FT vs Post-FT on the 5-frame unseen real macro holdout: Post-FT reduced recall (`DustR 0.081 vs 0.2762`, `HairR 0.000 vs 0.0870`, `ObjP 0.1417 vs 0.1886`), so the strict adoption gate retained `build/models/DustSegANE.mlpackage` (`ForbidFP_px = 3353` — `-65%` vs `v0.6.0` unmasked run, `outDiffs = 0`).
+- **Release `0.8.0` Verification (`M2 Pro`, `16 GB`, macOS `27.2.1`):**
+  - `build/Release/DustGone.app` (`230 MB`, ad-hoc signed, `codesign --verify --deep --strict` pass, `plutil -lint` OK, `dustgone 0.8.0`), `DustSegANE` `93.1%` ANE (`637/684` ops, `0` CPU), `--gui-functional-test` (`idleUpdateNSViewCount=0`, `hitTested=21/22`, `errors=[]`) & `--verify-windowgroup-inspector` (`passed=true`, `hitTested=21`, `errors=[]`), 24 MP RSS `2.00 GiB` (`2.11 GiB` peak footprint) / 60 MP RSS `2.22 GiB` (`2.39 GiB` peak footprint), `/usr/bin/leaks --atExit` **`0 leaks for 0 total leaked bytes`**.
+
 ## [0.7.0] - 2026-12-15
 
 Precision Restoration & Zero-Clean-Neighbor-Collateral Upgrade (`FrequencySelectiveInpainter` via `vDSP_fft2d_zop`, `PoissonBlender.seamlessHeal`, Single-Pass `HaloRefiner`, Scene-Linear Fractional Blending, Criminisi + Top-3 `PatchTextureInpainter`, and `bench-restore`).

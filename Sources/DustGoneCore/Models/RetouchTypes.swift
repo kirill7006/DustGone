@@ -74,11 +74,11 @@ public enum MaterialProfile: String, Codable, CaseIterable, Sendable {
                 featherRadius: 1.75,
                 roiPadding: 18,
                 confidenceAutoThreshold: 0.75,
-                autoIsolateSubject: true,
-                autoDetectMaterialZones: true,
+                autoIsolateSubject: false,
+                autoDetectMaterialZones: false,
                 defocusDustSensitivity: 0.58,
                 enableHairTipTracking: true,
-                autoIsolateOnOpen: true,
+                autoIsolateOnOpen: false,
                 tangentFilterEnabled: true
             )
         case .mattePlastic:
@@ -99,7 +99,7 @@ public enum MaterialProfile: String, Codable, CaseIterable, Sendable {
                 confidenceAutoThreshold: 0.72,
                 defocusDustSensitivity: 0.60,
                 enableHairTipTracking: true,
-                autoIsolateOnOpen: true,
+                autoIsolateOnOpen: false,
                 tangentFilterEnabled: true
             )
         case .glossyPlastic:
@@ -120,7 +120,7 @@ public enum MaterialProfile: String, Codable, CaseIterable, Sendable {
                 confidenceAutoThreshold: 0.75,
                 defocusDustSensitivity: 0.60,
                 enableHairTipTracking: true,
-                autoIsolateOnOpen: true,
+                autoIsolateOnOpen: false,
                 tangentFilterEnabled: true
             )
         case .metal:
@@ -141,7 +141,7 @@ public enum MaterialProfile: String, Codable, CaseIterable, Sendable {
                 confidenceAutoThreshold: 0.74,
                 defocusDustSensitivity: 0.55,
                 enableHairTipTracking: true,
-                autoIsolateOnOpen: true,
+                autoIsolateOnOpen: false,
                 tangentFilterEnabled: true
             )
         case .brushedMetal:
@@ -162,7 +162,7 @@ public enum MaterialProfile: String, Codable, CaseIterable, Sendable {
                 confidenceAutoThreshold: 0.77,
                 defocusDustSensitivity: 0.48,
                 enableHairTipTracking: true,
-                autoIsolateOnOpen: true,
+                autoIsolateOnOpen: false,
                 tangentFilterEnabled: true
             )
         case .fdmPrint:
@@ -183,7 +183,7 @@ public enum MaterialProfile: String, Codable, CaseIterable, Sendable {
                 confidenceAutoThreshold: 0.78,
                 defocusDustSensitivity: 0.50,
                 enableHairTipTracking: true,
-                autoIsolateOnOpen: true,
+                autoIsolateOnOpen: false,
                 tangentFilterEnabled: true
             )
         case .fdmDark:
@@ -208,7 +208,7 @@ public enum MaterialProfile: String, Codable, CaseIterable, Sendable {
                 inpaintRadius: 4.0,
                 defocusDustSensitivity: 0.52,
                 enableHairTipTracking: true,
-                autoIsolateOnOpen: true,
+                autoIsolateOnOpen: false,
                 tangentFilterEnabled: true
             )
         case .fdmLight:
@@ -233,7 +233,7 @@ public enum MaterialProfile: String, Codable, CaseIterable, Sendable {
                 inpaintRadius: 4.0,
                 defocusDustSensitivity: 0.52,
                 enableHairTipTracking: true,
-                autoIsolateOnOpen: true,
+                autoIsolateOnOpen: false,
                 tangentFilterEnabled: true
             )
         case .glassDisplay:
@@ -258,7 +258,7 @@ public enum MaterialProfile: String, Codable, CaseIterable, Sendable {
                 inpaintRadius: 3.5,
                 defocusDustSensitivity: 0.58,
                 enableHairTipTracking: true,
-                autoIsolateOnOpen: true,
+                autoIsolateOnOpen: false,
                 tangentFilterEnabled: true
             )
         case .complexTexture:
@@ -279,7 +279,7 @@ public enum MaterialProfile: String, Codable, CaseIterable, Sendable {
                 confidenceAutoThreshold: 0.81,
                 defocusDustSensitivity: 0.48,
                 enableHairTipTracking: true,
-                autoIsolateOnOpen: true,
+                autoIsolateOnOpen: false,
                 tangentFilterEnabled: true
             )
         case .custom:
@@ -340,7 +340,7 @@ public struct RetouchSettings: Codable, Equatable, Sendable {
         linearLightRestoration: Bool = true,
         detectorBackend: DetectorBackend = .hybrid,
         useZoneMasking: Bool = true,
-        autoIsolateSubject: Bool = true,
+        autoIsolateSubject: Bool = false,
         autoDetectMaterialZones: Bool = false,
         dustLightDetection: Bool = true,
         dustDarkDetection: Bool = true,
@@ -348,7 +348,7 @@ public struct RetouchSettings: Codable, Equatable, Sendable {
         inpaintRadius: Float = 4.0,
         defocusDustSensitivity: Float = 0.55,
         enableHairTipTracking: Bool = true,
-        autoIsolateOnOpen: Bool = true,
+        autoIsolateOnOpen: Bool = false,
         tangentFilterEnabled: Bool = true,
         sessionCalibration: SessionCalibrationWeights? = nil
     ) {
@@ -405,7 +405,7 @@ public struct RetouchSettings: Codable, Equatable, Sendable {
         self.linearLightRestoration = try c.decodeIfPresent(Bool.self, forKey: .linearLightRestoration) ?? true
         self.detectorBackend = try c.decodeIfPresent(DetectorBackend.self, forKey: .detectorBackend) ?? .hybrid
         self.useZoneMasking = try c.decodeIfPresent(Bool.self, forKey: .useZoneMasking) ?? true
-        self.autoIsolateSubject = try c.decodeIfPresent(Bool.self, forKey: .autoIsolateSubject) ?? true
+        self.autoIsolateSubject = try c.decodeIfPresent(Bool.self, forKey: .autoIsolateSubject) ?? false
         self.autoDetectMaterialZones = try c.decodeIfPresent(Bool.self, forKey: .autoDetectMaterialZones) ?? false
         self.dustLightDetection = try c.decodeIfPresent(Bool.self, forKey: .dustLightDetection) ?? true
         self.dustDarkDetection = try c.decodeIfPresent(Bool.self, forKey: .dustDarkDetection) ?? true
@@ -413,7 +413,7 @@ public struct RetouchSettings: Codable, Equatable, Sendable {
         self.inpaintRadius = try c.decodeIfPresent(Float.self, forKey: .inpaintRadius) ?? 4.0
         self.defocusDustSensitivity = try c.decodeIfPresent(Float.self, forKey: .defocusDustSensitivity) ?? 0.55
         self.enableHairTipTracking = try c.decodeIfPresent(Bool.self, forKey: .enableHairTipTracking) ?? true
-        self.autoIsolateOnOpen = try c.decodeIfPresent(Bool.self, forKey: .autoIsolateOnOpen) ?? true
+        self.autoIsolateOnOpen = try c.decodeIfPresent(Bool.self, forKey: .autoIsolateOnOpen) ?? false
         self.tangentFilterEnabled = try c.decodeIfPresent(Bool.self, forKey: .tangentFilterEnabled) ?? true
         self.sessionCalibration = try c.decodeIfPresent(SessionCalibrationWeights.self, forKey: .sessionCalibration)
     }

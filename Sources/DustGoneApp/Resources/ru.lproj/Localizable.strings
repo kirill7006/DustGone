@@ -8,6 +8,7 @@
 "menu.open_folder" = "Открыть папку…";
 "menu.export" = "Экспортировать…";
 "menu.batch_export" = "Пакетный экспорт…";
+"menu.batch_export_full_auto" = "Экспортировать пакет (Полный Авто)…";
 "menu.undo" = "Отменить";
 "menu.redo" = "Повторить";
 "menu.reset" = "Сбросить к оригиналу";
@@ -110,9 +111,10 @@
 "zones.auto_isolate_on_open" = "Автовыделение объекта при открытии";
 "a11y.auto_isolate_on_open.hint" = "Автоматически выделяет объект при открытии снимка, чтобы стол или дерево не обрабатывались.";
 "zones.clear_all" = "Очистить все";
-"zones.empty" = "Зоны не заданы. Нажмите «Выделить объект», «Авто-зоны» или используйте Автокисть (A).";
+"zones.empty" = "Без масок (обработка всего кадра). При желании добавьте маски вручную: Автокисть (A), Защита (P), SAM 2 (S), Выделить объект или Авто-зоны.";
 "zones.coverage_badge" = "%.1f%% кадра";
-"zones.coverage_full" = "100% кадра";
+"zones.coverage_full" = "Весь кадр (без масок)";
+"zones.type_label" = "Тип маски";
 "zones.material_inherit" = "Как в профиле";
 "zones.invert" = "Инвертировать зону";
 "zones.toggle_enable" = "Включить / скрыть зону";
@@ -275,6 +277,7 @@
 "batch.format.jpeg95" = "JPEG (качество 95%)";
 "batch.format.jpeg" = "JPEG";
 "batch.include_uncertain" = "Автоматически включать спорные дефекты";
+"batch.full_auto_untouched" = "Полный Авто (без масок) для нетронутых фото";
 "batch.col.file" = "Файл";
 "batch.col.status" = "Статус";
 "batch.col.defects" = "Исправлено";

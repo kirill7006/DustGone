@@ -388,6 +388,26 @@ public actor RetouchSession {
         recordZoneChange(label: "Zone Material", before: before)
     }
 
+    public func setZoneKind(id zoneID: UUID, kind: ZoneKind) {
+        guard let idx = zones.firstIndex(where: { $0.id == zoneID }),
+              zones[idx].kind != kind else { return }
+        let before = zones
+        zones[idx].kind = kind
+        switch kind {
+        case .protect:
+            zones[idx].materialOverride = nil
+        case .materialFDM:
+            zones[idx].materialOverride = .fdmPrint
+        case .materialPlastic:
+            zones[idx].materialOverride = .mattePlastic
+        case .materialGlass:
+            zones[idx].materialOverride = .glassDisplay
+        case .subjectAuto, .autoBrush, .manualZone:
+            break
+        }
+        recordZoneChange(label: "Zone Type", before: before)
+    }
+
     public func deleteZone(id zoneID: UUID) {
         guard let idx = zones.firstIndex(where: { $0.id == zoneID }) else { return }
         let before = zones

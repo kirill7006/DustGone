@@ -1,8 +1,54 @@
-# DustGone Benchmark & Diagnostics Report (`v0.6.0`)
+# DustGone Benchmark & Diagnostics Report (`v0.8.0`)
 
-## 0. `v0.6.0` Release Summary (`ConvNeXt_Small_UNet` + Phase 4 UX + Phase 5 LaMa A/B/C)
+## 0. `v0.8.0` Release Summary (11-Regime Hair/Shadow Restoration, `DustSegANE_v8` Holdout Gate & Release Scaling)
 
-Measured **serially** on final Release `build/Release/DustGone.app` (`0.6.0`, `229 MB`) under throttled execution (`taskpolicy -b -c background nice -n 15`, `OMP_NUM_THREADS=2`, macOS `27.2.1` on Apple M2 Pro / `16.0 GB` RAM):
+Measured on final Release `build/Release/DustGone.app` (`0.8.0`, `230 MB`, ad-hoc signed, `codesign --verify --deep --strict` pass) on Apple M2 Pro / `16.0 GB` Unified Memory (macOS `27.2.1`, Build `26B131`):
+
+### 0A. `v0.8.0` 11-Regime Restoration & Shadow-Skirt Benchmark (`dustgone bench-restore`)
+
+Added 3 hair-specific regimes (`hair_with_shadow`, `hair_long_curved_fdm`, `hair_defocused_wide`) to the 8 `v0.7.0` regimes and compared identical isolated masks (`v0.7.0` vs `v0.8.0`):
+
+| Version / Algorithm | Mean PSNR | Mean SSIM | dE2000 (Mean / P95) | Collateral Ratio | TrueClean Collat | TrueClean Ring PSNR | Out Diffs | ms / defect |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `v0.7.0 adaptive` (11 regimes) | 43.96 dB | 0.9148 | 1.37 / 3.01 | 0.193 | 0.0194 | 77.47 dB | **0** | 71.16 ms *(bg)* |
+| **`v0.8.0 adaptive`** (11 regimes) | **45.39 dB** | **0.9758** | **0.81 / 1.52** | **0.153** | **0.0083** | **79.88 dB** | **0** | **26.08 ms** *(70.33 bg)* |
+| `v0.8.0 patchTexture` | 45.02 dB | 0.9684 | 0.84 / 1.92 | **0.153** | **0.0083** | **79.88 dB** | **0** | 104.38 ms *(bg)* |
+| `v0.8.0 frequencySelective` | 44.03 dB | 0.9752 | 0.89 / 1.73 | **0.153** | **0.0083** | **79.89 dB** | **0** | 35.94 ms *(bg)* |
+| `v0.8.0 directional` | 41.66 dB | 0.9675 | 1.01 / 2.37 | **0.153** | **0.0083** | **80.12 dB** | **0** | 35.77 ms *(bg)* |
+
+Notable per-regime improvements (`v0.7.0 adaptive` → `v0.8.0 adaptive`):
+- **`hair_with_shadow`:** `21.49 → 36.28 dB` (**`+14.79 dB`**), SSIM **`0.3027 → 0.9765`**, dE2000 **`6.54 → 0.50`** (`OutDiff=0`).
+- **`hair_defocused_wide`:** `47.15 → 49.38 dB` (`+2.23 dB`, SSIM `0.9845 → 0.9847`).
+- **`fdm_curved`:** `39.29 → 42.01 dB` (`+2.72 dB`, SSIM `0.9758 → 0.9819`).
+- **`fdm_35deg`:** `38.65 → 39.88 dB` (`+1.23 dB`, SSIM `0.9750 → 0.9775`).
+- **`real_macro_patches`:** `48.60 → 48.85 dB` (`+0.25 dB`, `TrueCleanRingPSNR` `56.07 → 59.14 dB`, `OutDiff=0`).
+
+### 0B. Pre-FT vs `DustSegANE_v8` Post-FT Real Macro Holdout A/B Gate (`autoMaterial`, `--backend hybrid`)
+
+Measured on the 5 unseen 24 MP studio macro holdout frames (`Real-Macro-Holdout`) under identical CLI `--profile autoMaterial --backend hybrid` settings:
+
+| Model Candidate | Train Peak RSS | ANE Dispatch (`MLComputePlan`) | Mean Time / Frame | Peak RSS | Dust Recall | Hair Recall | Obj Precision | ForbidFP_px | Out Diffs | Gate Verdict |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`DustSegANE.mlpackage` (Pre-FT `v6_ft2`)** | — | **`637/684` (`93.1%`) ANE** | **`23.50 s`** | **`750.8 MB`** | **`0.2762`** (`58/210`) | **`0.0870`** (`2/23`) | **`0.1886`** | `3,353 px` | **0** | **Retained** |
+| `DustSegANE_v8.mlpackage` (Post-FT, frozen encoder) | `923.1 MB` | `637/684` (`93.1%`) ANE | `26.02 s` | `936.3 MB` | `0.0810` (`17/210`) | `0.0000` (`0/23`) | `0.1417` | `2,526 px` | **0** | **Rejected** *(lower recall/precision)* |
+
+*(Note: Automatic `autoMaterial` zone isolation also reduced forbidden-geometry FPs by **`-65.0%`** compared with unmasked `v0.6.0` evaluation `9,589 → 3,353 px` while maintaining `0` outside-mask pixel differences.)*
+
+### 0C. Fresh `v0.8.0` Release Scaling, Memory Leaks, Tests & GUI Verification
+
+- **`dustgone doctor --json`:** `DustSegANE.mlmodelc` **`637 / 684` ops (`93.1%`) ANE**, `47` GPU, **`0` CPU** (`aneFraction = 0.9312866`); `dustgone --version` = `dustgone 0.8.0`; `plutil -lint` `OK`; bundle size **`230 MB`**.
+- **24 MP & 60 MP 16-bit TIFF Clean (`taskpolicy -b -c background nice -n 15`, `--profile autoMaterial --backend hybrid`):**
+  - **24 MP (`6000×4000`, 16-bit):** `66.11 s` wall, max RSS **`2.00 GiB`** (`2,148,712,448 B`), peak memory footprint **`2.11 GiB`** (`2,264,861,312 B`), `sourceBitDepth: 16`.
+  - **60 MP (`9504×6336`, 16-bit):** `142.07 s` wall, max RSS **`2.22 GiB`** (`2,382,544,896 B`), peak memory footprint **`2.39 GiB`** (`2,568,735,624 B`), `sourceBitDepth: 16`.
+- **Memory Leaks (`/usr/bin/leaks --atExit` on 12 MP Release `dustgone clean`):** `139,204` nodes malloced, **`0 leaks for 0 total leaked bytes`** (`1.0G` phys footprint, `1.7G` peak).
+- **Live GUI Verification:** `--gui-functional-test` (`idleUpdateNSViewCount=0`, `hitTested=21/22 popUps=2 sliders=6 clicked=6 errors=[]`) and `--verify-windowgroup-inspector` (`passed=true hitTested=21 popUps=2 clicked=6 idleUpdates=0 errors=[]`), refreshed Light/Dark EN/RU + Split + Zoom screenshots in `docs/screenshots/`.
+- **Full Unit & Integration Tests:** **`66 / 66` PASS** (`swift test -j 2 --parallel --num-workers 2`, `0` failures).
+
+---
+
+# Historical `v0.6.0` Benchmark & Diagnostics Summary
+
+Measured **serially** on Release `0.6.0` (`229 MB`) under throttled execution (`taskpolicy -b -c background nice -n 15`, `OMP_NUM_THREADS=2`, macOS `27.2.1` on Apple M2 Pro / `16.0 GB` RAM):
 
 ### 0A. `v0.6.0` `MLComputePlan` Dispatch (`dustgone doctor`)
 

@@ -150,6 +150,12 @@ struct DustGoneSwiftUIApp: App {
                 }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
                 .disabled(viewModel.galleryItems.isEmpty)
+
+                Button(L("menu.batch_export_full_auto")) {
+                    viewModel.openFullAutoBatchExport()
+                }
+                .keyboardShortcut("e", modifiers: [.command, .shift, .option])
+                .disabled(viewModel.galleryItems.isEmpty)
             }
 
             CommandGroup(replacing: .undoRedo) {
