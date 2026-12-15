@@ -464,6 +464,17 @@ public enum ProtectionMaps: Sendable {
             iyy[i] = gy * gy * w
         }
 
+        var rawEnergy = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            rawEnergy[i] = ixx[i] + iyy[i]
+        }
+        let eNum = MorphologyEngine.boxFilter(rawEnergy, width: width, height: height, radius: 2)
+        let eDen = MorphologyEngine.boxFilter(weights, width: width, height: height, radius: 2)
+        var eFine = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            eFine[i] = eNum[i] / max(eDen[i], 0.08)
+        }
+
         let jxx = MorphologyEngine.gaussianBlurFast(ixx, width: width, height: height, sigma: 4.5)
         let jxy = MorphologyEngine.gaussianBlurFast(ixy, width: width, height: height, sigma: 4.5)
         let jyy = MorphologyEngine.gaussianBlurFast(iyy, width: width, height: height, sigma: 4.5)
@@ -480,42 +491,76 @@ public enum ProtectionMaps: Sendable {
         var tangentY = [Float](repeating: 0, count: count)
         var shield = [Float](repeating: 0, count: count)
 
-        for i in 0..<count {
-            let invW = 1.0 / max(jw[i], 0.08)
-            let a = jxx[i] * invW
-            let b = jxy[i] * invW
-            let c = jyy[i] * invW
-            let trace = a + c
-            let diff = a - c
-            let disc = sqrt(diff * diff + 4.0 * b * b)
-            let lPlus = 0.5 * (trace + disc)
-            let lMinus = 0.5 * (trace - disc)
+        let textureWeight: Float = settings.preservePeriodicRidges ? 1.0 : 0.35
+        eFine.withUnsafeBufferPointer { efPtr in
+            guard let ef = efPtr.baseAddress else { return }
+            let flankDistances: (Float, Float, Float) = (11.0, 15.0, 19.0)
+            let inv3: Float = 1.0 / 3.0
 
-            let denom = lPlus + lMinus
-            let coh: Float
-            if denom > 1e-8 {
-                let ratio = (lPlus - lMinus) / denom
-                coh = ratio * ratio
-            } else {
-                coh = 0
-            }
-            coherence[i] = coh
+            for y in 0..<height {
+                let row = y * width
+                let fy = Float(y)
+                for x in 0..<width {
+                    let i = row + x
+                    let invW = 1.0 / max(jw[i], 0.08)
+                    let a = jxx[i] * invW
+                    let b = jxy[i] * invW
+                    let c = jyy[i] * invW
+                    let trace = a + c
+                    let diff = a - c
+                    let disc = sqrt(diff * diff + 4.0 * b * b)
+                    let lPlus = 0.5 * (trace + disc)
+                    let lMinus = 0.5 * (trace - disc)
 
-            // Dominant gradient angle theta_grad from broader tensor; striation/ridge tangent is perpendicular
-            let tDiff = txx[i] - tyy[i]
-            let thetaGrad = 0.5 * atan2(2.0 * txy[i], tDiff)
-            let tx = -sin(thetaGrad)
-            let ty = cos(thetaGrad)
-            tangentX[i] = tx
-            tangentY[i] = ty
+                    let denom = lPlus + lMinus
+                    let coh: Float
+                    if denom > 1e-8 {
+                        let ratio = (lPlus - lMinus) / denom
+                        coh = ratio * ratio
+                    } else {
+                        coh = 0
+                    }
+                    coherence[i] = coh
 
-            // Energy gate avoids amplifying flat-surface sensor noise into high coherence
-            let energyGate = smoothstep(0.000005, 0.000030, trace)
-            let baseStrength = coh * energyGate
-            if settings.preservePeriodicRidges {
-                shield[i] = baseStrength
-            } else {
-                shield[i] = baseStrength * 0.35
+                    // Dominant gradient angle theta_grad from broader tensor; striation/ridge tangent is perpendicular
+                    let tDiff = txx[i] - tyy[i]
+                    let thetaGrad = 0.5 * atan2(2.0 * txy[i], tDiff)
+                    let tx = -sin(thetaGrad)
+                    let ty = cos(thetaGrad)
+                    tangentX[i] = tx
+                    tangentY[i] = ty
+
+                    // Energy gate avoids amplifying flat-surface sensor noise into high coherence
+                    let energyGate = smoothstep(0.000005, 0.000030, trace)
+                    var baseStrength = coh * energyGate
+                    if baseStrength > 0.01 {
+                        // Verify anisotropic texture persists along perpendicular flanks so isolated
+                        // curved hairs on smooth matte/glossy surfaces cannot hijack textureShield.
+                        let nx = -ty
+                        let ny = tx
+                        let fx = Float(x)
+
+                        let px0 = min(max(Int((fx + flankDistances.0 * nx).rounded()), 0), width - 1)
+                        let py0 = min(max(Int((fy + flankDistances.0 * ny).rounded()), 0), height - 1)
+                        let px1 = min(max(Int((fx + flankDistances.1 * nx).rounded()), 0), width - 1)
+                        let py1 = min(max(Int((fy + flankDistances.1 * ny).rounded()), 0), height - 1)
+                        let px2 = min(max(Int((fx + flankDistances.2 * nx).rounded()), 0), width - 1)
+                        let py2 = min(max(Int((fy + flankDistances.2 * ny).rounded()), 0), height - 1)
+                        let sidePlus = (ef[py0 * width + px0] + ef[py1 * width + px1] + ef[py2 * width + px2]) * inv3
+
+                        let mx0 = min(max(Int((fx - flankDistances.0 * nx).rounded()), 0), width - 1)
+                        let my0 = min(max(Int((fy - flankDistances.0 * ny).rounded()), 0), height - 1)
+                        let mx1 = min(max(Int((fx - flankDistances.1 * nx).rounded()), 0), width - 1)
+                        let my1 = min(max(Int((fy - flankDistances.1 * ny).rounded()), 0), height - 1)
+                        let mx2 = min(max(Int((fx - flankDistances.2 * nx).rounded()), 0), width - 1)
+                        let my2 = min(max(Int((fy - flankDistances.2 * ny).rounded()), 0), height - 1)
+                        let sideMinus = (ef[my0 * width + mx0] + ef[my1 * width + mx1] + ef[my2 * width + mx2]) * inv3
+
+                        let flankEnergy = max(sidePlus, sideMinus)
+                        baseStrength *= smoothstep(0.000005, 0.000025, flankEnergy)
+                    }
+                    shield[i] = baseStrength * textureWeight
+                }
             }
         }
 

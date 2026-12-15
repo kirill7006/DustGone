@@ -778,6 +778,7 @@ public enum DefectDetector: Sendable {
         var defocusConfirmedVotes: Int = 0
         var smudgeVerifiedVotes: Int = 0
         var smudgeConfirmedVotes: Int = 0
+        var isIsolatedDarkHairRescue: Bool = false
     }
 
     private struct TileDetectionOutput: Sendable {
@@ -980,7 +981,7 @@ public enum DefectDetector: Sendable {
         try Task.checkCancellation()
         let hairStart = CFAbsoluteTimeGetCurrent()
         let effectiveHairSens = highRecallMode ? max(0.72, min(1.0, settings.hairSensitivity + 0.12)) : settings.hairSensitivity
-        let hairScales = (max(buffer.width, buffer.height) >= 2048 || highRecallMode || (max(buffer.width, buffer.height) >= 1024 && settings.defocusDustSensitivity >= 0.45))
+        let hairScales = (max(buffer.width, buffer.height) >= 2048 || highRecallMode || settings.hairSensitivity >= 0.40 || (max(buffer.width, buffer.height) >= 1024 && settings.defocusDustSensitivity >= 0.45))
             ? HairDetector.extendedScales
             : HairDetector.standardScales
         let hair = HairDetector.detect(
@@ -999,7 +1000,7 @@ public enum DefectDetector: Sendable {
 
         // Multi-scale White & Black Top-Hat on destriped luma for bright/dark dust (scoped to free temp buffers)
         let enableCoarseRescue = highRecallMode || (aneMaps != nil && settings.defocusDustSensitivity >= 0.40)
-        let (wthMax, bthMax, wth4): ([Float], [Float], [Float]) = {
+        let (wthMax, bthMax, wth4, bthSmall): ([Float], [Float], [Float], [Float]) = {
             let w4 = MorphologyEngine.whiteTopHat(analysisLuma, width: w, height: h, radius: 4, usePyramidForLargeRadii: false)
             let wth10 = MorphologyEngine.whiteTopHat(analysisLuma, width: w, height: h, radius: 10, usePyramidForLargeRadii: false)
             let wth18 = MorphologyEngine.whiteTopHat(analysisLuma, width: w, height: h, radius: 18, usePyramidForLargeRadii: false)
@@ -1010,12 +1011,14 @@ public enum DefectDetector: Sendable {
 
             var wm = [Float](repeating: 0, count: count)
             var bm = [Float](repeating: 0, count: count)
+            var bs = highRecallMode ? [Float](repeating: 0, count: count) : []
             if highRecallMode {
                 let wth26 = MorphologyEngine.whiteTopHat(analysisLuma, width: w, height: h, radius: 26, usePyramidForLargeRadii: false)
                 let bth26 = MorphologyEngine.blackTopHat(analysisLuma, width: w, height: h, radius: 26, usePyramidForLargeRadii: false)
                 for i in 0..<count {
                     wm[i] = max(max(w4[i], wth10[i]), max(wth18[i], wth26[i]))
                     bm[i] = max(max(bth4[i], bth10[i]), max(bth18[i], bth26[i]))
+                    bs[i] = max(bth4[i], bth10[i])
                 }
             } else {
                 for i in 0..<count {
@@ -1023,7 +1026,7 @@ public enum DefectDetector: Sendable {
                     bm[i] = max(bth4[i], max(bth10[i], bth18[i]))
                 }
             }
-            return (wm, bm, highRecallMode ? [] : w4)
+            return (wm, bm, highRecallMode ? [] : w4, bs)
         }()
 
         let zWhite = robustZWithNoiseCap(
@@ -1174,6 +1177,7 @@ public enum DefectDetector: Sendable {
         let hasAnySpecMask = hasSpecBright || hasSpecDark || hasSpecHair || hasSpecDefocusUncertain
         let hasBrightHairMask = settings.dustLightDetection && !hair.brightHairMask.isEmpty
         let hasDarkHairMask = settings.dustDarkDetection && !hair.darkHairMask.isEmpty
+        let allowCurvedDarkHairPre = settings.hairSensitivity > 0.05 && settings.dustDarkDetection
 
         // Full 8-connected ANE hysteresis flood-fill over coreRect matching DustSegANEDetector.extractCandidates
         let aneHystStart = CFAbsoluteTimeGetCurrent()
@@ -1597,9 +1601,11 @@ public enum DefectDetector: Sendable {
                                                                                 let aneActive = (hystCls != 0) && (ts[tIdx] < 0.65 || aneProt < 0.25)
                                                                                 let isUltraCleanCompact = (role != 0 && (role & 4) == 0 && bn[tIdx] < 0.002
                                                                                     && es[tIdx] < 0.12 && ts[tIdx] < 0.12 && xs[tIdx] < 0.20
+                                                                                    && aneProt < 0.35
                                                                                     && zBest >= 5.5 && cBest >= 0.12)
                                                                                 let isUltraCleanHair = ((role & 4) != 0 && bn[tIdx] < 0.002
                                                                                     && es[tIdx] < 0.20 && ts[tIdx] < 0.12
+                                                                                    && aneProt < 0.35
                                                                                     && zBest >= 5.5 && cBest >= 0.14)
                                                                                 let isZeroShieldTexturedDust = (role != 0 && ((role & 4) == 0 || cBest >= 0.16)
                                                                                     && bn[tIdx] < 0.045
@@ -1823,7 +1829,7 @@ public enum DefectDetector: Sendable {
                         pixelZ[nCore] = zWhite[tIdx]
                         pixelContrast[nCore] = wthMax[tIdx]
                         dustQueue.append((nCore, entry.dist + 1))
-                    } else if wantDark && zBlack[tIdx] >= growZThresh && bthMax[tIdx] >= minAmp {
+                    } else if wantDark && zBlack[tIdx] >= growZThresh && bthMax[tIdx] >= minAmp && (!highRecallMode || bthSmall[tIdx] >= 0.006 || bthMax[tIdx] < 0.08) {
                         fgMask.set(nx, ny, true)
                         pixelRole[nCore] = 2
                         pixelZ[nCore] = zBlack[tIdx]
@@ -2434,6 +2440,339 @@ public enum DefectDetector: Sendable {
                 smudgeVerifiedVotes: smudgeVerifiedVotes,
                 smudgeConfirmedVotes: smudgeConfirmedVotes
             ))
+        }
+
+        // Isolated Curved Dark-Hair Rescue Pass (.hybrid only): runs on a separate BitMask so curved interior
+        // dark hairs can connect end-to-end without polluting Pass A's fgMask or merging bezel grooves with nearby specks.
+        if isHybridPass && allowCurvedDarkHairPre && hasDarkHairMask, let aMaps = aneMaps {
+            var dhMask = BitMask(width: cw, height: ch)
+            for cy in 0..<ch {
+                let ty = coreLocalY0 + cy
+                let tileRow = ty * w
+                for cx in 0..<cw {
+                    let tx = coreLocalX0 + cx
+                    let tIdx = tileRow + tx
+                    guard effectiveZone[tIdx] != 0 else { continue }
+                    if hasDigitProtect && specOut.digitProtectMask[tx, ty] { continue }
+                    guard hair.darkHairMask[tx, ty] else { continue }
+                    guard maps.textShield[tIdx] < 0.08,
+                          maps.edgeShield[tIdx] < 0.05,
+                          maps.edgeBand16[tIdx] < 0.08,
+                          maps.specularShield[tIdx] < 0.45 else { continue }
+                    if !highRecallMode && settings.preservePeriodicRidges
+                        && maps.isAlignedWithTexture(tx: hair.orientationX[tIdx], ty: hair.orientationY[tIdx], at: tIdx, toleranceDegrees: 15.0, minTextureShield: 0.25) {
+                        continue
+                    }
+                    if !highRecallMode && settings.edgeProtectionStrength >= 0.25
+                        && maps.isAlignedWithEdge(tx: hair.orientationX[tIdx], ty: hair.orientationY[tIdx], at: tIdx, toleranceDegrees: 32.0, minEdgeBand: 0.10) {
+                        continue
+                    }
+                    guard zBlack[tIdx] >= 2.4 && bthMax[tIdx] >= 0.020 && hair.ridgeStrength[tIdx] >= 2.0 else {
+                        continue
+                    }
+                    let aneHairBacked = aMaps.hair[tIdx] >= 0.12 && aMaps.protect[tIdx] < 0.35
+                    let cleanInteriorHair = maps.edgeShield[tIdx] < 0.03
+                        && maps.edgeBand16[tIdx] < 0.05
+                        && maps.textShield[tIdx] < 0.05
+                        && bgNoise[tIdx] < 0.012
+                    guard aneHairBacked || cleanInteriorHair else { continue }
+                    dhMask.set(cx, cy, true)
+                }
+            }
+
+            if !dhMask.isEmpty {
+                var dhVisited = [UInt8](repeating: 0, count: coreCount)
+                for startIdx in 0..<coreCount {
+                    let sx = startIdx % cw
+                    let sy = startIdx / cw
+                    guard dhVisited[startIdx] == 0, dhMask[sx, sy] else { continue }
+
+                    dhVisited[startIdx] = 1
+                    queue.removeAll(keepingCapacity: true)
+                    compIndices.removeAll(keepingCapacity: true)
+                    queue.append(startIdx)
+                    var head = 0
+                    var minX = cw, minY = ch, maxX = -1, maxY = -1
+                    var touchesSeam = false
+                    var newPixels = 0
+
+                    while head < queue.count {
+                        let cur = queue[head]
+                        head += 1
+                        compIndices.append(cur)
+                        let cx = cur % cw
+                        let cy = cur / cw
+                        if cx < minX { minX = cx }
+                        if cx > maxX { maxX = cx }
+                        if cy < minY { minY = cy }
+                        if cy > maxY { maxY = cy }
+                        if (hasLeftSeam && cx == 0) ||
+                           (hasRightSeam && cx == cw - 1) ||
+                           (hasTopSeam && cy == 0) ||
+                           (hasBottomSeam && cy == ch - 1) {
+                            touchesSeam = true
+                        }
+                        if pixelRole[cur] == 0 {
+                            newPixels += 1
+                        }
+                        for (dx, dy) in offsets {
+                            let nx = cx + dx
+                            let ny = cy + dy
+                            guard nx >= 0, nx < cw, ny >= 0, ny < ch else { continue }
+                            let nIdx = ny * cw + nx
+                            if dhVisited[nIdx] == 0 && dhMask[nx, ny] {
+                                dhVisited[nIdx] = 1
+                                queue.append(nIdx)
+                            }
+                        }
+                    }
+
+                    var area = compIndices.count
+                    var bw = maxX - minX + 1
+                    var bh = maxY - minY + 1
+                    var localMask = BitMask(width: bw, height: bh)
+                    for p in compIndices {
+                        localMask.set((p % cw) - minX, (p / cw) - minY, true)
+                    }
+
+                    if !touchesSeam && max(bw, bh) >= 85 {
+                        let seamGeom = measureShapeGeometry(mask: localMask, area: area)
+                        var bthSum: Float = 0
+                        for p in compIndices {
+                            let tx = coreLocalX0 + (p % cw)
+                            let ty = coreLocalY0 + (p / cw)
+                            bthSum += bthMax[ty * w + tx]
+                        }
+                        let meanBth = bthSum / Float(max(1, area))
+                        let isRulerStraightSeamComp = seamGeom.aspectRatio >= 14.0
+                            && seamGeom.perpRMS <= 1.05
+                            && seamGeom.maxPerpDev <= 2.4
+                            && meanBth >= 0.25
+                        if isRulerStraightSeamComp {
+                            let seamGlobal = PixelRect(
+                                x: coreRect.x + minX,
+                                y: coreRect.y + minY,
+                                width: bw,
+                                height: bh
+                            )
+                            let seamExpanded = seamGlobal.expanded(by: 3, clampedToWidth: buffer.width, height: buffer.height)
+                            candidates.removeAll { c in
+                                guard !c.isIsolatedDarkHairRescue,
+                                      c.darkVotes >= c.brightVotes,
+                                      c.area < 400,
+                                      !c.bounds.intersection(seamExpanded).isEmpty else {
+                                    return false
+                                }
+                                let cb = c.bounds
+                                for sy in 0..<cb.height {
+                                    let gy = cb.y + sy
+                                    for sx in 0..<cb.width where c.localMask[sx, sy] {
+                                        let gx = cb.x + sx
+                                        for dy in -3...3 {
+                                            let ly = (gy + dy) - seamGlobal.y
+                                            guard ly >= 0, ly < bh else { continue }
+                                            for dx in -3...3 {
+                                                let lx = (gx + dx) - seamGlobal.x
+                                                if lx >= 0, lx < bw, localMask[lx, ly] {
+                                                    return true
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                return false
+                            }
+                            continue
+                        }
+                    }
+
+                    guard touchesSeam || (area >= 40 && area <= 6500 && newPixels >= 30) else {
+                        continue
+                    }
+
+                    if !touchesSeam {
+                        guard max(bw, bh) >= 45 else {
+                            continue
+                        }
+                        let geom = measureShapeGeometry(mask: localMask, area: area)
+                        guard geom.perpRMS >= 3.0,
+                              geom.meanWidth <= 6.2,
+                              geom.circularity < 0.22,
+                              geom.aspectRatio >= 2.5 else {
+                            continue
+                        }
+
+                        // 1-pixel contrast-gated shoulder expansion on verified curved dark hairs
+                        let baseIndices = compIndices
+                        var expandedIndices: [Int] = []
+                        expandedIndices.reserveCapacity(baseIndices.count)
+                        for p in baseIndices {
+                            let cx = p % cw
+                            let cy = p / cw
+                            for (dx, dy) in offsets {
+                                let nx = cx + dx
+                                let ny = cy + dy
+                                guard nx >= 0, nx < cw, ny >= 0, ny < ch else { continue }
+                                let nIdx = ny * cw + nx
+                                guard dhVisited[nIdx] == 0 else { continue }
+                                let tx = coreLocalX0 + nx
+                                let ty = coreLocalY0 + ny
+                                let tIdx = ty * w + tx
+                                guard effectiveZone[tIdx] != 0 else { continue }
+                                if hasDigitProtect && specOut.digitProtectMask[tx, ty] { continue }
+                                guard maps.textShield[tIdx] < 0.08,
+                                      maps.edgeShield[tIdx] < 0.05,
+                                      maps.edgeBand16[tIdx] < 0.08,
+                                      bthMax[tIdx] >= 0.015,
+                                      zBlack[tIdx] >= 1.6 else { continue }
+                                dhVisited[nIdx] = 2
+                                expandedIndices.append(nIdx)
+                                if nx < minX { minX = nx }
+                                if nx > maxX { maxX = nx }
+                                if ny < minY { minY = ny }
+                                if ny > maxY { maxY = ny }
+                            }
+                        }
+                        if !expandedIndices.isEmpty {
+                            compIndices.append(contentsOf: expandedIndices)
+                            area = compIndices.count
+                            bw = maxX - minX + 1
+                            bh = maxY - minY + 1
+                            localMask = BitMask(width: bw, height: bh)
+                            for p in compIndices {
+                                localMask.set((p % cw) - minX, (p / cw) - minY, true)
+                            }
+                        }
+                    }
+
+                    var sumZ: Float = 0, maxZ: Float = 0
+                    var sumEdge: Float = 0, sumEdgeBand16: Float = 0
+                    var sumEdgeTanX: Float = 0, sumEdgeTanY: Float = 0
+                    var refEdgeTanX: Float = 0, refEdgeTanY: Float = 0
+                    var hasEdgeTanRef = false
+                    var sumText: Float = 0, sumTexture: Float = 0, sumSpecular: Float = 0
+                    var sumCrossTex: Float = 0, sumRawContrast: Float = 0
+                    var sumChromaContrast: Float = 0, sumBilateralSym: Float = 0, sumBgNoise: Float = 0
+                    var sumTexTanX: Float = 0, sumTexTanY: Float = 0
+                    var refTexTanX: Float = 0, refTexTanY: Float = 0
+                    var hasTexTanRef = false
+                    var sumAneProtect: Float = 0, maxAneProtect: Float = 0
+                    var sumAneDefect: Float = 0, maxAneDefect: Float = 0
+                    var aneSeedVotes = 0, aneActiveVotes = 0
+                    var sumAneActive: Float = 0, aneHairVotes = 0
+
+                    for p in compIndices {
+                        let cx = p % cw
+                        let cy = p / cw
+                        let tx = coreLocalX0 + cx
+                        let ty = coreLocalY0 + cy
+                        let tIdx = ty * w + tx
+                        let zVal = max(hair.ridgeStrength[tIdx], zBlack[tIdx])
+                        let cVal = max(0.025, bthMax[tIdx])
+                        sumZ += zVal
+                        if zVal > maxZ { maxZ = zVal }
+                        sumRawContrast += cVal
+                        sumChromaContrast += chromaAnomaly[tIdx]
+                        sumBgNoise += bgNoise[tIdx]
+                        sumBilateralSym += symmetricBaselineRatio(
+                            luma: analysisLuma, width: w, height: h,
+                            x: tx, y: ty, isBright: false,
+                            scales: [5.0, 11.0, 19.0, 28.0]
+                        )
+                        sumEdge += maps.edgeShield[tIdx]
+                        let eb16 = maps.edgeBand16[tIdx]
+                        sumEdgeBand16 += eb16
+                        if eb16 > 0.05 {
+                            var etx = maps.edgeTangentX[tIdx]
+                            var ety = maps.edgeTangentY[tIdx]
+                            if !hasEdgeTanRef {
+                                refEdgeTanX = etx; refEdgeTanY = ety; hasEdgeTanRef = true
+                            } else if etx * refEdgeTanX + ety * refEdgeTanY < 0 {
+                                etx = -etx; ety = -ety
+                            }
+                            sumEdgeTanX += etx * eb16
+                            sumEdgeTanY += ety * eb16
+                        }
+                        sumText += maps.textShield[tIdx]
+                        sumTexture += maps.textureShield[tIdx]
+                        sumSpecular += maps.specularShield[tIdx]
+                        if hasDir && zDir[tIdx] >= zDustThresh * 0.78 {
+                            sumCrossTex += 1.0
+                        }
+                        var ttx = maps.textureTangentX[tIdx]
+                        var tty = maps.textureTangentY[tIdx]
+                        if !hasTexTanRef {
+                            refTexTanX = ttx; refTexTanY = tty; hasTexTanRef = true
+                        } else if ttx * refTexTanX + tty * refTexTanY < 0 {
+                            ttx = -ttx; tty = -tty
+                        }
+                        sumTexTanX += ttx
+                        sumTexTanY += tty
+
+                        let pProt = aMaps.protect[tIdx]
+                        let pB = settings.dustLightDetection ? aMaps.brightDust[tIdx] : 0.0
+                        let pD = settings.dustDarkDetection ? aMaps.darkDust[tIdx] : 0.0
+                        let pH = aMaps.hair[tIdx]
+                        let pDef = max(pB, max(pD, pH))
+                        sumAneProtect += pProt
+                        if pProt > maxAneProtect { maxAneProtect = pProt }
+                        sumAneDefect += pDef
+                        if pDef > maxAneDefect { maxAneDefect = pDef }
+                        if let thresh = aneThresholds {
+                            if pDef >= thresh.hairSeedThresh { aneSeedVotes += 1 }
+                            if pDef >= thresh.hairGrowThresh {
+                                aneActiveVotes += 1
+                                sumAneActive += pDef
+                                aneHairVotes += 1
+                            }
+                        }
+                    }
+
+                    let globalBounds = PixelRect(
+                        x: coreRect.x + minX,
+                        y: coreRect.y + minY,
+                        width: bw,
+                        height: bh
+                    )
+                    candidates.append(TileCandidate(
+                        bounds: globalBounds,
+                        localMask: localMask,
+                        area: area,
+                        brightVotes: 0,
+                        darkVotes: area,
+                        hairVotes: area,
+                        smudgeVotes: 0,
+                        sumZ: sumZ,
+                        maxZ: maxZ,
+                        sumEdge: sumEdge,
+                        sumEdgeBand16: sumEdgeBand16,
+                        sumEdgeTanX: sumEdgeTanX,
+                        sumEdgeTanY: sumEdgeTanY,
+                        sumText: sumText,
+                        sumTexture: sumTexture,
+                        sumSpecular: sumSpecular,
+                        sumCrossTexture: sumCrossTex,
+                        sumRawContrast: sumRawContrast,
+                        sumChromaContrast: sumChromaContrast,
+                        sumBilateralSym: sumBilateralSym,
+                        sumBgNoise: sumBgNoise,
+                        sumTexTanX: sumTexTanX,
+                        sumTexTanY: sumTexTanY,
+                        touchesInternalSeam: touchesSeam,
+                        sumAneProtect: sumAneProtect,
+                        maxAneProtect: maxAneProtect,
+                        sumAneDefect: sumAneDefect,
+                        maxAneDefect: maxAneDefect,
+                        aneSeedVotes: aneSeedVotes,
+                        aneActiveVotes: aneActiveVotes,
+                        sumAneActive: sumAneActive,
+                        aneBrightVotes: 0,
+                        aneDarkVotes: 0,
+                        aneHairVotes: aneHairVotes,
+                        isIsolatedDarkHairRescue: true
+                    ))
+                }
+            }
         }
 
         if highRecallMode && candidates.count > maxProposalsPerTile {
@@ -3124,6 +3463,7 @@ public enum DefectDetector: Sendable {
             let aExp = a.bounds.expanded(by: 1, clampedToWidth: imageWidth, height: imageHeight)
             for j in (i + 1)..<n {
                 let b = seamItems[j]
+                if a.isIsolatedDarkHairRescue != b.isIsolatedDarkHairRescue { continue }
                 if aExp.intersection(b.bounds).isEmpty { continue }
                 if masksAre8Adjacent(a, b) {
                     unite(i, j)
@@ -3305,7 +3645,8 @@ public enum DefectDetector: Sendable {
                 defocusUncertainVotes: defocusUncertainVotes,
                 defocusConfirmedVotes: defocusConfirmedVotes,
                 smudgeVerifiedVotes: smudgeVerifiedVotes,
-                smudgeConfirmedVotes: smudgeConfirmedVotes
+                smudgeConfirmedVotes: smudgeConfirmedVotes,
+                isIsolatedDarkHairRescue: group[0].isIsolatedDarkHairRescue
             ))
         }
 
@@ -3342,6 +3683,11 @@ public enum DefectDetector: Sendable {
         let clampedBounds: PixelRect
         let area: Int
         let aspectRatio: Float
+        let circularity: Float
+        let meanWidth: Float
+        let perpRMS: Float
+        let maxPerpDev: Float
+        let isRulerStraightDarkSeam: Bool
         let meanZ: Float
         let meanRawContrast: Float
         let meanChromaContrast: Float
@@ -3474,6 +3820,16 @@ public enum DefectDetector: Sendable {
             passesClassical = false
         }
 
+        let isRulerStraightDarkSeam = (defectType == .hairOrLint || geom.aspectRatio >= 4.0)
+            && item.darkVotes >= item.brightVotes
+            && maxSpan >= 85
+            && geom.perpRMS <= 1.05
+            && geom.maxPerpDev <= 2.6
+            && (meanRawContrast >= 0.25 || meanEdge >= 0.14 || meanEdgeBand16 >= 0.25 || (maxSpan >= 130 && geom.perpRMS <= 0.95))
+        if isRulerStraightDarkSeam {
+            passesClassical = false
+        }
+
         let effectiveZ = 0.72 * meanZ + 0.28 * min(item.maxZ, meanZ * 1.65)
         let zDiff = effectiveZ - settings.minContrastSigma * 0.68
         let snrScore = 1.0 / (1.0 + exp(-0.78 * zDiff))
@@ -3486,6 +3842,13 @@ public enum DefectDetector: Sendable {
         let hairBonus: Float = (defectType == .hairOrLint && geom.skeletonLength >= 18.0) ? 0.08 : 0.0
         let smudgeBonus: Float = (defectType == .smudge && item.area >= 300) ? 0.07 : 0.0
 
+        let verifiedCurvedThinHair = defectType == .hairOrLint
+            && geom.meanWidth <= (item.isIsolatedDarkHairRescue ? 8.5 : 6.2)
+            && geom.circularity < (item.isIsolatedDarkHairRescue ? 0.26 : 0.25)
+            && geom.perpRMS >= 2.5
+            && meanText < 0.12
+            && meanEdge < 0.08
+            && !isRulerStraightDarkSeam
         let verifiedCrossEdgeHair = defectType == .hairOrLint
             && hairFrac >= 0.55
             && meanEdge < 0.15
@@ -3493,6 +3856,7 @@ public enum DefectDetector: Sendable {
             && maxSpan < 250
             && item.area < 1400
         if !verifiedCrossEdgeHair
+            && !verifiedCurvedThinHair
             && ((maxSpan >= 250 && (item.area >= 1400 || geom.aspectRatio >= 3.8))
                 || (maxSpan >= 190 && meanEdgeBand16 >= 0.30 && (item.area >= 1200 || geom.aspectRatio >= 3.8))) {
             passesClassical = false
@@ -3561,6 +3925,11 @@ public enum DefectDetector: Sendable {
             clampedBounds: item.bounds.clamped(toWidth: imageWidth, height: imageHeight),
             area: item.area,
             aspectRatio: geom.aspectRatio,
+            circularity: geom.circularity,
+            meanWidth: geom.meanWidth,
+            perpRMS: geom.perpRMS,
+            maxPerpDev: geom.maxPerpDev,
+            isRulerStraightDarkSeam: isRulerStraightDarkSeam,
             meanZ: meanZ,
             meanRawContrast: meanRawContrast,
             meanChromaContrast: meanChromaContrast,
@@ -3624,6 +3993,8 @@ public enum DefectDetector: Sendable {
         if useDenseANEFusion {
             let minPossiblePromoteGate: Float = 0.34
             let maxPossibleProtCompGate: Float = 0.58
+            var poolIsDarkHairRescue: [Bool] = []
+            poolIsDarkHairRescue.reserveCapacity(validItems.count)
 
             for entry in validItems {
                 let item = entry.item
@@ -3641,7 +4012,7 @@ public enum DefectDetector: Sendable {
                 let meanBilateralSym = item.sumBilateralSym / fArea
 
                 // Text header / logo shield (strict protectMask & Display Digits Protect already excluded per-pixel)
-                if meanText >= 0.35 && (aneCore < minPossiblePromoteGate || aneProtMean >= 0.25) {
+                if !item.isIsolatedDarkHairRescue && meanText >= 0.35 && (aneCore < minPossiblePromoteGate || aneProtMean >= 0.25) {
                     continue
                 }
 
@@ -3663,11 +4034,13 @@ public enum DefectDetector: Sendable {
 
                 // Path 1: Confident DustSegANE Primary (NEVER dropped by legacy passesClassicalGuards/meanBgNoise/meanEdge vetoes)
                 // Guard only against aligned periodic FDM ridge wave artifacts when preservePeriodicRidges is active.
-                if (aneCore >= minPossiblePromoteGate) && (aneProtMean < maxPossibleProtCompGate) {
+                if !item.isIsolatedDarkHairRescue && (aneCore >= minPossiblePromoteGate) && (aneProtMean < maxPossibleProtCompGate) {
                     let shapeGeom: ShapeGeometry? = (e.area >= 80)
                         ? measureShapeGeometry(mask: item.localMask, area: item.area)
                         : nil
 
+                    var path1Type = e.defectType
+                    var path1RecAlgo = e.recommendedAlgorithm
                     if item.aneActiveVotes > 0 {
                         let isElongatedThinHair = e.aspectRatio >= 2.3
                             && (shapeGeom?.meanWidth ?? 2.0) < 6.8
@@ -3681,22 +4054,22 @@ public enum DefectDetector: Sendable {
                                 && e.area <= 115
                                 && bboxFill >= 0.52)
                         if e.defectType == .smudge && (e.area >= 180 || item.smudgeConfirmedVotes >= 60) {
-                            finalType = .smudge
+                            path1Type = .smudge
                         } else if (!isCompactRoundBlob && e.defectType == .hairOrLint && (e.area < 80 || isElongatedThinHair))
                             || (!isCompactRoundBlob && isElongatedThinHair && item.aneHairVotes * 3 >= item.aneActiveVotes)
                         {
-                            finalType = .hairOrLint
+                            path1Type = .hairOrLint
                         } else if item.aneBrightVotes > item.aneDarkVotes {
-                            finalType = .brightDust
+                            path1Type = .brightDust
                         } else if item.aneDarkVotes > item.aneBrightVotes {
-                            finalType = .darkDust
+                            path1Type = .darkDust
                         } else if isCompactRoundBlob {
-                            finalType = item.brightVotes >= item.darkVotes ? .brightDust : .darkDust
+                            path1Type = item.brightVotes >= item.darkVotes ? .brightDust : .darkDust
                         } else if e.defectType == .hairOrLint && e.area >= 80 && !isElongatedThinHair {
-                            finalType = .darkDust
+                            path1Type = .darkDust
                         }
-                        finalRecAlgo = recommendedAlgorithm(
-                            for: finalType,
+                        path1RecAlgo = recommendedAlgorithm(
+                            for: path1Type,
                             area: e.area,
                             meanTexture: e.meanTexture,
                             settings: settings
@@ -3709,19 +4082,19 @@ public enum DefectDetector: Sendable {
                         && item.compactTangentVotes == 0
                         && crossTexFrac < 0.15
                         && e.meanRawContrast < 0.08
-                        && (finalType != .hairOrLint || e.texAlignDot >= 0.93)
+                        && (path1Type != .hairOrLint || e.texAlignDot >= 0.93)
 
-                    var macroOK = !isAlignedPeriodicRidgeWave
+                    var macroOK = !isAlignedPeriodicRidgeWave && !e.isRulerStraightDarkSeam
                     // Thick-blob macro cavity & bevel-glint guard (leaves specks <= 115 px, clean smooth bright bokeh & thin hairs untouched)
-                    if macroOK && finalType != .hairOrLint && e.area >= 120 {
+                    if macroOK && path1Type != .hairOrLint && e.area >= 120 {
                         let mw = shapeGeom?.meanWidth
                             ?? Float(e.area) / max(1.0, Float(max(e.clampedBounds.width, e.clampedBounds.height)))
-                        let hasMacroContext = (finalType == .darkDust && (aneProtMean >= 0.08 || meanEdgeBand16 >= 0.16 || meanEdge >= 0.16 || mw >= 5.5))
-                            || (finalType != .darkDust && (aneProtMean >= 0.24 || meanEdgeBand16 >= 0.30 || meanEdge >= 0.24))
+                        let hasMacroContext = (path1Type == .darkDust && (aneProtMean >= 0.08 || meanEdgeBand16 >= 0.16 || meanEdge >= 0.16 || mw >= 5.5))
+                            || (path1Type != .darkDust && (aneProtMean >= 0.24 || meanEdgeBand16 >= 0.30 || meanEdge >= 0.24))
                         if mw >= 4.8 && hasMacroContext {
                             if e.area >= 220 {
                                 macroOK = (aneCore >= 0.92 && aneProtMean < 0.08 && meanEdgeBand16 < 0.16 && meanEdge < 0.16)
-                            } else if finalType == .darkDust && e.aspectRatio < 2.2 && mw >= 5.5 && aneCore < 0.95 {
+                            } else if path1Type == .darkDust && e.aspectRatio < 2.2 && mw >= 5.5 && aneCore < 0.95 {
                                 macroOK = false
                             } else {
                                 macroOK = (aneCore >= 0.88 && aneProtMean < 0.12 && meanEdgeBand16 < 0.20 && meanEdge < 0.20)
@@ -3730,7 +4103,7 @@ public enum DefectDetector: Sendable {
                     }
                     // Structural geometry vetoes for dense ANE fusion (keeps compact specks & thin hairs intact)
                     if macroOK
-                        && finalType != .brightDust
+                        && path1Type != .brightDust
                         && e.area >= 140
                         && e.aspectRatio < 2.2
                         && (aneProtMean >= 0.18 || (meanEdgeBand16 >= 0.35 && e.meanZ < 4.5))
@@ -3739,8 +4112,8 @@ public enum DefectDetector: Sendable {
                     }
                     if macroOK && e.area >= 280 {
                         let geomB = shapeGeom ?? measureShapeGeometry(mask: item.localMask, area: item.area)
-                        let isThinCurvilinearHair = (finalType == .hairOrLint && e.aspectRatio >= 3.0 && geomB.meanWidth < 6.8 && geomB.circularity < 0.28)
-                        let protGate: Float = (finalType == .brightDust) ? 0.24 : 0.16
+                        let isThinCurvilinearHair = (path1Type == .hairOrLint && e.aspectRatio >= 3.0 && geomB.meanWidth < 6.8 && geomB.circularity < 0.28 && !e.isRulerStraightDarkSeam)
+                        let protGate: Float = (path1Type == .brightDust) ? 0.24 : 0.16
                         if !isThinCurvilinearHair
                             && geomB.meanWidth >= 4.8
                             && (aneProtMean >= protGate || meanEdgeBand16 >= 0.35 || meanEdge >= 0.25)
@@ -3752,7 +4125,7 @@ public enum DefectDetector: Sendable {
                         && max(e.clampedBounds.width, e.clampedBounds.height) >= 120
                     {
                         let geomC = shapeGeom ?? measureShapeGeometry(mask: item.localMask, area: item.area)
-                        let isThinCurvilinearHair = (finalType == .hairOrLint && e.aspectRatio >= 3.0 && geomC.meanWidth < 6.8 && geomC.circularity < 0.28)
+                        let isThinCurvilinearHair = (path1Type == .hairOrLint && e.aspectRatio >= 3.0 && geomC.meanWidth < 6.8 && geomC.circularity < 0.28 && !e.isRulerStraightDarkSeam)
                         if (!isThinCurvilinearHair && geomC.meanWidth >= 4.8 && (aneProtMean >= 0.12 || meanEdgeBand16 >= 0.28))
                             || (e.area >= 800 && aneProtMean >= 0.30)
                         {
@@ -3761,7 +4134,7 @@ public enum DefectDetector: Sendable {
                     }
                     // Universal macro bevel / casing-seam invariant: non-smudge blobs >= 550 px with thick bounding-diagonal span >= 6.8 px
                     // are molded seams, corner highlights, or wall rims (real specks < 550 px; thin hairs <= 4.9 px even when curved).
-                    if macroOK && e.area >= 550 && finalType != .smudge {
+                    if macroOK && e.area >= 550 && path1Type != .smudge {
                         let diagSpan = max(1.0, hypot(Float(e.clampedBounds.width), Float(e.clampedBounds.height)))
                         let thickApprox = Float(e.area) / diagSpan
                         if thickApprox >= 6.8 {
@@ -3770,6 +4143,8 @@ public enum DefectDetector: Sendable {
                     }
 
                     if macroOK {
+                        finalType = path1Type
+                        finalRecAlgo = path1RecAlgo
                         passesPath1Guards = true
                         allowPhysBoost = e.passesClassicalGuards
                             && aneProtMean < 0.28
@@ -3787,14 +4162,19 @@ public enum DefectDetector: Sendable {
                     && (e.aspectRatio < 2.0)
                     && (meanBgNoise < 0.002)
                     && (meanEdge < 0.12 && meanEdgeBand16 < 0.25 && meanText < 0.12 && e.meanTexture < 0.20)
+                    && (aneProtMean < 0.35)
                     && (e.meanZ >= 5.5 && e.meanRawContrast >= 0.12)
                     && (meanBilateralSym >= 0.50 && e.passesClassicalGuards)
 
+                let hairTextLimit: Float = (aneCore < 0.45) ? 0.10 : 0.14
+                let maxSpanCand = max(e.clampedBounds.width, e.clampedBounds.height)
                 let crossTexFrac2 = item.sumCrossTexture / fArea
                 let isUltraCleanHairCandidate = (e.defectType == .hairOrLint)
-                    && (e.area >= 8)
+                    && !e.isRulerStraightDarkSeam
+                    && (e.area >= 16 && maxSpanCand >= 16 && e.aspectRatio >= 2.2)
+                    && (e.meanWidth <= 6.8 && e.circularity < 0.30)
                     && (meanBgNoise < 0.002)
-                    && (meanEdge < 0.20 && meanText < 0.12)
+                    && (meanEdge < 0.20 && meanText < hairTextLimit && aneProtMean < 0.35)
                     && (e.meanZ >= 5.5 && e.meanRawContrast >= 0.14)
                     && (e.meanTexture < 0.25 || (crossTexFrac2 >= 0.25 && e.texAlignDot < 0.88))
                     && e.passesClassicalGuards
@@ -3817,11 +4197,35 @@ public enum DefectDetector: Sendable {
                     && (meanBilateralSym >= 0.42 && e.passesClassicalGuards)
 
                 let isJointANEPhysicsHair = (e.defectType == .hairOrLint)
-                    && (e.area >= 8 && e.area <= 1800)
-                    && (e.aspectRatio >= 2.4)
-                    && (meanEdge < 0.22 && meanText < 0.18 && aneProtMean < 0.28)
+                    && !e.isRulerStraightDarkSeam
+                    && (e.area >= 14 && e.area <= 1800)
+                    && (e.aspectRatio >= 2.4 && maxSpanCand >= 16)
+                    && (e.meanWidth <= 6.8 && e.circularity < 0.32)
+                    && (meanEdge < 0.22 && meanText < hairTextLimit && aneProtMean < 0.28)
                     && (aneDefMax >= 0.28 && e.meanZ >= 2.0 && e.meanRawContrast >= 0.015)
                     && (e.meanTexture < 0.25 || (crossTexFrac2 >= 0.22 && e.texAlignDot < 0.88))
+                    && e.passesClassicalGuards
+
+                let hairFracCand = Float(item.hairVotes) / fArea
+                let diagSpanCand = max(1.0, hypot(Float(e.clampedBounds.width), Float(e.clampedBounds.height)))
+                let thickApproxCand = Float(e.area) / diagSpanCand
+                let isCurvilinearDarkHairCandidate = (e.defectType == .hairOrLint)
+                    && item.darkVotes >= item.brightVotes
+                    && hairFracCand >= 0.45
+                    && e.area >= 40 && e.area <= 8500
+                    && e.meanWidth <= 8.5
+                    && e.circularity < 0.26
+                    && thickApproxCand < 8.5
+                    && !e.isRulerStraightDarkSeam
+                    && meanText < 0.08
+                    && meanEdge < 0.05
+                    && meanEdgeBand16 < 0.08
+                    && e.perpRMS >= 3.0
+                    && maxSpanCand >= 45
+                    && e.aspectRatio >= 2.5
+                    && (e.meanTexture < 0.22 || (crossTexFrac2 >= 0.25 && e.texAlignDot < 0.85))
+                    && ((aneDefMax >= 0.14 && aneProtMean < 0.35 && e.meanZ >= 2.0 && e.meanRawContrast >= 0.015)
+                        || (meanBgNoise < 0.012 && e.perpRMS >= 4.5 && maxSpanCand >= 70 && hairFracCand >= 0.50 && e.meanZ >= 2.5 && e.meanRawContrast >= 0.020))
                     && e.passesClassicalGuards
 
                 let isVerifiedHybridSmudge = settings.smudgeSensitivity > 0.05
@@ -3842,12 +4246,17 @@ public enum DefectDetector: Sendable {
                     }
                 }
 
-                let passesPath2 = isUltraCleanCompactSpeck
-                    || isZeroShieldTexturedSpeck
-                    || isUltraCleanHairCandidate
-                    || isJointANEPhysicsSpeck
-                    || isJointANEPhysicsHair
-                    || isVerifiedHybridSmudge
+                let passesPath2: Bool
+                if item.isIsolatedDarkHairRescue {
+                    passesPath2 = isCurvilinearDarkHairCandidate
+                } else {
+                    passesPath2 = isUltraCleanCompactSpeck
+                        || isZeroShieldTexturedSpeck
+                        || isUltraCleanHairCandidate
+                        || isJointANEPhysicsSpeck
+                        || isJointANEPhysicsHair
+                        || isVerifiedHybridSmudge
+                }
                 guard passesPath1Guards || passesPath2 else { continue }
 
                 let semClass = DustPatchClassifier.semanticClass(from: finalType)
@@ -3891,6 +4300,72 @@ public enum DefectDetector: Sendable {
                     usesClassicalFallback: passesPath2,
                     baseConfidence: 0.0
                 ))
+                poolIsDarkHairRescue.append(item.isIsolatedDarkHairRescue)
+            }
+
+            // Absorb overlapping smaller non-rescue stubs (such as ANE endpoints) into verified dark-hair rescue chains
+            if poolIsDarkHairRescue.contains(true) {
+                var dropMask = [Bool](repeating: false, count: cachedPool.count)
+                let rescueIndices = cachedPool.indices.filter { poolIsDarkHairRescue[$0] }
+                for rIdx in rescueIndices {
+                    var rCand = cachedPool[rIdx].baseCandidate
+                    for sIdx in cachedPool.indices where !poolIsDarkHairRescue[sIdx] && !dropMask[sIdx] {
+                        let sCand = cachedPool[sIdx].baseCandidate
+                        guard sCand.area < rCand.area else { continue }
+                        let rb = rCand.bounds
+                        let rExp = rb.expanded(by: 1, clampedToWidth: imageWidth, height: imageHeight)
+                        guard !rExp.intersection(sCand.bounds).isEmpty else { continue }
+
+                        var overlap = 0
+                        let sb = sCand.bounds
+                        for sy in 0..<sb.height {
+                            let gy = sb.y + sy
+                            for sx in 0..<sb.width where sCand.localMask[sx, sy] {
+                                let gx = sb.x + sx
+                                var touchesR = false
+                                for dy in -1...1 where !touchesR {
+                                    let ry = (gy + dy) - rb.y
+                                    guard ry >= 0, ry < rCand.localMask.height else { continue }
+                                    for dx in -1...1 {
+                                        let rx = (gx + dx) - rb.x
+                                        if rx >= 0, rx < rCand.localMask.width, rCand.localMask[rx, ry] {
+                                            touchesR = true
+                                            break
+                                        }
+                                    }
+                                }
+                                if touchesR { overlap += 1 }
+                            }
+                        }
+                        if overlap >= 16 || overlap * 4 >= sCand.area {
+                            let mergedRect = rCand.bounds.union(sCand.bounds)
+                            var mergedMask = BitMask(width: mergedRect.width, height: mergedRect.height)
+                            mergedMask.union(
+                                rCand.localMask,
+                                offsetX: rCand.bounds.x - mergedRect.x,
+                                offsetY: rCand.bounds.y - mergedRect.y
+                            )
+                            mergedMask.union(
+                                sCand.localMask,
+                                offsetX: sCand.bounds.x - mergedRect.x,
+                                offsetY: sCand.bounds.y - mergedRect.y
+                            )
+                            rCand.bounds = mergedRect
+                            rCand.localMask = mergedMask
+                            rCand.area = mergedMask.setPixelCount
+                            dropMask[sIdx] = true
+                        }
+                    }
+                    cachedPool[rIdx].baseCandidate = rCand
+                }
+                if dropMask.contains(true) {
+                    var filtered: [CachedDetectionCandidate] = []
+                    filtered.reserveCapacity(cachedPool.count)
+                    for (i, entry) in cachedPool.enumerated() where !dropMask[i] {
+                        filtered.append(entry)
+                    }
+                    cachedPool = filtered
+                }
             }
 
             let evaluated = sortCandidates(cachedPool.compactMap { evaluateCachedCandidate($0, settings: settings) })
@@ -3905,6 +4380,9 @@ public enum DefectDetector: Sendable {
             aneItems.reserveCapacity(validItems.count)
             for entry in validItems {
                 let e = entry.eval
+                if e.isRulerStraightDarkSeam {
+                    continue
+                }
                 if settings.preservePeriodicRidges
                     && e.meanTexture >= 0.55
                     && e.texAlignDot >= 0.965
@@ -4201,13 +4679,15 @@ public enum DefectDetector: Sendable {
         let meanWidth: Float
         let majorAxisX: Float
         let majorAxisY: Float
+        let perpRMS: Float
+        let maxPerpDev: Float
     }
 
     private static func measureShapeGeometry(mask: BitMask, area: Int) -> ShapeGeometry {
         let w = mask.width
         let h = mask.height
         guard w > 0, h > 0, area > 0 else {
-            return ShapeGeometry(circularity: 1, aspectRatio: 1, skeletonLength: 1, meanWidth: 1, majorAxisX: 1, majorAxisY: 0)
+            return ShapeGeometry(circularity: 1, aspectRatio: 1, skeletonLength: 1, meanWidth: 1, majorAxisX: 1, majorAxisY: 0, perpRMS: 0, maxPerpDev: 0)
         }
 
         var sumX = 0.0
@@ -4252,7 +4732,8 @@ public enum DefectDetector: Sendable {
         let diff = cxx - cyy
         let disc = sqrt(diff * diff + 4.0 * cxy * cxy)
         let eigMax = max(0.08, 0.5 * (trace + disc))
-        let eigMin = max(0.08, 0.5 * (trace - disc))
+        let rawEigMin = max(0.0, 0.5 * (trace - disc))
+        let eigMin = max(0.08, rawEigMin)
         let aspectRatio = Float(sqrt(eigMax / eigMin))
 
         let evx = cxy
@@ -4274,6 +4755,17 @@ public enum DefectDetector: Sendable {
             majorY = 0.0
         }
 
+        let normX = Double(-majorY)
+        let normY = Double(majorX)
+        var maxPerpDev = 0.0
+        for y in 0..<h {
+            for x in 0..<w where mask[x, y] {
+                let d = abs((Double(x) - mx) * normX + (Double(y) - my) * normY)
+                if d > maxPerpDev { maxPerpDev = d }
+            }
+        }
+        let perpRMS = Float(sqrt(rawEigMin))
+
         let pSq = Float(max(1, perimeter * perimeter))
         let circularity = min(1.0, 4.0 * Float.pi * Float(area) / pSq)
 
@@ -4292,7 +4784,9 @@ public enum DefectDetector: Sendable {
             skeletonLength: skelLen,
             meanWidth: meanWidth,
             majorAxisX: majorX,
-            majorAxisY: majorY
+            majorAxisY: majorY,
+            perpRMS: perpRMS,
+            maxPerpDev: Float(maxPerpDev)
         )
     }
 
