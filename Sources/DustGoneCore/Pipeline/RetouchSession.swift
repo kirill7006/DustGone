@@ -1162,6 +1162,53 @@ public actor RetouchSession {
     }
 
     @discardableResult
+    public func applySmartSmudgeSpot(
+        at center: MaskPoint,
+        radius: Float = 28.0,
+        options: RestorationOptions = RestorationOptions(),
+        recordFeedback: Bool = true
+    ) async throws -> PixelRect {
+        try Task.checkCancellation()
+        let spot = MaskProcessor.smartSmudgeSpotMask(
+            in: workingBuffer,
+            center: center,
+            radius: radius
+        )
+        guard !spot.rect.isEmpty, !spot.localMask.isEmpty else { return .zero }
+
+        manualBrushMask.union(spot.localMask, offsetX: spot.rect.x, offsetY: spot.rect.y)
+        var smudgeOpts = options
+        if smudgeOpts.algorithmOverride != .lamaCoreML {
+            smudgeOpts.algorithmOverride = nil
+        }
+        try await applyManualRegionEdit(
+            label: "Smudge Heal",
+            bounds: spot.rect,
+            localMask: spot.localMask,
+            defectType: .smudge,
+            algorithm: .patchTexture,
+            options: smudgeOpts
+        )
+        if recordFeedback {
+            recordCalibrationSample(
+                positive: true,
+                feature: featureVectorForManualRegion(bounds: spot.rect, mask: spot.localMask, defectType: .smudge)
+            )
+        }
+        recordedManualActions.append(EditHistoryRecord(
+            kind: .smudgeSpot,
+            xPoints: [center.x],
+            yPoints: [center.y],
+            radius: radius,
+            algorithm: nil,
+            maskExpansion: options.maskExpansion,
+            restorationIntensity: options.restorationIntensity,
+            allowML: options.allowML
+        ))
+        return spot.rect
+    }
+
+    @discardableResult
     public func applyHairTrace(
         guidePoints: [MaskPoint],
         brushWidth: Float = 2.5,
@@ -1671,6 +1718,12 @@ public actor RetouchSession {
                     at: pts[0],
                     searchRadius: action.radius,
                     algorithm: action.algorithm,
+                    options: opts
+                )
+            case .smudgeSpot:
+                _ = try await applySmartSmudgeSpot(
+                    at: pts[0],
+                    radius: action.radius,
                     options: opts
                 )
             case .hairTrace:

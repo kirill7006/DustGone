@@ -58,7 +58,12 @@
 "tool.brush" = "Mask Brush";
 "tool.eraser" = "Mask Eraser";
 "tool.spot_heal" = "Spot Heal";
+"tool.smudge_spot" = "Smudge Heal";
 "tool.hair_trace" = "Hair Trace";
+"hud.defect_nav_prev" = "Previous Defect";
+"hud.defect_nav_next" = "Next Defect";
+"hud.defect_nav_toggle" = "Enable / Disable Defect";
+"hud.defect_nav_close" = "Hide Defect HUD";
 "tool.brush_size" = "Brush Size";
 "tool.auto_brush_size" = "Auto Brush Size";
 "tool.edge_sensitivity" = "Edge Sensitivity";

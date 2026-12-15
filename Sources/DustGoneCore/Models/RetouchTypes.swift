@@ -868,6 +868,7 @@ public struct EditHistoryRecord: Codable, Equatable, Sendable {
         case brush
         case eraser
         case spotHeal
+        case smudgeSpot
         case hairTrace
     }
 

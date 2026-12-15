@@ -147,8 +147,10 @@ public struct PhotoCanvasNSView: NSViewRepresentable {
             visualChanged = true
         }
 
-        if let focusID = viewModel.focusRequestID, focusID != context.coordinator.lastHandledFocusID {
+        if let focusID = viewModel.focusRequestID,
+           (focusID != context.coordinator.lastHandledFocusID || viewModel.focusRequestSeq != context.coordinator.lastHandledFocusSeq) {
             context.coordinator.lastHandledFocusID = focusID
+            context.coordinator.lastHandledFocusSeq = viewModel.focusRequestSeq
             if let cand = viewModel.candidates.first(where: { $0.id == focusID }) {
                 nsView.focus(on: cand.bounds)
                 visualChanged = true
@@ -169,6 +171,7 @@ public struct PhotoCanvasNSView: NSViewRepresentable {
     public final class Coordinator {
         var viewModel: AppViewModel
         var lastHandledFocusID: UUID?
+        var lastHandledFocusSeq: Int = 0
         var lastReportedZoomMode: ZoomMode?
         var lastReportedEffectiveZoom: CGFloat = -1
         var lastReportedFitZoom: CGFloat = -1
@@ -204,6 +207,9 @@ public struct PhotoCanvasNSView: NSViewRepresentable {
             }
             view.onSpotHeal = { [weak self] pt in
                 self?.viewModel.applySpotHeal(at: pt)
+            }
+            view.onSmudgeSpot = { [weak self] pt in
+                self?.viewModel.applySmartSmudgeSpot(at: pt)
             }
             view.onHairTrace = { [weak self] points in
                 self?.viewModel.applyHairTrace(guidePoints: points)
@@ -364,6 +370,7 @@ public final class PhotoCanvasAppKitView: NSView {
     var onBrushStroke: (([MaskPoint]) -> Void)?
     var onEraserStroke: (([MaskPoint]) -> Void)?
     var onSpotHeal: ((MaskPoint) -> Void)?
+    var onSmudgeSpot: ((MaskPoint) -> Void)?
     var onHairTrace: (([MaskPoint]) -> Void)?
     var onAutoBrushStroke: (([MaskPoint], ZoneKind, Bool) -> Void)?
     var onSAM2Click: ((MaskPoint, Bool) -> Void)?
@@ -1255,7 +1262,7 @@ public final class PhotoCanvasAppKitView: NSView {
         case .hairTrace:
             strokeColor = NSColor(srgbRed: 1.0, green: 0.72, blue: 0.0, alpha: 0.85)
             lineW = max(2.0, CGFloat(max(1.5, brushRadius * 0.35)) * scale)
-        case .panInspect, .spotHeal, .sam2Click, .sampleDust:
+        case .panInspect, .spotHeal, .smudgeSpot, .sam2Click, .sampleDust:
             ctx.restoreGState()
             return
         }
@@ -1304,6 +1311,9 @@ public final class PhotoCanvasAppKitView: NSView {
         case .spotHeal:
             radiusPts = max(6.0, CGFloat(brushRadius) * 1.4 * scale)
             ringColor = NSColor.white.withAlphaComponent(0.95)
+        case .smudgeSpot:
+            radiusPts = max(10.0, CGFloat(brushRadius) * 2.2 * scale)
+            ringColor = NSColor(srgbRed: 0.30, green: 0.88, blue: 0.92, alpha: 0.95)
         case .hairTrace:
             radiusPts = max(3.0, CGFloat(max(2.0, brushRadius * 0.5)) * scale)
             ringColor = NSColor.white.withAlphaComponent(0.95)
@@ -1386,6 +1396,8 @@ public final class PhotoCanvasAppKitView: NSView {
         switch activeTool {
         case .spotHeal:
             onSpotHeal?(imgPt)
+        case .smudgeSpot:
+            onSmudgeSpot?(imgPt)
         case .sampleDust:
             onSampleDust?(imgPt)
         case .sam2Click:
@@ -1475,7 +1487,7 @@ public final class PhotoCanvasAppKitView: NSView {
             onEraserStroke?(points)
         case .hairTrace:
             onHairTrace?(points)
-        case .spotHeal, .sam2Click, .sampleDust, .panInspect:
+        case .spotHeal, .smudgeSpot, .sam2Click, .sampleDust, .panInspect:
             break
         }
     }

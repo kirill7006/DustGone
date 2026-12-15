@@ -58,7 +58,12 @@
 "tool.brush" = "Кисть маски";
 "tool.eraser" = "Ластик";
 "tool.spot_heal" = "Точечная коррекция";
+"tool.smudge_spot" = "Удаление пятна";
 "tool.hair_trace" = "Трассировка ворсинки";
+"hud.defect_nav_prev" = "Предыдущий дефект";
+"hud.defect_nav_next" = "Следующий дефект";
+"hud.defect_nav_toggle" = "Включить / отключить дефект";
+"hud.defect_nav_close" = "Скрыть панель навигации";
 "tool.brush_size" = "Размер кисти";
 "tool.auto_brush_size" = "Размер автокисти";
 "tool.edge_sensitivity" = "Чувствительность к контурам";

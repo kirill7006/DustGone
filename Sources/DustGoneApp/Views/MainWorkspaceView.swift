@@ -303,6 +303,17 @@ public struct MainWorkspaceView: View {
                     .allowsHitTesting(false)
                 }
 
+                if viewModel.selectedCandidatePositionText != nil && viewModel.activeItem != nil {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            defectJumpHUD
+                                .padding(12)
+                        }
+                        Spacer()
+                    }
+                }
+
                 if viewModel.mode == .semiAutomatic && !viewModel.uncertainCandidates.isEmpty {
                     semiAutoReviewBar
                         .padding(.bottom, 16)
@@ -362,7 +373,7 @@ public struct MainWorkspaceView: View {
     }
 
     private var studioToolStrip: some View {
-        let retouchTools: [WorkspaceTool] = [.panInspect, .spotHeal, .hairTrace, .maskBrush, .maskEraser, .sampleDust]
+        let retouchTools: [WorkspaceTool] = [.panInspect, .spotHeal, .smudgeSpot, .hairTrace, .maskBrush, .maskEraser, .sampleDust]
         let zoneTools: [WorkspaceTool] = [.autoMaskBrush, .protectBrush, .sam2Click]
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 10) {
@@ -515,6 +526,73 @@ public struct MainWorkspaceView: View {
         .padding(36)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    @ViewBuilder
+    private var defectJumpHUD: some View {
+        if let posText = viewModel.selectedCandidatePositionText,
+           let current = viewModel.selectedCandidateID.flatMap({ id in viewModel.candidates.first(where: { $0.id == id }) }) {
+            let label = current.semanticClass == .unknown
+                ? L("defect.\(current.type.rawValue)")
+                : L("semantic.\(current.semanticClass.rawValue)")
+            HStack(spacing: 8) {
+                Button {
+                    viewModel.selectAdjacentCandidate(step: -1)
+                } label: {
+                    Image(systemName: "chevron.left")
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .help("\(L("hud.defect_nav_prev")) (⇧Tab)")
+                .accessibilityLabel(L("hud.defect_nav_prev"))
+
+                Text("#\(posText)")
+                    .font(.caption.monospacedDigit().weight(.semibold))
+
+                Text("• \(label) (\(current.area) px)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Button {
+                    viewModel.toggleSelectedCandidateEnabled()
+                } label: {
+                    Label("X", systemImage: current.isEnabled ? "checkmark.circle.fill" : "circle.slash")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(current.isEnabled ? Color.green : Color.secondary)
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .help("\(L("hud.defect_nav_toggle")) (X)")
+                .accessibilityLabel(L("hud.defect_nav_toggle"))
+
+                Button {
+                    viewModel.selectAdjacentCandidate(step: 1)
+                } label: {
+                    Image(systemName: "chevron.right")
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .help("\(L("hud.defect_nav_next")) (Tab)")
+                .accessibilityLabel(L("hud.defect_nav_next"))
+
+                Button {
+                    viewModel.selectedCandidateID = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .help(L("hud.defect_nav_close"))
+                .accessibilityLabel(L("hud.defect_nav_close"))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(.regularMaterial, in: Capsule())
+            .shadow(color: .black.opacity(0.18), radius: 8, y: 2)
+            .accessibilityIdentifier("canvas.defect_jump_hud")
+        }
     }
 
     private var semiAutoReviewBar: some View {
@@ -972,6 +1050,11 @@ private struct WindowKeyMonitorView: NSViewRepresentable {
                 guard event.type == .keyDown else { return event }
 
                 switch event.keyCode {
+                case 48: // Tab / Shift+Tab -> Navigate detected defects in reading order
+                    guard !viewModel.candidates.isEmpty else { return event }
+                    let step = event.modifierFlags.contains(.shift) ? -1 : 1
+                    viewModel.selectAdjacentCandidate(step: step)
+                    return nil
                 case 123: // Left arrow
                     viewModel.selectAdjacentGalleryItem(step: -1)
                     return nil
@@ -1022,6 +1105,15 @@ private struct WindowKeyMonitorView: NSViewRepresentable {
                 case ("j", _), (_, 38):
                     viewModel.activeTool = .spotHeal
                     return nil
+                case ("o", _), (_, 31):
+                    viewModel.activeTool = .smudgeSpot
+                    return nil
+                case ("x", _), (_, 7):
+                    if viewModel.selectedCandidateID != nil {
+                        viewModel.toggleSelectedCandidateEnabled()
+                        return nil
+                    }
+                    return event
                 case ("l", _), (_, 37):
                     viewModel.activeTool = .hairTrace
                     return nil

@@ -17,6 +17,7 @@ public enum WorkspaceTool: String, CaseIterable, Identifiable, Sendable {
     case maskBrush
     case maskEraser
     case spotHeal
+    case smudgeSpot
     case hairTrace
 
     public var id: String { rawValue }
@@ -31,6 +32,7 @@ public enum WorkspaceTool: String, CaseIterable, Identifiable, Sendable {
         case .maskBrush: return "paintbrush.pointed"
         case .maskEraser: return "eraser"
         case .spotHeal: return "wand.and.stars"
+        case .smudgeSpot: return "drop.halffull"
         case .hairTrace: return "scribble.variable"
         }
     }
@@ -55,6 +57,7 @@ public enum WorkspaceTool: String, CaseIterable, Identifiable, Sendable {
         case .maskBrush: return L("tool.brush")
         case .maskEraser: return L("tool.eraser")
         case .spotHeal: return L("tool.spot_heal")
+        case .smudgeSpot: return L("tool.smudge_spot")
         case .hairTrace: return L("tool.hair_trace")
         }
     }
@@ -69,6 +72,7 @@ public enum WorkspaceTool: String, CaseIterable, Identifiable, Sendable {
         case .maskBrush: return "B"
         case .maskEraser: return "E"
         case .spotHeal: return "J"
+        case .smudgeSpot: return "O"
         case .hairTrace: return "L"
         }
     }
@@ -336,6 +340,7 @@ public enum RecordedManualAction: Sendable {
     case brush(points: [MaskPoint], radius: Float)
     case eraser(points: [MaskPoint], radius: Float)
     case spotHeal(center: MaskPoint, searchRadius: Float)
+    case smudgeSpot(center: MaskPoint, radius: Float)
     case hairTrace(guidePoints: [MaskPoint], brushWidth: Float)
 }
 
@@ -409,6 +414,7 @@ public final class AppViewModel {
     public var showPixelGridAtHighZoom: Bool = true
     public var selectedCandidateID: UUID?
     public var focusRequestID: UUID?
+    public var focusRequestSeq: Int = 0
 
     // MARK: - Copy / Apply Clipboard
     public var copiedEditClipboard: CopiedEditClipboard?
@@ -522,6 +528,25 @@ public final class AppViewModel {
 
     public var confirmedCandidates: [DefectCandidate] {
         candidates.filter { $0.tier == .confirmed && isTypeFilterEnabled($0.type) }
+    }
+
+    public var readingOrderCandidates: [DefectCandidate] {
+        candidates
+            .filter { isTypeFilterEnabled($0.type) }
+            .sorted { lhs, rhs in
+                let rowL = lhs.bounds.y / 48
+                let rowR = rhs.bounds.y / 48
+                if rowL != rowR { return rowL < rowR }
+                if lhs.bounds.x != rhs.bounds.x { return lhs.bounds.x < rhs.bounds.x }
+                return lhs.id.uuidString < rhs.id.uuidString
+            }
+    }
+
+    public var selectedCandidatePositionText: String? {
+        guard let selectedID = selectedCandidateID else { return nil }
+        let list = readingOrderCandidates
+        guard let idx = list.firstIndex(where: { $0.id == selectedID }) else { return nil }
+        return "\(idx + 1)/\(list.count)"
     }
 
     public var canUndo: Bool {
@@ -1063,6 +1088,13 @@ public final class AppViewModel {
                 options: opts,
                 recordFeedback: false
             )
+        case let .smudgeSpot(center, radius):
+            _ = try await session.applySmartSmudgeSpot(
+                at: center,
+                radius: radius,
+                options: opts,
+                recordFeedback: false
+            )
         case let .hairTrace(guidePoints, brushWidth):
             _ = try await session.applyHairTrace(
                 guidePoints: guidePoints,
@@ -1520,17 +1552,37 @@ public final class AppViewModel {
         }
     }
 
+    public func selectAdjacentCandidate(step: Int) {
+        let list = readingOrderCandidates
+        guard !list.isEmpty else { return }
+        if let current = selectedCandidateID,
+           let idx = list.firstIndex(where: { $0.id == current }) {
+            let nextIdx = ((idx + step) % list.count + list.count) % list.count
+            selectedCandidateID = list[nextIdx].id
+        } else {
+            selectedCandidateID = step >= 0 ? list[0].id : list[list.count - 1].id
+        }
+        focusRequestID = selectedCandidateID
+        focusRequestSeq &+= 1
+    }
+
+    public func toggleSelectedCandidateEnabled() {
+        guard let id = selectedCandidateID else { return }
+        toggleCandidate(id: id)
+    }
+
     public func selectAdjacentUncertain(step: Int) {
         let list = uncertainCandidates
         guard !list.isEmpty else { return }
         if let current = selectedCandidateID,
            let idx = list.firstIndex(where: { $0.id == current }) {
-            let nextIdx = (idx + step + list.count) % list.count
+            let nextIdx = ((idx + step) % list.count + list.count) % list.count
             selectedCandidateID = list[nextIdx].id
         } else {
             selectedCandidateID = list[0].id
         }
         focusRequestID = selectedCandidateID
+        focusRequestSeq &+= 1
     }
 
     public func triageSelectedUncertainAndAdvance(approved: Bool) {
@@ -1550,6 +1602,7 @@ public final class AppViewModel {
             let nextIdx = (currentIdx + 1) % list.count
             selectedCandidateID = list[nextIdx].id
             focusRequestID = selectedCandidateID
+            focusRequestSeq &+= 1
         } else {
             selectedCandidateID = target.id
         }
@@ -1993,6 +2046,32 @@ public final class AppViewModel {
                     at: point,
                     searchRadius: searchRadius,
                     algorithm: algo,
+                    options: opts
+                )
+                await self.refreshSessionOutputs(session: session, generation: gen)
+                if let itemID = self.activeItemID, let snap = self.snapshot {
+                    self.updateGalleryCounts(id: itemID, snapshot: snap)
+                }
+                await self.saveCurrentEditState()
+            } catch {
+                self.lastErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func applySmartSmudgeSpot(at point: MaskPoint) {
+        guard let session else { return }
+        let radius = max(16.0, brushRadius * 2.2)
+        recordedManualActions.append(.smudgeSpot(center: point, radius: radius))
+
+        let gen = sessionGeneration
+        let opts = currentRestorationOptions()
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await session.applySmartSmudgeSpot(
+                    at: point,
+                    radius: radius,
                     options: opts
                 )
                 await self.refreshSessionOutputs(session: session, generation: gen)

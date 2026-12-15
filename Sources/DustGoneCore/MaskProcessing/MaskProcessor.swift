@@ -16,6 +16,7 @@ public struct ManualMaskStroke: Codable, Identifiable, Equatable, Sendable {
         case brush
         case eraser
         case spotHeal
+        case smudgeSpot
         case hairTrace
     }
 
@@ -592,6 +593,159 @@ public enum MaskProcessor: Sendable {
             height: tight.height
         )
         return (globalRect, cropped, isBright ? .brightDust : .darkDust)
+    }
+
+    /// Adaptive smudge-spot mask estimation around a click point using multi-channel CIE L*a*b*
+    /// smooth background residuals and outer-ring robust MAD thresholding.
+    public static func smartSmudgeSpotMask(
+        in buffer: ImageBuffer16,
+        center: MaskPoint,
+        radius: Float = 28.0
+    ) -> (rect: PixelRect, localMask: BitMask) {
+        let r = max(8.0, min(140.0, radius))
+        let pad = max(24, Int(ceil(r * 2.5)))
+        let roiRect = PixelRect(
+            x: Int(center.x.rounded()) - pad,
+            y: Int(center.y.rounded()) - pad,
+            width: pad * 2 + 1,
+            height: pad * 2 + 1
+        ).clamped(toWidth: buffer.width, height: buffer.height)
+
+        guard !roiRect.isEmpty else {
+            return (.zero, BitMask(width: 0, height: 0))
+        }
+
+        let w = roiRect.width
+        let h = roiRect.height
+        let count = w * h
+        let roi = buffer.extractFloat32ROI(rect: roiRect)
+        let (lStar, labA, labB) = LocalTangentField.computeCIELab(roi: roi)
+
+        let sigma = max(8.0, r * 0.65)
+        let bgL = MorphologyEngine.gaussianBlurFast(lStar, width: w, height: h, sigma: sigma)
+        let bgA = MorphologyEngine.gaussianBlurFast(labA, width: w, height: h, sigma: sigma)
+        let bgB = MorphologyEngine.gaussianBlurFast(labB, width: w, height: h, sigma: sigma)
+
+        var resp = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            let dl = abs(lStar[i] - bgL[i])
+            let da = labA[i] - bgA[i]
+            let db = labB[i] - bgB[i]
+            let dc = hypot(da, db)
+            resp[i] = hypot(dl, 0.55 * dc)
+        }
+
+        let lxCenter = min(max(Int(center.x.rounded()) - roiRect.x, 0), w - 1)
+        let lyCenter = min(max(Int(center.y.rounded()) - roiRect.y, 0), h - 1)
+        let searchR = max(2, min(8, Int(ceil(r * 0.35))))
+
+        var bestIdx = lyCenter * w + lxCenter
+        var peakResp: Float = -1.0
+        for dy in -searchR...searchR {
+            let ny = lyCenter + dy
+            guard ny >= 0, ny < h else { continue }
+            for dx in -searchR...searchR where dx * dx + dy * dy <= searchR * searchR {
+                let nx = lxCenter + dx
+                guard nx >= 0, nx < w else { continue }
+                let idx = ny * w + nx
+                if resp[idx] > peakResp {
+                    peakResp = resp[idx]
+                    bestIdx = idx
+                }
+            }
+        }
+
+        // Estimate outer-ring MAD noise floor (annulus [1.5*r .. 2.3*r])
+        let rInnerSq = (1.5 * r) * (1.5 * r)
+        let rOuterSq = (2.3 * r) * (2.3 * r)
+        var ringVals: [Float] = []
+        ringVals.reserveCapacity(count / 2)
+        for y in 0..<h {
+            let dy = Float(y - lyCenter)
+            for x in 0..<w {
+                let dx = Float(x - lxCenter)
+                let d2 = dx * dx + dy * dy
+                if d2 >= rInnerSq && d2 <= rOuterSq {
+                    ringVals.append(resp[y * w + x])
+                }
+            }
+        }
+        let ringSigma: Float
+        if !ringVals.isEmpty {
+            ringVals.sort()
+            let med = ringVals[ringVals.count / 2]
+            var devs = ringVals.map { abs($0 - med) }
+            devs.sort()
+            ringSigma = max(0.002, devs[devs.count / 2] * 1.4826)
+        } else {
+            ringSigma = 0.004
+        }
+
+        var mask = BitMask(width: w, height: h)
+        let minPeak = max(0.012, 1.8 * ringSigma)
+        let maxGrowDistSq = (r * 1.45) * (r * 1.45)
+        if peakResp >= minPeak {
+            let floorThresh = max(0.012, max(0.28 * peakResp, 1.8 * ringSigma))
+            var visited = [UInt8](repeating: 0, count: count)
+            var queue = [bestIdx]
+            visited[bestIdx] = 1
+            var head = 0
+            while head < queue.count {
+                let cur = queue[head]
+                head += 1
+                let cx = cur % w
+                let cy = cur / w
+                mask.set(cx, cy, true)
+                for dy in -1...1 {
+                    let ny = cy + dy
+                    guard ny >= 0, ny < h else { continue }
+                    for dx in -1...1 where (dx != 0 || dy != 0) {
+                        let nx = cx + dx
+                        guard nx >= 0, nx < w else { continue }
+                        let nIdx = ny * w + nx
+                        guard visited[nIdx] == 0 else { continue }
+                        let d2 = Float((nx - lxCenter) * (nx - lxCenter) + (ny - lyCenter) * (ny - lyCenter))
+                        if d2 <= maxGrowDistSq && resp[nIdx] >= floorThresh {
+                            visited[nIdx] = 1
+                            queue.append(nIdx)
+                        }
+                    }
+                }
+            }
+            mask = dilateMask(mask, radius: 1)
+        }
+
+        if mask.isEmpty {
+            let fallbackR = max(4, Int((r * 0.65).rounded()))
+            let r2 = fallbackR * fallbackR
+            for dy in -fallbackR...fallbackR {
+                let ny = lyCenter + dy
+                guard ny >= 0, ny < h else { continue }
+                for dx in -fallbackR...fallbackR where dx * dx + dy * dy <= r2 {
+                    let nx = lxCenter + dx
+                    if nx >= 0, nx < w {
+                        mask.set(nx, ny, true)
+                    }
+                }
+            }
+        }
+
+        guard let tight = mask.boundingRect() else {
+            return (.zero, BitMask(width: 0, height: 0))
+        }
+        var cropped = BitMask(width: tight.width, height: tight.height)
+        for y in 0..<tight.height {
+            for x in 0..<tight.width where mask[tight.x + x, tight.y + y] {
+                cropped.set(x, y, true)
+            }
+        }
+        let globalRect = PixelRect(
+            x: roiRect.x + tight.x,
+            y: roiRect.y + tight.y,
+            width: tight.width,
+            height: tight.height
+        )
+        return (globalRect, cropped)
     }
 
     /// Ridge-snapped hair-trace stroke: snaps a user guide polyline onto the strongest
