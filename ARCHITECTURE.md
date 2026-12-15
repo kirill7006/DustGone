@@ -1,4 +1,4 @@
-# DustGone Architecture (`v1.0.0`)
+# DustGone Architecture (`v1.1.0`)
 
 ## 1. High-Level Modular Design
 
@@ -164,4 +164,18 @@ All zones are stored as compact `RetouchZone` structs (`ZoneTypes.swift`) holdin
   - Caches zoom metrics inside `PhotoCanvasAppKitView` and its `Coordinator`, diffs every property in `updateNSView`, and gates `pulseTimer` strictly on active visible uncertain overlays, eliminating idle SwiftUI/AppKit rebuild storms (`idleUpdateNSViewCount == 0` over 500 ms).
   - `clipsToBounds = true`, `layer?.masksToBounds = true`, and `clampedPanOffset(_:scale:)` clamp zoomed frames (`Fit`–`800%`) cleanly inside the canvas stage.
 - **`ImageEditState`, `ExportRecipe`, `BatchQueueManager`, `DustGoneCLI` & `MCPServer`:**
-  - Compact `Codable` per-image recipes, `{name}` / `{profile}` / `{counter}` export templates with `wouldOverwriteSource` refusal, adaptive `ResourceGovernor` concurrency, single-binary CLI (`analyze`, `mask`, `clean`, `batch`, `profiles`, `benchmark`, `dump-proposals`, `doctor`, `mcp`), and live `--gui-functional-test` + `--capture-ui-screenshots` automation.
+  - Compact `Codable` per-image recipes, `{name}` / `{profile}` / `{counter}` export templates with `wouldOverwriteSource` refusal, adaptive `ResourceGovernor` concurrency, single-binary CLI (`analyze`, `mask`, `clean`, `batch`, `profiles`, `benchmark`, `bench-restore`, `dump-proposals`, `doctor`, `mcp`), and live `--gui-functional-test` + `--capture-ui-screenshots` automation.
+
+---
+
+## 8. `v1.1.0` Smudge & Slight-Defocus Pipeline (`SmudgeInpainter`, 4-Quadrant `HaloRefiner`, Fast `2×` `detectSmudges`)
+
+- **Texture-Preserving Scene-Linear `SmudgeInpainter`:**
+  - `SmudgeInpainter.inpaint` reconstructs the low-frequency substrate from clean `!mask` pixels using `ROIOps.normalizedGaussianBlur` + pure Laplace PDE (`useBiharmonicRefinement: false`, honoring the Maximum Principle so partial masks never extrude into bright interior domes), extracts zero-dome high-frequency detail (`hfRaw - dome`) when surface micro-texture survives inside the haze (`ratioHF`), blends seamlessly via `PoissonBlender.seamlessHeal` (`maxIterations: 340`), falls back to `PatchTextureInpainter` for opaque foreign blotches, and enforces bit-exact `!mask` pixel preservation.
+- **4-Quadrant `HaloRefiner.estimateEffectiveDefocusSigma` & Soft Routing:**
+  - Evaluates 4-quadrant directional uniformity (`>= 3/4` quadrants positive, `posFrac >= 0.60`, monotonic radial decay) on `r1`/`r2` outer rings (`edgeShield <= 0.25`) so isotropic defocused PSF specks capture their soft skirts (`sizeCap <= 7.0`, edge stop `0.22`) without inflating asymmetric macro chamfers.
+  - `HaloRefiner.refineCandidateMask` uses wider clean annuli and `sizeCap <= 10.0` for `.smudge` candidates, while `RestorationRouter` routes `.smudge` to `SmudgeInpainter` and low-HF defocused specks (`effDefSigma >= 1.45 && hfStd < 0.0055`) to `.frequencySelective`.
+- **Compact Defocused Dust Guard (`DefectDetector.swift`):**
+  - Compact round blurred specks (`aspectRatio < 1.65`, `circularity >= 0.55` or `bboxFill >= 0.52`, `maxSpan <= 15`, `area <= 115`) avoid false `.hairOrLint` routing in both `evaluateTileCandidate` and Hybrid Path 1.
+- **`2×` Grid `SpecializedDetectors.detectSmudges` & Clutter Veto:**
+  - Runs CIE `L*` + `(a*, b*)` band-pass filtering against `4×` wide blurs, 4-axis bilateral checks, and BFS strictly on the `2×` grid (`+0.22 s` stage overhead on 24 MP), enforcing structural shield caps, interior roughness/surround-flatness (`meanGradOut <= 0.015`, `meanGradIn <= 1.35 * meanGradOut + 0.014`), and a **per-tile clutter veto** (`<= 6` components and `<= 4%` tile area) paired with `isVerifiedSmudge` (`smudgeMask` confirmed-only ANE bypass in `.hybrid`).

@@ -76,8 +76,172 @@ public enum HaloRefiner: Sendable {
             haloRefinementStrength: settings.haloRefinementStrength,
             featherRadius: featherRadiusOverride ?? settings.featherRadius,
             localDefocusSigma: localDefocusSigma,
+            defectType: candidate.type,
             settings: settings
         )
+    }
+
+    /// Estimates an effective optical defocus / skirt roll-off scale (`sigma <= 1.0` for crisp specks,
+    /// `1.2..6.0` for slightly defocused dust and soft smudges) by verifying BOTH monotonic same-polarity
+    /// radial roll-off in the immediate 1-3 px outer skirt and boundary transition width.
+    public static func estimateEffectiveDefocusSigma(
+        roi: PlanarFloatROI,
+        targetMask: [Bool],
+        otherDefectsMask: [Bool]? = nil,
+        defocusMapSigma: Float? = nil,
+        edgeShield: [Float]? = nil
+    ) -> Float {
+        let w = roi.rect.width
+        let h = roi.rect.height
+        let count = roi.rect.area
+        guard w >= 9, h >= 9, count > 0, targetMask.count == count else {
+            return min(defocusMapSigma ?? 1.0, 1.0)
+        }
+
+        let luma = MorphologyEngine.extractLuminance(from: roi)
+        var coreCount = 0
+        var sumCX: Double = 0
+        var sumCY: Double = 0
+        for y in 0..<h {
+            let row = y * w
+            for x in 0..<w where targetMask[row + x] {
+                coreCount += 1
+                sumCX += Double(x)
+                sumCY += Double(y)
+            }
+        }
+        guard coreCount > 0 else { return min(defocusMapSigma ?? 1.0, 1.0) }
+        let centX = Float(sumCX / Double(coreCount))
+        let centY = Float(sumCY / Double(coreCount))
+
+        let dist = ROIOps.distanceToDefect(mask: targetMask, width: w, height: h)
+
+        var bgSum: Double = 0
+        var bgCnt = 0
+        for i in 0..<count {
+            guard !targetMask[i], !(otherDefectsMask?[i] ?? false) else { continue }
+            if dist[i] >= 5.5 && dist[i] <= 14.0 {
+                bgSum += Double(luma[i])
+                bgCnt += 1
+            }
+        }
+        if bgCnt < 12 {
+            bgSum = 0
+            bgCnt = 0
+            for i in 0..<count where !targetMask[i] && !(otherDefectsMask?[i] ?? false) && dist[i] >= 3.5 {
+                bgSum += Double(luma[i])
+                bgCnt += 1
+            }
+        }
+        guard bgCnt > 0 else { return min(defocusMapSigma ?? 1.0, 1.0) }
+        let bgMean = Float(bgSum / Double(bgCnt))
+
+        var signedCoreSum: Double = 0
+        var peakCoreContrast: Float = 0
+        for i in 0..<count where targetMask[i] {
+            let dl = luma[i] - bgMean
+            signedCoreSum += Double(dl)
+            let adl = abs(dl)
+            if adl > peakCoreContrast { peakCoreContrast = adl }
+        }
+        guard peakCoreContrast >= 0.014 else {
+            return min(defocusMapSigma ?? 1.0, 1.0)
+        }
+        let coreSign: Float = signedCoreSum >= 0.0 ? 1.0 : -1.0
+
+        var r1Sum: Double = 0
+        var r1Cnt = 0
+        var r1PosCnt = 0
+        var r2Sum: Double = 0
+        var r2Cnt = 0
+        var qTot = (0, 0, 0, 0)
+        var qPos = (0, 0, 0, 0)
+        var grads: [Float] = []
+        grads.reserveCapacity(64)
+
+        for y in 1..<(h - 1) {
+            let row = y * w
+            for x in 1..<(w - 1) {
+                let i = row + x
+                guard !targetMask[i], !(otherDefectsMask?[i] ?? false) else { continue }
+                if let edgeShield, i < edgeShield.count, edgeShield[i] > 0.25 { continue }
+                let d = dist[i]
+                let signedC = (luma[i] - bgMean) * coreSign
+                if d > 0.4 && d <= 1.85 {
+                    r1Sum += Double(signedC)
+                    r1Cnt += 1
+                    let isPos = signedC >= 0.12 * peakCoreContrast
+                    if isPos { r1PosCnt += 1 }
+                    let dx = Float(x) - centX
+                    let dy = Float(y) - centY
+                    if dx >= 0 {
+                        if dy >= 0 {
+                            qTot.0 += 1
+                            if isPos { qPos.0 += 1 }
+                        } else {
+                            qTot.1 += 1
+                            if isPos { qPos.1 += 1 }
+                        }
+                    } else {
+                        if dy >= 0 {
+                            qTot.2 += 1
+                            if isPos { qPos.2 += 1 }
+                        } else {
+                            qTot.3 += 1
+                            if isPos { qPos.3 += 1 }
+                        }
+                    }
+                    let gx = 0.5 * (luma[i + 1] - luma[i - 1])
+                    let gy = 0.5 * (luma[i + w] - luma[i - w])
+                    grads.append(hypotf(gx, gy))
+                } else if d > 1.85 && d <= 3.4 {
+                    r2Sum += Double(signedC)
+                    r2Cnt += 1
+                }
+            }
+        }
+
+        let r1Mean = r1Cnt > 0 ? Float(r1Sum / Double(r1Cnt)) : 0.0
+        let r2Mean = r2Cnt > 0 ? Float(r2Sum / Double(r2Cnt)) : 0.0
+
+        // Require isotropic 4-quadrant directional uniformity so asymmetric macro chamfers/ridges are rejected.
+        let quadCounts = [(qTot.0, qPos.0), (qTot.1, qPos.1), (qTot.2, qPos.2), (qTot.3, qPos.3)]
+        var eligibleQuads = 0
+        var passingQuads = 0
+        for (qt, qp) in quadCounts where qt >= 2 {
+            eligibleQuads += 1
+            if Float(qp) >= 0.55 * Float(qt) {
+                passingQuads += 1
+            }
+        }
+        let posFrac = r1Cnt > 0 ? Float(r1PosCnt) / Float(r1Cnt) : 0.0
+        let isotropicSkirt = eligibleQuads >= 3 && passingQuads >= 3 && posFrac >= 0.60
+
+        // Require genuine same-polarity monotonic skirt (excludes sharp specks and USM overshoot rings).
+        let monotonicSkirt = isotropicSkirt
+            && r1Mean >= 0.22 * peakCoreContrast
+            && r1Mean <= 0.92 * peakCoreContrast
+            && r2Mean >= 0.06 * peakCoreContrast
+            && r2Mean <= r1Mean * 1.02 + 0.003
+        guard monotonicSkirt else {
+            return min(defocusMapSigma ?? 1.0, 1.0)
+        }
+
+        var radialSigma: Float = 1.0
+        if !grads.isEmpty {
+            grads.sort()
+            let p85Grad = grads[min(grads.count - 1, Int(Float(grads.count - 1) * 0.85))]
+            let transitionWidth = peakCoreContrast / max(p85Grad, 1e-4)
+            if transitionWidth >= 2.8 {
+                radialSigma = min(6.0, max(1.0, 0.55 * transitionWidth))
+            }
+        }
+        let ratioBoost = r1Mean / max(peakCoreContrast, 1e-4)
+        if ratioBoost >= 0.34 && radialSigma < 1.8 {
+            radialSigma = max(radialSigma, min(3.5, 1.0 + 3.2 * (ratioBoost - 0.25)))
+        }
+        let validatedMapSig = (defocusMapSigma ?? 0.5) >= 1.25 ? (defocusMapSigma ?? 1.0) : 1.0
+        return max(validatedMapSig, radialSigma)
     }
 
     public static func refineCandidateMask(
@@ -89,6 +253,7 @@ public enum HaloRefiner: Sendable {
         haloRefinementStrength: Float = 0.75,
         featherRadius: Float = 1.75,
         localDefocusSigma: Float? = nil,
+        defectType: DefectType? = nil,
         settings: RetouchSettings = RetouchSettings()
     ) -> HaloRefinementResult {
         let w = roi.rect.width
@@ -166,13 +331,25 @@ public enum HaloRefiner: Sendable {
         var addedCount = 0
         var bgSigma: Float = 0.004
         let excessBlur = max(0.0, (localDefocusSigma ?? 0.0) - 1.0)
+        let isSmudge = (defectType == .smudge)
+        let isSoftDefocus = !isSmudge && (defectType != .hairOrLint) && (excessBlur > 0.45)
         var coreSign: Float = 1.0
         var cleanRingMeanLuma: Float? = nil
 
         if strength > 0.01 {
             let rCore = sqrt(Float(coreArea) / Float.pi)
-            let annulusInner = 2.5 + min(6.0, 1.1 * excessBlur)
-            let annulusOuter = max(annulusInner + 4.0, min(28.0, 6.0 + 0.55 * rCore + 2.2 * excessBlur))
+            let annulusInner: Float
+            let annulusOuter: Float
+            if isSmudge {
+                annulusInner = max(5.5, min(12.0, 0.35 * rCore + 3.0))
+                annulusOuter = max(annulusInner + 7.0, min(40.0, annulusInner + 14.0 + 0.35 * rCore))
+            } else if isSoftDefocus {
+                annulusInner = max(3.2, 2.5 + min(7.0, 1.55 * excessBlur))
+                annulusOuter = max(annulusInner + 5.0, min(32.0, 7.0 + 0.60 * rCore + 2.6 * excessBlur))
+            } else {
+                annulusInner = 2.5 + min(6.0, 1.1 * excessBlur)
+                annulusOuter = max(annulusInner + 4.0, min(28.0, 6.0 + 0.55 * rCore + 2.2 * excessBlur))
+            }
             let bgFit = fitAnnulusBackgroundPlane(
                 roi: roi,
                 luma: luma,
@@ -216,11 +393,16 @@ public enum HaloRefiner: Sendable {
             // Dark-ground bright dust needs tighter residual floor so subtle gray PSF skirts on
             // black FDM/glossy plastic are fully captured; defocus blur expands capture radius.
             let isBrightOnDark = (coreSign > 0.0) ? darkGroundFactor : 0.0
-            let defocusExtraRadius = min(14.0, 1.85 * excessBlur)
+            let defocusExtraRadius = isSoftDefocus ? min(14.0, 2.1 * excessBlur) : min(14.0, 1.85 * excessBlur)
             let darkExtraRadius: Float = 1.5 * isBrightOnDark
-            let rawMaxRadius = strength * (min(10.0, max(2.5, 2.5 + 0.45 * rCore)) + darkExtraRadius + defocusExtraRadius)
+            let baseRawRadius = isSmudge ? min(12.0, max(4.5, 2.5 + 0.45 * rCore)) : min(10.0, max(2.5, 2.5 + 0.45 * rCore))
+            let rawMaxRadius = strength * (baseRawRadius + darkExtraRadius + defocusExtraRadius)
             let sizeCap: Float
-            if coreArea > 400 {
+            if isSmudge {
+                sizeCap = min(10.0, max(5.0, 0.40 * rCore + 3.0))
+            } else if isSoftDefocus {
+                sizeCap = min(7.0, max(3.0, 2.0 + 1.7 * excessBlur))
+            } else if coreArea > 400 {
                 sizeCap = 1.25
             } else if coreArea > 120 {
                 sizeCap = 2.0
@@ -233,18 +415,18 @@ public enum HaloRefiner: Sendable {
 
             let baseKThresh = max(1.5, 1.75 - 0.25 * strength)
             let darkKScale: Float = 1.0 - 0.20 * isBrightOnDark
-            let defocusKScale: Float = max(0.75, 1.0 - 0.06 * min(excessBlur, 4.0))
+            let defocusKScale: Float = (isSmudge || isSoftDefocus) ? max(0.68, 1.0 - 0.08 * min(excessBlur + (isSmudge ? 1.5 : 0.0), 4.0)) : max(0.75, 1.0 - 0.06 * min(excessBlur, 4.0))
             let kThresh = baseKThresh * darkKScale * defocusKScale
 
-            let contrastRatio: Float = (0.016 - 0.0105 * isBrightOnDark) * max(0.50, 1.0 - 0.12 * min(excessBlur, 4.0))
-            let residFloor: Float = 0.0038 - 0.0020 * isBrightOnDark + 0.0004 * brightGroundFactor
+            let contrastRatio: Float = (0.016 - 0.0105 * isBrightOnDark) * max(0.45, 1.0 - 0.12 * min(excessBlur, 4.0))
+            let residFloor: Float = (isSmudge ? 0.0028 : 0.0038) - 0.0020 * isBrightOnDark + 0.0004 * brightGroundFactor
             let residThresh = max(kThresh * bgSigma, max(residFloor, contrastRatio * peakCoreContrast))
 
             let usmFloor: Float = 0.0065 - 0.0022 * brightGroundFactor + 0.0015 * darkGroundFactor
             let usmThresh = max((1.55 - 0.15 * brightGroundFactor) * bgSigma, usmFloor)
-            let allowUSMRing = peakCoreContrast >= (0.08 - 0.02 * brightGroundFactor) && excessBlur < 1.5
-            let decayRatio: Float = (excessBlur > 0.5 || isBrightOnDark > 0.35) ? 0.99 : 0.96
-            let decayNoiseSlack: Float = (0.25 * min(excessBlur, 2.0) + 0.20 * isBrightOnDark) * bgSigma
+            let allowUSMRing = !isSmudge && peakCoreContrast >= (0.08 - 0.02 * brightGroundFactor) && excessBlur < 1.5
+            let decayRatio: Float = (isSmudge || excessBlur > 0.5 || isBrightOnDark > 0.35) ? 0.99 : 0.96
+            let decayNoiseSlack: Float = (isSmudge ? max(0.35 * bgSigma, 0.0022) : (0.25 * min(excessBlur, 2.0) + 0.20 * isBrightOnDark) * bgSigma)
 
             var resR = [Float](repeating: 0, count: count)
             var resG = [Float](repeating: 0, count: count)
@@ -419,7 +601,8 @@ public enum HaloRefiner: Sendable {
                         guard !coreBool[idx], !otherMask[idx] else { continue }
                         let d = dist[idx]
                         guard d > dMin && d <= dMax else { continue }
-                        guard resolvedEdge[idx] <= 0.35 && resolvedText[idx] <= 0.35 else { continue }
+                        let edgeLimit: Float = isSoftDefocus ? 0.22 : 0.35
+                        guard resolvedEdge[idx] <= edgeLimit && resolvedText[idx] <= 0.35 else { continue }
 
                         // Require 8-connectivity to current refined core so growth stays connected to this defect
                         var maxInnerRes: Float = -1

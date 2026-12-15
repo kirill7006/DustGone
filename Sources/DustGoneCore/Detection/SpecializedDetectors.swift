@@ -10,6 +10,9 @@ public struct SpecializedDetectionOutput: Sendable {
     public let hairMask: BitMask
     public let protectMask: BitMask
     public let uncertainMask: BitMask
+    public let smudgeMask: BitMask
+    public let smudgeUncertainMask: BitMask
+    public let smudgeIsBrightMask: BitMask
     public let compactTangentVerifiedMask: BitMask
     public let tangentZMap: [Float]
     public let estimatedLayerAngleDeg: Float
@@ -23,6 +26,9 @@ public struct SpecializedDetectionOutput: Sendable {
         hairMask: BitMask,
         protectMask: BitMask,
         uncertainMask: BitMask? = nil,
+        smudgeMask: BitMask? = nil,
+        smudgeUncertainMask: BitMask? = nil,
+        smudgeIsBrightMask: BitMask? = nil,
         compactTangentVerifiedMask: BitMask? = nil,
         tangentZMap: [Float] = [],
         estimatedLayerAngleDeg: Float = 0,
@@ -35,6 +41,9 @@ public struct SpecializedDetectionOutput: Sendable {
         self.hairMask = hairMask
         self.protectMask = protectMask
         self.uncertainMask = uncertainMask ?? BitMask(width: width, height: height)
+        self.smudgeMask = smudgeMask ?? BitMask(width: width, height: height)
+        self.smudgeUncertainMask = smudgeUncertainMask ?? BitMask(width: width, height: height)
+        self.smudgeIsBrightMask = smudgeIsBrightMask ?? BitMask(width: width, height: height)
         self.compactTangentVerifiedMask = compactTangentVerifiedMask ?? BitMask(width: width, height: height)
         self.tangentZMap = tangentZMap
         self.estimatedLayerAngleDeg = estimatedLayerAngleDeg
@@ -2587,6 +2596,405 @@ public enum SpecializedDetectors: Sendable {
             hairMask: hairMask,
             protectMask: guardMask,
             uncertainMask: uncertainMask
+        )
+    }
+
+    // MARK: - 7B. Multi-Scale Semi-Transparent Smudge Detector (CIE L* + Δa*/Δb*)
+
+    /// Detects semi-transparent stains, finger smudges, and soft haze spots at 2× downsampled
+    /// resolution in `CIE L*` + `(a*, b*)`, protected by 6 strict FP vetoes (structural shields,
+    /// 4-axis symmetry, 8-direction annular flatness, interior smoothness, and compact geometry).
+    public static func detectSmudges(
+        lStar: [Float],
+        aStar: [Float],
+        bStar: [Float],
+        width: Int,
+        height: Int,
+        inclusionMask: [UInt8]? = nil,
+        protectMask: [UInt8]? = nil,
+        textShield: [Float]? = nil,
+        edgeShield: [Float]? = nil,
+        edgeBand16: [Float]? = nil,
+        specularShield: [Float]? = nil,
+        textureShield: [Float]? = nil,
+        detectBright: Bool = true,
+        detectDark: Bool = true,
+        smudgeSensitivity: Float = 0.55
+    ) -> SpecializedDetectionOutput {
+        let count = width * height
+        let emptyMask = BitMask(width: width, height: height)
+        var smudgeConfirmed = BitMask(width: width, height: height)
+        var smudgeUncertain = BitMask(width: width, height: height)
+        var smudgeIsBright = BitMask(width: width, height: height)
+
+        let ss = min(max(smudgeSensitivity, 0.0), 1.0)
+        guard ss > 0.05,
+              width >= 64,
+              height >= 64,
+              lStar.count >= count,
+              aStar.count >= count,
+              bStar.count >= count else {
+            return SpecializedDetectionOutput(
+                width: width, height: height,
+                brightDustMask: emptyMask, darkDustMask: emptyMask,
+                hairMask: emptyMask, protectMask: emptyMask,
+                smudgeMask: smudgeConfirmed, smudgeUncertainMask: smudgeUncertain, smudgeIsBrightMask: smudgeIsBright
+            )
+        }
+
+        let effectiveProtect: [UInt8] = (protectMask != nil && protectMask!.count >= count)
+            ? dilateMaskBytes(protectMask!, width: width, height: height, radius: 4)
+            : [UInt8](repeating: 0, count: count)
+
+        let dL = MorphologyEngine.downsample2xMean(lStar, width: width, height: height)
+        let dA = MorphologyEngine.downsample2xMean(aStar, width: width, height: height)
+        let dB = MorphologyEngine.downsample2xMean(bStar, width: width, height: height)
+        let dw = dL.width
+        let dh = dL.height
+        let dCount = dw * dh
+        guard dw >= 24, dh >= 24 else {
+            return SpecializedDetectionOutput(
+                width: width, height: height,
+                brightDustMask: emptyMask, darkDustMask: emptyMask,
+                hairMask: emptyMask, protectMask: emptyMask,
+                smudgeMask: smudgeConfirmed, smudgeUncertainMask: smudgeUncertain, smudgeIsBrightMask: smudgeIsBright
+            )
+        }
+
+        // Fast 2x band-pass (3, 6, 10 @ 2x) against 4x wide illumination (sigma 9 @ 4x = 18 @ 2x)
+        let lS3 = MorphologyEngine.gaussianBlur(dL.data, width: dw, height: dh, sigma: 3.0)
+        let lS6 = MorphologyEngine.gaussianBlur(dL.data, width: dw, height: dh, sigma: 6.0)
+        let lS10 = MorphologyEngine.gaussianBlur(dL.data, width: dw, height: dh, sigma: 10.0)
+        let qL = MorphologyEngine.downsample2xMean(dL.data, width: dw, height: dh)
+        let lBgMid4 = MorphologyEngine.gaussianBlur(qL.data, width: qL.width, height: qL.height, sigma: 7.0)
+        let lBgWide4 = MorphologyEngine.gaussianBlur(qL.data, width: qL.width, height: qL.height, sigma: 9.0)
+        let lBgMid = MorphologyEngine.upsampleBilinear(lBgMid4, srcWidth: qL.width, srcHeight: qL.height, dstWidth: dw, dstHeight: dh)
+        let lBgWide = MorphologyEngine.upsampleBilinear(lBgWide4, srcWidth: qL.width, srcHeight: qL.height, dstWidth: dw, dstHeight: dh)
+        let sharpStep2x = computeBevelAndTextGuard(lS3, width: dw, height: dh, textShield: nil)
+
+        var grad2x = [Float](repeating: 0, count: dCount)
+        for y in 1..<(dh - 1) {
+            let ym = (y - 1) * dw, yc = y * dw, yp = (y + 1) * dw
+            for x in 1..<(dw - 1) {
+                let gx = (dL.data[ym + x + 1] - dL.data[ym + x - 1] + 2.0 * (dL.data[yc + x + 1] - dL.data[yc + x - 1]) + dL.data[yp + x + 1] - dL.data[yp + x - 1]) * 0.25
+                let gy = (dL.data[yp + x - 1] - dL.data[ym + x - 1] + 2.0 * (dL.data[yp + x] - dL.data[ym + x]) + dL.data[yp + x + 1] - dL.data[ym + x + 1]) * 0.25
+                grad2x[yc + x] = hypotf(gx, gy)
+            }
+        }
+
+        let aS6 = MorphologyEngine.gaussianBlur(dA.data, width: dw, height: dh, sigma: 5.0)
+        let qA = MorphologyEngine.downsample2xMean(dA.data, width: dw, height: dh)
+        let aBg = MorphologyEngine.upsampleBilinear(MorphologyEngine.gaussianBlur(qA.data, width: qA.width, height: qA.height, sigma: 9.0), srcWidth: qA.width, srcHeight: qA.height, dstWidth: dw, dstHeight: dh)
+        let bS6 = MorphologyEngine.gaussianBlur(dB.data, width: dw, height: dh, sigma: 5.0)
+        let qB = MorphologyEngine.downsample2xMean(dB.data, width: dw, height: dh)
+        let bBg = MorphologyEngine.upsampleBilinear(MorphologyEngine.gaussianBlur(qB.data, width: qB.width, height: qB.height, sigma: 9.0), srcWidth: qB.width, srcHeight: qB.height, dstWidth: dw, dstHeight: dh)
+
+        var lBand = [Float](repeating: 0, count: dCount)
+        var cBand = [Float](repeating: 0, count: dCount)
+        var absL = [Float](repeating: 0, count: dCount)
+        for i in 0..<dCount {
+            let b3 = lS3[i] - lBgMid[i]
+            let b6 = lS6[i] - lBgWide[i]
+            let b10 = lS10[i] - lBgWide[i]
+            let bestPos = max(b3, max(b6, b10))
+            let bestNeg = min(b3, min(b6, b10))
+            let val = abs(bestPos) >= abs(bestNeg) ? bestPos : bestNeg
+            lBand[i] = val
+            absL[i] = abs(val)
+            cBand[i] = hypotf(aS6[i] - aBg[i], bS6[i] - bBg[i])
+        }
+
+        let (_, madL) = MorphologyEngine.localMeanAndMAD(absL, width: dw, height: dh, windowRadius: 22)
+        let (_, madC) = MorphologyEngine.localMeanAndMAD(cBand, width: dw, height: dh, windowRadius: 22)
+
+        let confirmZ: Float = 5.4 - 0.8 * ss
+        let uncertainZ: Float = max(3.6, 4.1 - 0.5 * ss)
+        let minLContrast: Float = 0.022 - 0.006 * ss
+        let minCContrast: Float = 0.026 - 0.008 * ss
+
+        var rawPolarity2x = [Int8](repeating: 0, count: dCount)
+        var rawZMap2x = [Float](repeating: 0, count: dCount)
+        var rawAbsL2x = [Float](repeating: 0, count: dCount)
+        var rawAbsC2x = [Float](repeating: 0, count: dCount)
+        var cellEdge = [Float](repeating: 0, count: dCount)
+        var cellText = [Float](repeating: 0, count: dCount)
+        var cellSpec = [Float](repeating: 0, count: dCount)
+        var cellTex = [Float](repeating: 0, count: dCount)
+        var anyRaw = false
+
+        for dy in 3..<(dh - 3) {
+            let dRow = dy * dw
+            let y0 = dy * 2
+            let y1 = min(height, y0 + 2)
+            for dx in 3..<(dw - 3) {
+                let di = dRow + dx
+                if sharpStep2x[di] != 0 { continue }
+                if dL.data[di] <= 0.07 || dL.data[di] >= 0.87 { continue }
+
+                let x0 = dx * 2
+                let x1 = min(width, x0 + 2)
+                var blocked = false
+                var sumE: Float = 0
+                var sumT: Float = 0
+                var sumS: Float = 0
+                var sumX: Float = 0
+                var nPix: Float = 0
+                for py in y0..<y1 {
+                    let row = py * width
+                    for px in x0..<x1 {
+                        let idx = row + px
+                        if let inc = inclusionMask, idx < inc.count, inc[idx] == 0 { blocked = true; break }
+                        if effectiveProtect[idx] != 0 { blocked = true; break }
+                        let es = (edgeShield != nil && idx < edgeShield!.count) ? edgeShield![idx] : 0.0
+                        if es >= 0.14 { blocked = true; break }
+                        let eb = (edgeBand16 != nil && idx < edgeBand16!.count) ? edgeBand16![idx] : 0.0
+                        if eb >= 0.18 { blocked = true; break }
+                        let ts = (textShield != nil && idx < textShield!.count) ? textShield![idx] : 0.0
+                        if ts >= 0.14 { blocked = true; break }
+                        let sp = (specularShield != nil && idx < specularShield!.count) ? specularShield![idx] : 0.0
+                        if sp >= 0.18 { blocked = true; break }
+                        let tx = (textureShield != nil && idx < textureShield!.count) ? textureShield![idx] : 0.0
+                        sumE += es
+                        sumT += ts
+                        sumS += sp
+                        sumX += tx
+                        nPix += 1.0
+                    }
+                    if blocked { break }
+                }
+                if blocked || nPix <= 0 { continue }
+
+                let lv = lBand[di]
+                let cv = cBand[di]
+                let zL = abs(lv) / max(0.0055, madL[di])
+                let zC = cv / max(0.0070, madC[di])
+                let zCombined = max(zL, 0.95 * zC)
+                guard zCombined >= uncertainZ else { continue }
+
+                let isBright = lv >= 0
+                if isBright && !detectBright && zC < uncertainZ { continue }
+                if !isBright && !detectDark && zC < uncertainZ { continue }
+
+                let lMag = abs(lv)
+                guard (lMag >= minLContrast && lMag <= 0.24) || (cv >= minCContrast && cv <= 0.30) else { continue }
+
+                let symL = lMag >= minLContrast && passes4AxisBilateralCheck(
+                    luma: lS6,
+                    width: dw,
+                    height: dh,
+                    x: dx,
+                    y: dy,
+                    isBright: isBright,
+                    minContrast: max(0.008, minLContrast * 0.42),
+                    distances: (10.0, 18.0),
+                    maxStepAsymmetry: 0.050
+                )
+                let symC = cv >= minCContrast && passes4AxisBilateralCheck(
+                    luma: cBand,
+                    width: dw,
+                    height: dh,
+                    x: dx,
+                    y: dy,
+                    isBright: true,
+                    minContrast: max(0.010, minCContrast * 0.40),
+                    distances: (10.0, 18.0),
+                    maxStepAsymmetry: 0.055
+                )
+                guard symL || symC else { continue }
+
+                let invN = 1.0 / nPix
+                cellEdge[di] = sumE * invN
+                cellText[di] = sumT * invN
+                cellSpec[di] = sumS * invN
+                cellTex[di] = sumX * invN
+                rawPolarity2x[di] = isBright ? 1 : -1
+                rawZMap2x[di] = zCombined
+                rawAbsL2x[di] = lMag
+                rawAbsC2x[di] = cv
+                anyRaw = true
+            }
+        }
+
+        if anyRaw {
+            struct SmudgeComp2x {
+                let cells: [Int]
+                let pol: Int8
+                let isStrongConfirmed: Bool
+            }
+
+            var visited = [UInt8](repeating: 0, count: dCount)
+            var queue = [Int]()
+            var comp = [Int]()
+            var acceptedComps = [SmudgeComp2x]()
+            var totalAcceptedCells = 0
+
+            lS3.withUnsafeBufferPointer { lsPtr in
+                guard let lsBase = lsPtr.baseAddress else { return }
+                for start in 0..<dCount where visited[start] == 0 && rawPolarity2x[start] != 0 {
+                    let pol = rawPolarity2x[start]
+                    visited[start] = 1
+                    queue.removeAll(keepingCapacity: true)
+                    comp.removeAll(keepingCapacity: true)
+                    queue.append(start)
+                    var head = 0
+                    var peakZ: Float = 0
+                    var peakL: Float = 0
+                    var peakC: Float = 0
+                    var sumX = 0
+                    var sumY = 0
+                    var minX = dw, maxX = -1, minY = dh, maxY = -1
+                    var perim = 0
+                    var sumGradIn: Float = 0
+                    var sumEdge: Float = 0
+                    var sumText: Float = 0
+                    var sumSpec: Float = 0
+                    var sumTex: Float = 0
+
+                    while head < queue.count {
+                        let cur = queue[head]
+                        head += 1
+                        comp.append(cur)
+                        if rawZMap2x[cur] > peakZ { peakZ = rawZMap2x[cur] }
+                        if rawAbsL2x[cur] > peakL { peakL = rawAbsL2x[cur] }
+                        if rawAbsC2x[cur] > peakC { peakC = rawAbsC2x[cur] }
+                        let cx = cur % dw
+                        let cy = cur / dw
+                        sumX += cx
+                        sumY += cy
+                        if cx < minX { minX = cx }
+                        if cx > maxX { maxX = cx }
+                        if cy < minY { minY = cy }
+                        if cy > maxY { maxY = cy }
+
+                        sumGradIn += grad2x[cur]
+                        sumEdge += cellEdge[cur]
+                        sumText += cellText[cur]
+                        sumSpec += cellSpec[cur]
+                        sumTex += cellTex[cur]
+
+                        var isBorder = false
+                        if cx == 0 || rawPolarity2x[cur - 1] != pol { isBorder = true }
+                        if cx + 1 == dw || rawPolarity2x[cur + 1] != pol { isBorder = true }
+                        if cy == 0 || rawPolarity2x[cur - dw] != pol { isBorder = true }
+                        if cy + 1 == dh || rawPolarity2x[cur + dw] != pol { isBorder = true }
+                        if isBorder { perim += 1 }
+
+                        for dy in -1...1 {
+                            let ny = cy + dy
+                            guard ny >= 0, ny < dh else { continue }
+                            for dx in -1...1 where (dx != 0 || dy != 0) {
+                                let nx = cx + dx
+                                guard nx >= 0, nx < dw else { continue }
+                                let nIdx = ny * dw + nx
+                                if visited[nIdx] == 0 && rawPolarity2x[nIdx] == pol {
+                                    visited[nIdx] = 1
+                                    queue.append(nIdx)
+                                }
+                            }
+                        }
+                    }
+
+                    let area2x = comp.count
+                    guard area2x >= 22 && area2x <= 1650, peakZ >= uncertainZ else { continue }
+                    let pSq = Float(max(1, perim * perim))
+                    let circularity = (4.0 * Float.pi * Float(area2x)) / pSq
+                    guard circularity >= 0.22 else { continue }
+
+                    let bw = Float(max(1, maxX - minX + 1))
+                    let bh = Float(max(1, maxY - minY + 1))
+                    let aspect = max(bw, bh) / min(bw, bh)
+                    guard aspect <= 3.2 else { continue }
+
+                    let fArea = Float(area2x)
+                    guard (sumEdge / fArea) < 0.10,
+                          (sumText / fArea) < 0.10,
+                          (sumSpec / fArea) < 0.14,
+                          (sumTex / fArea) < 0.16 else { continue }
+
+                    // 8-direction annular planar flatness on smoothed 2x L* (lS3)
+                    let cent2X = Float(sumX) / fArea
+                    let cent2Y = Float(sumY) / fArea
+                    let span2 = max(bw, bh)
+                    let dOut2 = max(12.0, min(32.0, span2 * 0.65 + 8.0))
+                    let lR = LocalTangentField.sampleBilinearClamped(lsBase, width: dw, height: dh, x: cent2X + dOut2, y: cent2Y)
+                    let lL = LocalTangentField.sampleBilinearClamped(lsBase, width: dw, height: dh, x: cent2X - dOut2, y: cent2Y)
+                    let lD = LocalTangentField.sampleBilinearClamped(lsBase, width: dw, height: dh, x: cent2X, y: cent2Y + dOut2)
+                    let lU = LocalTangentField.sampleBilinearClamped(lsBase, width: dw, height: dh, x: cent2X, y: cent2Y - dOut2)
+                    guard abs(lR - lL) <= 0.050 && abs(lD - lU) <= 0.050 else { continue }
+
+                    let dDiag2 = dOut2 * 0.70710677
+                    let lDR = LocalTangentField.sampleBilinearClamped(lsBase, width: dw, height: dh, x: cent2X + dDiag2, y: cent2Y + dDiag2)
+                    let lUL = LocalTangentField.sampleBilinearClamped(lsBase, width: dw, height: dh, x: cent2X - dDiag2, y: cent2Y - dDiag2)
+                    let lDL = LocalTangentField.sampleBilinearClamped(lsBase, width: dw, height: dh, x: cent2X - dDiag2, y: cent2Y + dDiag2)
+                    let lUR = LocalTangentField.sampleBilinearClamped(lsBase, width: dw, height: dh, x: cent2X + dDiag2, y: cent2Y - dDiag2)
+                    guard abs(lDR - lUL) <= 0.060 && abs(lDL - lUR) <= 0.060 else { continue }
+
+                    // Interior low-roughness check vs clean outer annulus gradient
+                    let meanGradIn = sumGradIn / fArea
+                    var gradOutSum: Float = 0
+                    let annPts: [(Float, Float)] = [
+                        (dOut2, 0), (-dOut2, 0), (0, dOut2), (0, -dOut2),
+                        (dDiag2, dDiag2), (-dDiag2, -dDiag2), (-dDiag2, dDiag2), (dDiag2, -dDiag2)
+                    ]
+                    for (ox, oy) in annPts {
+                        let gx = min(max(Int((cent2X + ox).rounded()), 0), dw - 1)
+                        let gy = min(max(Int((cent2Y + oy).rounded()), 0), dh - 1)
+                        gradOutSum += grad2x[gy * dw + gx]
+                    }
+                    let meanGradOut = gradOutSum * 0.125
+                    guard meanGradOut <= 0.015 && meanGradIn <= 1.35 * meanGradOut + 0.014 else { continue }
+
+                    let isStrongConfirmed = peakZ >= confirmZ && (peakL >= 0.024 || peakC >= 0.036)
+                    acceptedComps.append(SmudgeComp2x(cells: comp, pol: pol, isStrongConfirmed: isStrongConfirmed))
+                    totalAcceptedCells += area2x
+                }
+            }
+
+            // Per-tile clutter veto: real smudges are sparse; dense wood grain / bokeh clutter discards all in tile
+            if acceptedComps.count <= 6 && Float(totalAcceptedCells) <= 0.04 * Float(dCount) {
+                for sc in acceptedComps {
+                    for cell in sc.cells {
+                        let dx = cell % dw
+                        let dy = cell / dw
+                        let y0 = dy * 2
+                        let y1 = min(height, y0 + 2)
+                        let x0 = dx * 2
+                        let x1 = min(width, x0 + 2)
+                        for py in y0..<y1 {
+                            let row = py * width
+                            for px in x0..<x1 {
+                                let idx = row + px
+                                if let inc = inclusionMask, idx < inc.count, inc[idx] == 0 { continue }
+                                if effectiveProtect[idx] != 0 { continue }
+                                if let es = edgeShield, idx < es.count, es[idx] >= 0.14 { continue }
+                                if let eb = edgeBand16, idx < eb.count, eb[idx] >= 0.18 { continue }
+                                if let ts = textShield, idx < ts.count, ts[idx] >= 0.14 { continue }
+                                if let sp = specularShield, idx < sp.count, sp[idx] >= 0.18 { continue }
+                                if sc.pol > 0 {
+                                    smudgeIsBright.set(px, py, true)
+                                }
+                                if sc.isStrongConfirmed {
+                                    smudgeConfirmed.set(px, py, true)
+                                } else {
+                                    smudgeUncertain.set(px, py, true)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return SpecializedDetectionOutput(
+            width: width,
+            height: height,
+            brightDustMask: emptyMask,
+            darkDustMask: emptyMask,
+            hairMask: emptyMask,
+            protectMask: emptyMask,
+            smudgeMask: smudgeConfirmed,
+            smudgeUncertainMask: smudgeUncertain,
+            smudgeIsBrightMask: smudgeIsBright
         )
     }
 

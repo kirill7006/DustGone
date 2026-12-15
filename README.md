@@ -8,7 +8,11 @@
 
 ---
 
-## Key Highlights / Ключевые возможности (`v1.0.0`)
+## Key Highlights / Ключевые возможности (`v1.1.0`)
+
+- **Smudge & Slight-Defocus Upgrade (`v1.1.0`):**
+  - **Scene-Linear `SmudgeInpainter` & 4-Quadrant `HaloRefiner`:** Reconstructs semi-transparent smudges via pure-Laplace PDE (`useBiharmonicRefinement: false`, zero interior dome overshoot) + high-frequency texture preservation (`+5.90 dB` across 4 new smudge/defocus regimes `42.82 → 48.72 dB`, `smudge_semi_transparent_smooth = 54.38 dB`, `0` outside-mask diffs) and captures isotropic defocused PSF skirts while rejecting asymmetric macro chamfers.
+  - **Compact Defocused Dust & `2×` Grid `detectSmudges`:** Prevents circular defocused specks (`34.0 → 42.8 dB` on FDM ridges) from misrouting as hairs and adds a fast `2×` grid CIE `L*a*b*` smudge detector with tile-level wood-grain clutter vetoes (`8/10` smudge recall at `1.0` precision, `+5.30 dB` on defocused dust `45.34 → 50.64 dB` in `.hybrid` without FP regression).
 
 - **Clean Streamlined Studio UI, Fixed Overlay/Split Controls & Smart Mask-Free Auto Mode (`v1.0.0`):**
   - **Streamlined Primary Inspector & Toolbar:** Everyday retouching stays focused on Mode, **`Auto (Recommended)`** profile, 3 primary sliders (`Sensitivity`, `Restoration Intensity`, `Brush Size`), Defect Types, and explicit Zone controls; specialized tuning (`DetectorBackend`, `Defocus Dust`, `Halo Refinement`, `Text & Digit Protection`, `ANE Cascade`, `Smart Subject Focus`, `Auto-Isolate on Open`) lives cleanly inside collapsed `Advanced Settings`.

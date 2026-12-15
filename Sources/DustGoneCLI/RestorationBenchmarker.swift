@@ -237,6 +237,10 @@ enum RestorationBenchmarker {
         if want("hair_with_shadow") { cases.append(makeHairWithShadowCase()) }
         if want("hair_long_curved_fdm") { cases.append(makeHairLongCurvedFDMCase()) }
         if want("hair_defocused_wide") { cases.append(makeHairDefocusedWideCase()) }
+        if want("slight_defocus_dust_smooth") { cases.append(makeSlightDefocusDustSmoothCase()) }
+        if want("slight_defocus_dust_fdm") { cases.append(makeSlightDefocusDustFDMCase()) }
+        if want("smudge_semi_transparent_textured") { cases.append(makeSmudgeTexturedCase()) }
+        if want("smudge_semi_transparent_smooth") { cases.append(makeSmudgeSmoothCase()) }
         if want("real_macro_patches"), let dir = realSamplesDir {
             if let realCase = try makeRealMacroCase(dir: dir) {
                 cases.append(realCase)
@@ -421,7 +425,7 @@ enum RestorationBenchmarker {
                 let longSide = Float(max(bw, bh))
                 let shortSide = max(1.0, Float(min(bw, bh)))
                 let aspect = longSide / shortSide
-                let isHair = aspect >= 3.2 || (pts.count >= 25 && longSide >= 16)
+                let isHair = (defaultType != .smudge) && (aspect >= 3.2 || (pts.count >= 25 && longSide >= 16))
                 let dtype: DefectType = isHair ? .hairOrLint : defaultType
                 candidates.append(DefectCandidate(
                     type: dtype,
@@ -776,6 +780,260 @@ enum RestorationBenchmarker {
             candidates: buildCandidates(from: trueMask, defaultType: .hairOrLint),
             trueMask: trueMask,
             stripCenter: (128, 128)
+        )
+    }
+
+    private static func gaussianBlurRGB(_ img: [Float], w: Int, h: Int, sigma: Float) -> [Float] {
+        guard sigma > 0.25 else { return img }
+        let rad = max(1, Int(ceilf(sigma * 3.0)))
+        var kern = [Float](repeating: 0, count: rad * 2 + 1)
+        var kSum: Float = 0
+        for i in -rad...rad {
+            let v = expf(-0.5 * Float(i * i) / (sigma * sigma))
+            kern[i + rad] = v
+            kSum += v
+        }
+        for i in kern.indices { kern[i] /= kSum }
+
+        var tmp = [Float](repeating: 0, count: img.count)
+        for y in 0..<h {
+            for x in 0..<w {
+                var sr: Float = 0, sg: Float = 0, sb: Float = 0
+                for k in -rad...rad {
+                    let sx = min(max(x + k, 0), w - 1)
+                    let wt = kern[k + rad]
+                    let idx = (y * w + sx) * 3
+                    sr += wt * img[idx]
+                    sg += wt * img[idx + 1]
+                    sb += wt * img[idx + 2]
+                }
+                let outIdx = (y * w + x) * 3
+                tmp[outIdx] = sr
+                tmp[outIdx + 1] = sg
+                tmp[outIdx + 2] = sb
+            }
+        }
+        var out = [Float](repeating: 0, count: img.count)
+        for y in 0..<h {
+            for x in 0..<w {
+                var sr: Float = 0, sg: Float = 0, sb: Float = 0
+                for k in -rad...rad {
+                    let sy = min(max(y + k, 0), h - 1)
+                    let wt = kern[k + rad]
+                    let idx = (sy * w + x) * 3
+                    sr += wt * tmp[idx]
+                    sg += wt * tmp[idx + 1]
+                    sb += wt * tmp[idx + 2]
+                }
+                let outIdx = (y * w + x) * 3
+                out[outIdx] = sr
+                out[outIdx + 1] = sg
+                out[outIdx + 2] = sb
+            }
+        }
+        return out
+    }
+
+    private static func paintOpticalDefocusedSpeck(
+        onto img: inout [Float],
+        trueMask: inout BitMask,
+        coreMask: inout BitMask,
+        w: Int,
+        h: Int,
+        cx: Float,
+        cy: Float,
+        coreRadius: Float,
+        psfSigma: Float,
+        rgb: (Float, Float, Float),
+        peakOpacity: Float = 0.88,
+        elongation: Float = 1.25,
+        angle: Float = 0.35
+    ) {
+        let effSigma = max(1.0, hypotf(coreRadius * 0.55, psfSigma))
+        let pad = Int(ceilf(effSigma * 3.5 + coreRadius)) + 2
+        let x0 = max(0, Int(floorf(cx)) - pad)
+        let x1 = min(w - 1, Int(ceilf(cx)) + pad)
+        let y0 = max(0, Int(floorf(cy)) - pad)
+        let y1 = min(h - 1, Int(ceilf(cy)) + pad)
+        let ca = cosf(angle), sa = sinf(angle)
+
+        for y in y0...y1 {
+            for x in x0...x1 {
+                let dx = Float(x) - cx
+                let dy = Float(y) - cy
+                let u = dx * ca + dy * sa
+                let v = (-dx * sa + dy * ca) * elongation
+                let dist = hypotf(u, v)
+                let sigmaLocal = effSigma
+                let a = peakOpacity * expf(-0.5 * (dist * dist) / (sigmaLocal * sigmaLocal))
+                guard a > 0.004 else { continue }
+                let base = (y * w + x) * 3
+                img[base] = img[base] * (1 - a) + rgb.0 * a
+                img[base + 1] = img[base + 1] * (1 - a) + rgb.1 * a
+                img[base + 2] = img[base + 2] * (1 - a) + rgb.2 * a
+                if a >= 0.03 {
+                    trueMask.set(x, y, true)
+                }
+                if a >= peakOpacity * 0.42 {
+                    coreMask.set(x, y, true)
+                }
+            }
+        }
+    }
+
+    private static func paintSemiTransparentSmudge(
+        onto img: inout [Float],
+        trueMask: inout BitMask,
+        coreMask: inout BitMask,
+        w: Int,
+        h: Int,
+        cx: Float,
+        cy: Float,
+        radiusX: Float,
+        radiusY: Float,
+        angle: Float,
+        opacity: Float,
+        stainRGB: (Float, Float, Float)
+    ) {
+        let maxR = Int(ceilf(max(radiusX, radiusY) * 2.1)) + 3
+        let x0 = max(0, Int(floorf(cx)) - maxR)
+        let x1 = min(w - 1, Int(ceilf(cx)) + maxR)
+        let y0 = max(0, Int(floorf(cy)) - maxR)
+        let y1 = min(h - 1, Int(ceilf(cy)) + maxR)
+        let ca = cosf(angle), sa = sinf(angle)
+
+        for y in y0...y1 {
+            for x in x0...x1 {
+                let dx = Float(x) - cx
+                let dy = Float(y) - cy
+                let u = (dx * ca + dy * sa) / max(2.0, radiusX)
+                let v = (-dx * sa + dy * ca) / max(2.0, radiusY)
+                let r2 = u * u + v * v
+                let a = opacity * expf(-1.35 * r2)
+                guard a > 0.004 else { continue }
+                let base = (y * w + x) * 3
+                img[base] = img[base] * (1 - a) + stainRGB.0 * a
+                img[base + 1] = img[base + 1] * (1 - a) + stainRGB.1 * a
+                img[base + 2] = img[base + 2] * (1 - a) + stainRGB.2 * a
+                if a >= opacity * 0.05 {
+                    trueMask.set(x, y, true)
+                }
+                if a >= opacity * 0.35 {
+                    coreMask.set(x, y, true)
+                }
+            }
+        }
+    }
+
+    private static func makeSlightDefocusDustSmoothCase() -> TestCase {
+        let w = 256, h = 256
+        var clean = makeFloatCanvas(width: w, height: h) { x, y in
+            let nx = Float(x) / Float(w - 1)
+            let ny = Float(y) / Float(h - 1)
+            let v = 0.22 + 0.44 * (0.60 * nx + 0.40 * ny) + 0.03 * sinf(nx * 3.0)
+            return (v * 1.02, v, v * 0.97)
+        }
+        addGaussianNoise(&clean, sigma: 0.0016, seed: 901)
+        var dirty = clean
+        var trueMask = BitMask(width: w, height: h)
+        var coreMask = BitMask(width: w, height: h)
+        paintOpticalDefocusedSpeck(onto: &dirty, trueMask: &trueMask, coreMask: &coreMask, w: w, h: h, cx: 74, cy: 78, coreRadius: 2.0, psfSigma: 1.6, rgb: (0.91, 0.90, 0.88), peakOpacity: 0.72)
+        paintOpticalDefocusedSpeck(onto: &dirty, trueMask: &trueMask, coreMask: &coreMask, w: w, h: h, cx: 132, cy: 120, coreRadius: 2.5, psfSigma: 2.2, rgb: (0.06, 0.06, 0.07), peakOpacity: 0.70, elongation: 1.2)
+        paintOpticalDefocusedSpeck(onto: &dirty, trueMask: &trueMask, coreMask: &coreMask, w: w, h: h, cx: 184, cy: 88, coreRadius: 2.4, psfSigma: 2.8, rgb: (0.93, 0.92, 0.90), peakOpacity: 0.65)
+        paintOpticalDefocusedSpeck(onto: &dirty, trueMask: &trueMask, coreMask: &coreMask, w: w, h: h, cx: 108, cy: 182, coreRadius: 2.8, psfSigma: 3.2, rgb: (0.08, 0.07, 0.07), peakOpacity: 0.62)
+        return TestCase(
+            name: "slight_defocus_dust_smooth",
+            profile: .mattePlastic,
+            clean: makeBuffer16(width: w, height: h, floatRGB: clean),
+            dirty: makeBuffer16(width: w, height: h, floatRGB: dirty),
+            candidates: buildCandidates(from: coreMask),
+            trueMask: trueMask,
+            stripCenter: (132, 120)
+        )
+    }
+
+    private static func makeSlightDefocusDustFDMCase() -> TestCase {
+        let w = 256, h = 256
+        let ang: Float = 22.0 * .pi / 180.0
+        let ca = cosf(ang), sa = sinf(ang)
+        let sharpClean = makeFloatCanvas(width: w, height: h) { x, y in
+            let coord = Float(x) * (-sa) + Float(y) * ca
+            let ridge = 0.052 * sinf(coord / 6.0 * 2.0 * .pi) + 0.014 * sinf(coord / 3.0 * 2.0 * .pi)
+            let base = 0.24 + 0.16 * (Float(x) / Float(w)) + ridge
+            return (base * 0.98, base, base * 1.03)
+        }
+        var clean = gaussianBlurRGB(sharpClean, w: w, h: h, sigma: 1.55)
+        addGaussianNoise(&clean, sigma: 0.0018, seed: 902)
+        var dirty = clean
+        var trueMask = BitMask(width: w, height: h)
+        var coreMask = BitMask(width: w, height: h)
+        paintOpticalDefocusedSpeck(onto: &dirty, trueMask: &trueMask, coreMask: &coreMask, w: w, h: h, cx: 88, cy: 92, coreRadius: 2.2, psfSigma: 1.8, rgb: (0.90, 0.89, 0.87), peakOpacity: 0.72)
+        paintOpticalDefocusedSpeck(onto: &dirty, trueMask: &trueMask, coreMask: &coreMask, w: w, h: h, cx: 142, cy: 132, coreRadius: 2.6, psfSigma: 2.4, rgb: (0.92, 0.91, 0.89), peakOpacity: 0.68)
+        paintOpticalDefocusedSpeck(onto: &dirty, trueMask: &trueMask, coreMask: &coreMask, w: w, h: h, cx: 176, cy: 176, coreRadius: 2.2, psfSigma: 2.1, rgb: (0.04, 0.04, 0.05), peakOpacity: 0.70)
+        return TestCase(
+            name: "slight_defocus_dust_fdm",
+            profile: .fdmDark,
+            clean: makeBuffer16(width: w, height: h, floatRGB: clean),
+            dirty: makeBuffer16(width: w, height: h, floatRGB: dirty),
+            candidates: buildCandidates(from: coreMask),
+            trueMask: trueMask,
+            stripCenter: (142, 132)
+        )
+    }
+
+    private static func makeSmudgeTexturedCase() -> TestCase {
+        let w = 256, h = 256
+        var rng = SplitMix64(seed: 903)
+        var clean = makeFloatCanvas(width: w, height: h) { x, y in
+            let nx = Float(x) / Float(w)
+            let ny = Float(y) / Float(h)
+            let bead = 0.020 * sinf(Float(x) * 0.78) * cosf(Float(y) * 0.82)
+                + 0.012 * sinf(Float(y) * 1.15 + 0.4)
+                + 0.008 * rng.nextGaussian()
+            let base = 0.42 + 0.14 * nx - 0.08 * ny + bead
+            return (base * 1.01, base, base * 0.98)
+        }
+        addGaussianNoise(&clean, sigma: 0.0014, seed: 904)
+        var dirty = clean
+        var trueMask = BitMask(width: w, height: h)
+        var coreMask = BitMask(width: w, height: h)
+        paintSemiTransparentSmudge(onto: &dirty, trueMask: &trueMask, coreMask: &coreMask, w: w, h: h, cx: 78, cy: 84, radiusX: 16, radiusY: 13, angle: 0.3, opacity: 0.14, stainRGB: (0.08, 0.07, 0.06))
+        paintSemiTransparentSmudge(onto: &dirty, trueMask: &trueMask, coreMask: &coreMask, w: w, h: h, cx: 146, cy: 136, radiusX: 20, radiusY: 15, angle: -0.4, opacity: 0.13, stainRGB: (0.14, 0.10, 0.05))
+        paintSemiTransparentSmudge(onto: &dirty, trueMask: &trueMask, coreMask: &coreMask, w: w, h: h, cx: 184, cy: 76, radiusX: 14, radiusY: 12, angle: 0.7, opacity: 0.12, stainRGB: (0.90, 0.90, 0.88))
+        return TestCase(
+            name: "smudge_semi_transparent_textured",
+            profile: .mattePlastic,
+            clean: makeBuffer16(width: w, height: h, floatRGB: clean),
+            dirty: makeBuffer16(width: w, height: h, floatRGB: dirty),
+            candidates: buildCandidates(from: coreMask, defaultType: .smudge),
+            trueMask: trueMask,
+            stripCenter: (146, 136)
+        )
+    }
+
+    private static func makeSmudgeSmoothCase() -> TestCase {
+        let w = 256, h = 256
+        var clean = makeFloatCanvas(width: w, height: h) { x, y in
+            let nx = Float(x) / Float(w)
+            let ny = Float(y) / Float(h)
+            let base = 0.50 + 0.16 * (0.7 * nx - 0.3 * ny)
+            return (base * 0.97, base, base * 1.04)
+        }
+        addGaussianNoise(&clean, sigma: 0.0010, seed: 905)
+        var dirty = clean
+        var trueMask = BitMask(width: w, height: h)
+        var coreMask = BitMask(width: w, height: h)
+        paintSemiTransparentSmudge(onto: &dirty, trueMask: &trueMask, coreMask: &coreMask, w: w, h: h, cx: 82, cy: 86, radiusX: 18, radiusY: 14, angle: 0.2, opacity: 0.12, stainRGB: (0.10, 0.09, 0.08))
+        paintSemiTransparentSmudge(onto: &dirty, trueMask: &trueMask, coreMask: &coreMask, w: w, h: h, cx: 148, cy: 138, radiusX: 21, radiusY: 16, angle: 0.6, opacity: 0.11, stainRGB: (0.86, 0.85, 0.82))
+        paintSemiTransparentSmudge(onto: &dirty, trueMask: &trueMask, coreMask: &coreMask, w: w, h: h, cx: 178, cy: 82, radiusX: 15, radiusY: 13, angle: -0.3, opacity: 0.10, stainRGB: (0.20, 0.14, 0.10))
+        return TestCase(
+            name: "smudge_semi_transparent_smooth",
+            profile: .glossyPlastic,
+            clean: makeBuffer16(width: w, height: h, floatRGB: clean),
+            dirty: makeBuffer16(width: w, height: h, floatRGB: dirty),
+            candidates: buildCandidates(from: coreMask, defaultType: .smudge),
+            trueMask: trueMask,
+            stripCenter: (148, 138)
         )
     }
 

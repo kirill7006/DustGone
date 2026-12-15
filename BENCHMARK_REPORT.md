@@ -1,6 +1,49 @@
-# DustGone Benchmark & Diagnostics Report (`v1.0.0`)
+# DustGone Benchmark & Diagnostics Report (`v1.1.0`)
 
-## 0. `v1.0.0` Final Release Summary (`smartAutoForeground`, UX Fix & Full Verification)
+## 0. `v1.1.0` Final Release Summary (Smudge & Slight-Defocus Upgrade, `v1.0.0` -> `v1.1.0` A/B)
+
+Measured on final Release `build/Release/DustGone.app` (`1.1.0`, `230 MB`, ad-hoc signed, `codesign --verify --deep --strict` pass, `plutil -lint` OK, `dustgone 1.1.0`) under `taskpolicy -b -c background nice -n 15` on Apple M2 Pro / `16.0 GB` Unified Memory (macOS `27.2.1`, Build `26B131`):
+
+### 0A. 15-Regime 16-Bit Restoration Benchmark (`dustgone bench-restore`, `adaptive` Algorithm)
+
+| Suite / Regime | `v1.0.0` PSNR | **`v1.1.0` PSNR** | SSIM | $\Delta E_{2000}$ | `TrueCleanRingPSNR` | Outside-Mask Diffs |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Original 11 Regimes (Mean)** | `45.39 dB` | **`45.38 dB`** | `0.9758` | `0.81` | **`80.08 dB`** *(+0.20 dB)* | **0** |
+| **New-4 Mean (`smudge` + `slight_defocus`)** | `42.82 dB` | **`48.72 dB`** *(**+5.90 dB**)* | **`0.99463`** | **`0.52`** | — | **0** |
+| └─ `slight_defocus_dust_smooth` | `48.73 dB` | **`53.40 dB`** *(+4.67 dB)* | `0.99767` | `0.50` | — | **0** |
+| └─ `slight_defocus_dust_fdm` | `40.90 dB` | **`45.31 dB`** *(+4.41 dB)* | `0.98710` | `0.66` | — | **0** |
+| └─ `smudge_semi_transparent_textured` | `39.17 dB` | **`41.80 dB`** *(+2.63 dB)* | `0.99400` | `0.73` | — | **0** |
+| └─ `smudge_semi_transparent_smooth` | `42.49 dB` | **`54.38 dB`** *(**+11.89 dB**)* | `0.99973` | `0.17` | — | **0** |
+
+Per-algorithm `v1.1.0` New-4 Comparison: `adaptive` **`48.72 dB`** (`SSIM 0.99463`), `patchTexture` `48.06 dB` (`0.98795`), `frequencySelective` `45.89 dB` (`0.98817`), `harmonic` `43.69 dB` (`0.96409`), all `0` outside-mask diffs.
+
+### 0B. End-to-End Detection & Restoration A/B (`v1.0.0` vs `v1.1.0`, `autoMaterial`)
+
+| Benchmark Suite | Metric (`hybrid` unless noted) | `v1.0.0` Baseline | **`v1.1.0` Final** | Delta / Verdict |
+| :--- | :--- | :---: | :---: | :--- |
+| **Suite A `defocus_dust`** *(4×512p 16-bit, 17 objs)* | Obj Recall / Mean PSNR | `1.00 (17/17)` / `45.34 dB` | **`1.00 (17/17)` / `50.64 dB`** | **`+5.30 dB`** (`defocus_fdm_ridges` `34.0 → 42.8 dB`), `SSIM 0.99999` |
+| **Suite A `smudge`** *(4×512p 16-bit, 10 objs)* | Obj Recall / Pixel F1 / PSNR | `0.40 (4/10)` / `0.121` / `32.73 dB` | **`0.80 (8/10)` / `0.6089` / `36.49 dB`** | **`2.0×` recall, `5.0×` PixF1, `+3.76 dB`**, `ObjP 1.0`, `fp_objs=0` |
+| **Suite A `classicalPhysics` `smudge`** | Obj Recall / Pixel F1 / PSNR | `0.90 (9/10)` / `0.6827` / `39.82 dB` | **`0.90 (9/10)` / `0.7947` / `43.08 dB`** | **`+3.26 dB`**, `ObjP 1.0`, `ObjF1 0.9474` |
+| **Suite A `hard_neg`** *(6 clean 512p 16-bit)* | FP Objects / FP Pixels | `4` (`text/barcode`) / `187 px` | **`4` / `187 px`** *(0 on ramps/wood/bevel/dome)* | **Unchanged** (0 new FPs) |
+| **Suite B Holdout** *(5×24 MP real macro)* | DustR / HairR / ObjP / ForbidFP / Time / RSS | `0.2762` / `0.0870` / `0.1879` / `3,365 px` / `16.66 s` / `852.2 MB` | **`0.2810`** / `0.0870` / **`0.1898`** / `3,584 px` / `18.84 s` / **`846.5 MB`** | Higher recall & precision, lower RSS, **`outDiffs = 0`** |
+| **Suite C CC0 Studio Set** *(13 photos)* | Total Detected / Peak RSS | `1,943` / `1,119.0 MB` | **`1,944` / `1,112.6 MB`** | **`+1` total across 13 frames** (0 FP explosion), `-6.4 MB` RSS |
+| **Unmasked 24 MP `--profile mattePlastic`** | Spurious Smudge Detections | `71` *(prototype v3)* | **`1`** *(421 cands vs 420)* | **`-98.6%` smudge FPs** |
+
+- **Adopt-Only-If-Proven Rejection:** Track 2A (lowering `SpecializedDetectors.detectDefocusedBokeh` to `sigmaBlur >= 1.35/1.55`, `area <= 900`) caused `+456..+893 px` `ForbidFP` on illuminated macro chamfers during holdout evaluation and was **reverted** cleanly to `v1.0.0`.
+
+### 0C. Release `1.1.0` Resolution Scaling, Memory Leaks, Tests & GUI Verification
+
+- **`dustgone doctor --json`:** `dustgone 1.1.0`; `DustSegANE.mlmodelc` **`637 / 684` ops (`93.1%`) ANE**, `47` GPU, **`0` CPU** (`aneFraction = 0.9312866`).
+- **24 MP & 60 MP 16-bit TIFF Clean (`taskpolicy -b -c background nice -n 15`, `--profile autoMaterial --backend hybrid`, `zoneCount: 0`):**
+  - **24 MP (`6000×4000`, 16-bit):** `67.91 s` wall, Max RSS **`1.11 GiB`**, peak memory footprint **`2.08 GiB`**, `bitDepth: 16`, `outsideDiffs: 0`.
+  - **60 MP (`9504×6336`, 16-bit):** `197.10 s` wall, Max RSS **`1.57 GiB`**, peak memory footprint **`2.33 GiB`**, `bitDepth: 16`, `outsideDiffs: 0`.
+- **Memory Leaks (`/usr/bin/leaks --atExit` on 12 MP Release `dustgone clean`):** `138,370` nodes malloced, **`0 leaks for 0 total leaked bytes`** (`1.0G` phys footprint, `1.6G` peak).
+- **Live GUI Verification (`DustGone.app` `1.1.0`):** `--gui-functional-test` (`EXIT=0`, `idleUpdateNSViewCount=0`, `hitTested=13/13 popUps=1 sliders=3 clicked=6 errors=[]`) and `--verify-windowgroup-inspector` (`passed=true hitTested=13 popUps=1 clicked=6 idleUpdates=0 errors=[] EXIT=0`).
+- **Full Unit & Integration Tests:** **`73 / 73` PASS** across 13 suites (`swift test -j 2 --parallel --num-workers 2`, `0` failures, including 4 new tests in `Tests/DustGoneTests/V110SmudgeAndDefocusTests.swift`).
+
+---
+
+## 0D. Historical `v1.0.0` Final Release Summary (`smartAutoForeground`, UX Fix & Full Verification)
 
 Measured on final Release `build/Release/DustGone.app` (`1.0.0`, `230 MB`, ad-hoc signed, `codesign --verify --deep --strict` pass, `plutil -lint` OK) on Apple M2 Pro / `16.0 GB` Unified Memory:
 

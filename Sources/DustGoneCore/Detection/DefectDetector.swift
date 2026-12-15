@@ -344,6 +344,7 @@ public enum DefectDetector: Sendable {
                 activeCandidatesForMask: preRefinedFinalized,
                 buffer: buffer,
                 tileMaps: tileOut.protectionMaps,
+                defocusMap: tileOut.defocusMap,
                 settings: effectiveSettings,
                 zones: resolvedZones
             )
@@ -499,6 +500,7 @@ public enum DefectDetector: Sendable {
             activeCandidatesForMask: preRefinedFinalized,
             buffer: buffer,
             tileMaps: nil,
+            defocusMap: nil,
             settings: effectiveSettings,
             zones: resolvedZones
         )
@@ -682,6 +684,9 @@ public enum DefectDetector: Sendable {
         var sumTangentZ: Float = 0
         var maxTangentZ: Float = 0
         var defocusUncertainVotes: Int = 0
+        var defocusConfirmedVotes: Int = 0
+        var smudgeVerifiedVotes: Int = 0
+        var smudgeConfirmedVotes: Int = 0
     }
 
     private struct TileDetectionOutput: Sendable {
@@ -823,6 +828,9 @@ public enum DefectDetector: Sendable {
             explicitProtect: explicitProtect,
             textShield: maps.textShield,
             edgeShield: maps.edgeShield,
+            edgeBand16: maps.edgeBand16,
+            specularShield: maps.specularShield,
+            textureShield: maps.textureShield,
             profile: profile,
             settings: settings,
             zones: zones
@@ -1243,8 +1251,20 @@ public enum DefectDetector: Sendable {
                     }
                 }
 
-                // Semi-transparent smudge (always guard bevels, glare, and text blocks so r=32 top-hat never bridges)
+                // Semi-transparent smudge (classical top-hat + specialized multi-scale L*/Lab* detector)
                 let smudgeMinAmp = (highRecallMode ? 0.010 : 0.013) + 0.010 * texSuppression
+                let specSmudgeConf = specOut.smudgeMask[tx, ty]
+                let specSmudgeUnc = specOut.smudgeUncertainMask[tx, ty]
+                if specSmudgeConf || specSmudgeUnc {
+                    let isBr = specOut.smudgeIsBrightMask[tx, ty]
+                    let polOK = isBr ? settings.dustLightDetection : settings.dustDarkDetection
+                    if polOK {
+                        role |= 8
+                        role |= (isBr ? 1 : 2)
+                        zBest = max(zBest, specSmudgeConf ? 5.2 : 3.9)
+                        cBest = max(cBest, max(0.036, max(hasSmudge ? smudgeResp[tIdx] : 0.0, chromaAnomaly[tIdx] * 0.6)))
+                    }
+                }
                 if hasSmudge
                     && edgePen < (highRecallMode ? 0.50 : edgeGate)
                     && maps.edgeBand16[tIdx] < (highRecallMode ? 0.45 : 0.35)
@@ -1353,7 +1373,16 @@ public enum DefectDetector: Sendable {
                         && (hair.brightHairMask[tx, ty] || hair.darkHairMask[tx, ty]
                             || (hair.ridgeStrength[tIdx] >= 1.8 && max(wthMax[tIdx], bthMax[tIdx]) >= 0.012)))
 
-                    if !aneActive && !isUltraCleanCompact && !isUltraCleanHair && !isZeroShieldTexturedDust && !isJointSubThresholdDust && !isJointSubThresholdHair {
+                    let isVerifiedSmudge = ((role & 8) != 0)
+                        && specOut.smudgeMask[tx, ty]
+                        && maps.edgeShield[tIdx] < 0.12
+                        && maps.edgeBand16[tIdx] < 0.16
+                        && maps.textShield[tIdx] < 0.12
+                        && maps.textureShield[tIdx] < 0.18
+                        && maps.specularShield[tIdx] < 0.16
+                        && aneProt < 0.28
+
+                    if !aneActive && !isUltraCleanCompact && !isUltraCleanHair && !isZeroShieldTexturedDust && !isJointSubThresholdDust && !isJointSubThresholdHair && !isVerifiedSmudge {
                         if role != 0 {
                             suppressedProtectCount += 1
                         }
@@ -1881,6 +1910,9 @@ public enum DefectDetector: Sendable {
             var sumTangentZ: Float = 0
             var maxTangentZ: Float = 0
             var defocusUncertainVotes = 0
+            var defocusConfirmedVotes = 0
+            var smudgeVerifiedVotes = 0
+            var smudgeConfirmedVotes = 0
 
             while head < queue.count {
                 let cur = queue[head]
@@ -1920,6 +1952,15 @@ public enum DefectDetector: Sendable {
                 }
                 if specOut.defocusUncertain[tx, ty] {
                     defocusUncertainVotes += 1
+                }
+                if specOut.defocusConfirmedBright[tx, ty] || specOut.defocusConfirmedDark[tx, ty] {
+                    defocusConfirmedVotes += 1
+                }
+                if specOut.smudgeMask[tx, ty] {
+                    smudgeVerifiedVotes += 1
+                    smudgeConfirmedVotes += 1
+                } else if specOut.smudgeUncertainMask[tx, ty] {
+                    smudgeVerifiedVotes += 1
                 }
                 let tzVal = tIdx < specOut.tangentZMap.count ? specOut.tangentZMap[tIdx] : 0.0
                 sumTangentZ += tzVal
@@ -2075,7 +2116,10 @@ public enum DefectDetector: Sendable {
                 compactTangentVotes: compactTangentVotes,
                 sumTangentZ: sumTangentZ,
                 maxTangentZ: maxTangentZ,
-                defocusUncertainVotes: defocusUncertainVotes
+                defocusUncertainVotes: defocusUncertainVotes,
+                defocusConfirmedVotes: defocusConfirmedVotes,
+                smudgeVerifiedVotes: smudgeVerifiedVotes,
+                smudgeConfirmedVotes: smudgeConfirmedVotes
             ))
         }
 
@@ -2120,6 +2164,9 @@ public enum DefectDetector: Sendable {
         explicitProtect: [UInt8],
         textShield: [Float],
         edgeShield: [Float],
+        edgeBand16: [Float],
+        specularShield: [Float],
+        textureShield: [Float],
         profile: MaterialProfile,
         settings: RetouchSettings,
         zones: [RetouchZone]
@@ -2129,6 +2176,11 @@ public enum DefectDetector: Sendable {
         hair: BitMask,
         digitProtectMask: BitMask,
         defocusUncertain: BitMask,
+        defocusConfirmedBright: BitMask,
+        defocusConfirmedDark: BitMask,
+        smudgeMask: BitMask,
+        smudgeUncertainMask: BitMask,
+        smudgeIsBrightMask: BitMask,
         compactTangentVerified: BitMask,
         tangentZMap: [Float]
     ) {
@@ -2138,17 +2190,29 @@ public enum DefectDetector: Sendable {
         var hair = BitMask(width: width, height: height)
         var digitProtect = BitMask(width: width, height: height)
         var defocusUncertain = BitMask(width: width, height: height)
+        var defocusConfirmedBright = BitMask(width: width, height: height)
+        var defocusConfirmedDark = BitMask(width: width, height: height)
+        var smudgeMask = BitMask(width: width, height: height)
+        var smudgeUncertainMask = BitMask(width: width, height: height)
+        var smudgeIsBrightMask = BitMask(width: width, height: height)
         var compactVerified = BitMask(width: width, height: height)
         var tangentZMap = [Float](repeating: 0, count: count)
 
-        func mergeSpecialized(_ out: SpecializedDetectionOutput, copyDigitProtect: Bool = false) {
+        func mergeSpecialized(_ out: SpecializedDetectionOutput, copyDigitProtect: Bool = false, isDefocusBokeh: Bool = false) {
             bright.union(out.brightDustMask)
             dark.union(out.darkDustMask)
+            if isDefocusBokeh {
+                defocusConfirmedBright.union(out.brightDustMask)
+                defocusConfirmedDark.union(out.darkDustMask)
+            }
             hair.union(out.hairMask)
             if copyDigitProtect {
                 digitProtect.union(out.protectMask)
             }
             defocusUncertain.union(out.uncertainMask)
+            smudgeMask.union(out.smudgeMask)
+            smudgeUncertainMask.union(out.smudgeUncertainMask)
+            smudgeIsBrightMask.union(out.smudgeIsBrightMask)
             compactVerified.union(out.compactTangentVerifiedMask)
             if out.tangentZMap.count == count {
                 for i in 0..<count where out.tangentZMap[i] > tangentZMap[i] {
@@ -2316,10 +2380,32 @@ public enum DefectDetector: Sendable {
                 detectDark: settings.dustDarkDetection,
                 defocusSensitivity: settings.defocusDustSensitivity
             )
-            mergeSpecialized(bokehOut)
+            mergeSpecialized(bokehOut, isDefocusBokeh: true)
         }
 
-        return (bright, dark, hair, digitProtect, defocusUncertain, compactVerified, tangentZMap)
+        // Multi-scale semi-transparent smudge detector (CIE L* + Δa*/Δb*)
+        if settings.smudgeSensitivity > 0.05 {
+            let smudgeOut = SpecializedDetectors.detectSmudges(
+                lStar: lStar,
+                aStar: labA,
+                bStar: labB,
+                width: width,
+                height: height,
+                inclusionMask: effectiveZone,
+                protectMask: explicitProtect,
+                textShield: textShield,
+                edgeShield: edgeShield,
+                edgeBand16: edgeBand16,
+                specularShield: specularShield,
+                textureShield: textureShield,
+                detectBright: settings.dustLightDetection,
+                detectDark: settings.dustDarkDetection,
+                smudgeSensitivity: settings.smudgeSensitivity
+            )
+            mergeSpecialized(smudgeOut)
+        }
+
+        return (bright, dark, hair, digitProtect, defocusUncertain, defocusConfirmedBright, defocusConfirmedDark, smudgeMask, smudgeUncertainMask, smudgeIsBrightMask, compactVerified, tangentZMap)
     }
 
     @inline(__always)
@@ -2658,6 +2744,9 @@ public enum DefectDetector: Sendable {
             var sumTangentZ: Float = 0
             var maxTangentZ: Float = 0
             var defocusUncertainVotes = 0
+            var defocusConfirmedVotes = 0
+            var smudgeVerifiedVotes = 0
+            var smudgeConfirmedVotes = 0
 
             for item in group {
                 unionMask.union(
@@ -2726,6 +2815,9 @@ public enum DefectDetector: Sendable {
                 sumTangentZ += item.sumTangentZ
                 maxTangentZ = max(maxTangentZ, item.maxTangentZ)
                 defocusUncertainVotes += item.defocusUncertainVotes
+                defocusConfirmedVotes += item.defocusConfirmedVotes
+                smudgeVerifiedVotes += item.smudgeVerifiedVotes
+                smudgeConfirmedVotes += item.smudgeConfirmedVotes
             }
 
             result.append(TileCandidate(
@@ -2766,7 +2858,10 @@ public enum DefectDetector: Sendable {
                 compactTangentVotes: compactTangentVotes,
                 sumTangentZ: sumTangentZ,
                 maxTangentZ: maxTangentZ,
-                defocusUncertainVotes: defocusUncertainVotes
+                defocusUncertainVotes: defocusUncertainVotes,
+                defocusConfirmedVotes: defocusConfirmedVotes,
+                smudgeVerifiedVotes: smudgeVerifiedVotes,
+                smudgeConfirmedVotes: smudgeConfirmedVotes
             ))
         }
 
@@ -2855,7 +2950,7 @@ public enum DefectDetector: Sendable {
                 && (hairFrac < 0.50 || item.area < 30 || meanRawContrast < 0.12) {
                 passesClassical = false
             }
-            if item.hairVotes == 0 && meanRawContrast < 0.048 && crossTexFrac < 0.15 && meanChromaContrast < 0.055 {
+            if item.hairVotes == 0 && smudgeFrac < 0.48 && meanRawContrast < 0.048 && crossTexFrac < 0.15 && meanChromaContrast < 0.055 {
                 passesClassical = false
             }
             if meanTexture >= 0.35 && item.hairVotes == 0 && item.area <= 24 && meanRawContrast < 0.10 && meanChromaContrast < 0.055 {
@@ -2864,14 +2959,17 @@ public enum DefectDetector: Sendable {
         }
 
         let maxSpan = max(item.bounds.width, item.bounds.height)
-        let isCompactRoundDust = geom.aspectRatio < 2.0 && maxSpan < 10 && item.area <= 40
-            && (item.brightVotes + item.darkVotes) >= item.hairVotes
+        let isCompactRoundDust = (geom.aspectRatio < 2.0 && maxSpan < 10 && item.area <= 40
+            && (item.brightVotes + item.darkVotes) >= item.hairVotes)
+            || (geom.aspectRatio < 1.65 && geom.circularity >= 0.55 && maxSpan <= 15 && item.area <= 115
+                && (item.brightVotes + item.darkVotes) * 2 >= item.hairVotes)
         let defectType: DefectType
         if (!isCompactRoundDust && hairFrac >= 0.28)
             || (geom.aspectRatio >= 3.2 && geom.skeletonLength >= 12.0 && geom.meanWidth <= 7.5) {
             defectType = .hairOrLint
-        } else if (smudgeFrac >= 0.55 && item.area >= 120) || (smudgeFrac >= 0.42 && item.area >= 250) {
-            if item.area > 4500 || meanRawContrast > 0.24 || (meanEdge >= 0.12 && geom.aspectRatio >= 2.5) {
+        } else if (item.smudgeVerifiedVotes >= 60 && smudgeFrac >= 0.20 && item.area >= 90)
+            || (smudgeFrac >= 0.50 && item.area >= 180) {
+            if item.area > 6500 || meanRawContrast > 0.25 || (meanEdge >= 0.14 && geom.aspectRatio >= 2.5) {
                 passesClassical = false
             }
             defectType = .smudge
@@ -3112,7 +3210,7 @@ public enum DefectDetector: Sendable {
                 let jointAneBoost: Float = (aneDefMax >= 0.28 && aneProtMean < 0.30 && meanEdge < 0.22 && meanText < 0.20)
                     ? min(0.22, (aneDefMax - 0.20) * 0.65)
                     : 0.0
-                let basePhysConf = min(max(e.stage1Confidence + chromaBoost + tangentBoost + jointAneBoost, 0.0), 0.99)
+                var basePhysConf = min(max(e.stage1Confidence + chromaBoost + tangentBoost + jointAneBoost, 0.0), 0.99)
 
                 var finalType = e.defectType
                 var finalRecAlgo = e.recommendedAlgorithm
@@ -3130,10 +3228,17 @@ public enum DefectDetector: Sendable {
                         let isElongatedThinHair = e.aspectRatio >= 2.3
                             && (shapeGeom?.meanWidth ?? 2.0) < 6.8
                             && (shapeGeom?.circularity ?? 0.1) < 0.35
-                        let isCompactRoundBlob = e.aspectRatio < 1.85
+                        let bboxFill = Float(e.area) / Float(max(1, e.clampedBounds.width * e.clampedBounds.height))
+                        let isCompactRoundBlob = (e.aspectRatio < 1.85
                             && max(e.clampedBounds.width, e.clampedBounds.height) < 10
-                            && e.area <= 40
-                        if (e.defectType == .hairOrLint && (e.area < 80 || isElongatedThinHair))
+                            && e.area <= 40)
+                            || (e.aspectRatio < 1.65
+                                && max(e.clampedBounds.width, e.clampedBounds.height) <= 15
+                                && e.area <= 115
+                                && bboxFill >= 0.52)
+                        if e.defectType == .smudge && (e.area >= 180 || item.smudgeConfirmedVotes >= 60) {
+                            finalType = .smudge
+                        } else if (!isCompactRoundBlob && e.defectType == .hairOrLint && (e.area < 80 || isElongatedThinHair))
                             || (!isCompactRoundBlob && isElongatedThinHair && item.aneHairVotes * 3 >= item.aneActiveVotes)
                         {
                             finalType = .hairOrLint
@@ -3141,6 +3246,8 @@ public enum DefectDetector: Sendable {
                             finalType = .brightDust
                         } else if item.aneDarkVotes > item.aneBrightVotes {
                             finalType = .darkDust
+                        } else if isCompactRoundBlob {
+                            finalType = item.brightVotes >= item.darkVotes ? .brightDust : .darkDust
                         } else if e.defectType == .hairOrLint && e.area >= 80 && !isElongatedThinHair {
                             finalType = .darkDust
                         }
@@ -3273,11 +3380,30 @@ public enum DefectDetector: Sendable {
                     && (e.meanTexture < 0.25 || (crossTexFrac2 >= 0.22 && e.texAlignDot < 0.88))
                     && e.passesClassicalGuards
 
+                let isVerifiedHybridSmudge = settings.smudgeSensitivity > 0.05
+                    && e.defectType == .smudge
+                    && e.area >= 90 && e.area <= 6500
+                    && item.smudgeConfirmedVotes >= 60
+                    && item.smudgeConfirmedVotes * 3 >= item.area
+                    && aneProtMean < 0.28
+                    && meanEdge < 0.10 && meanEdgeBand16 < 0.14 && meanText < 0.10 && e.meanTexture < 0.18
+                    && e.passesClassicalGuards
+
+                if isVerifiedHybridSmudge {
+                    let aneBacked = aneDefMax >= 0.15
+                    let cap: Float = aneBacked ? 0.90 : 0.83
+                    basePhysConf = min(cap, max(basePhysConf, 0.80))
+                    if !aneBacked {
+                        allowPhysBoost = false
+                    }
+                }
+
                 let passesPath2 = isUltraCleanCompactSpeck
                     || isZeroShieldTexturedSpeck
                     || isUltraCleanHairCandidate
                     || isJointANEPhysicsSpeck
                     || isJointANEPhysicsHair
+                    || isVerifiedHybridSmudge
                 guard passesPath1Guards || passesPath2 else { continue }
 
                 let semClass = DustPatchClassifier.semanticClass(from: finalType)
@@ -3832,6 +3958,7 @@ public enum DefectDetector: Sendable {
         activeCandidatesForMask: [DefectCandidate],
         buffer: ImageBuffer16,
         tileMaps: ProtectionMapSet?,
+        defocusMap: DefocusMapResult? = nil,
         settings: RetouchSettings,
         zones: [RetouchZone]
     ) throws -> [CachedDetectionCandidate] {
@@ -3847,6 +3974,7 @@ public enum DefectDetector: Sendable {
             activeMaskOverride: activeCandidatesForMask,
             buffer: buffer,
             tileMaps: tileMaps,
+            defocusMap: defocusMap,
             settings: settings
         )
         let hasConstraints = !zones.isEmpty && (settings.useZoneMasking || zones.contains { $0.enabled && $0.kind == .protect })
@@ -3872,6 +4000,7 @@ public enum DefectDetector: Sendable {
         activeMaskOverride: [DefectCandidate]? = nil,
         buffer: ImageBuffer16,
         tileMaps: ProtectionMapSet?,
+        defocusMap: DefocusMapResult? = nil,
         settings: RetouchSettings
     ) throws -> [DefectCandidate] {
         guard settings.haloRefinementStrength > 0.01, !candidates.isEmpty else {
@@ -3886,13 +4015,16 @@ public enum DefectDetector: Sendable {
         }
 
         let hasFullMaps = tileMaps != nil && tileMaps!.width == w && tileMaps!.height == h
-        let pad = max(14, min(24, settings.roiPadding))
+        let basePad = max(14, min(24, settings.roiPadding))
 
         var refined: [DefectCandidate] = []
         refined.reserveCapacity(candidates.count)
 
         for var candidate in candidates {
             try Task.checkCancellation()
+            let mapSig = defocusMap?.localSigma(in: candidate.bounds)
+            let extraDefPad = mapSig.map { Int(ceilf(max(0.0, $0 - 1.0) * 2.0)) } ?? 0
+            let pad = basePad + extraDefPad + (candidate.type == .smudge ? 10 : 0)
             let roiRect = candidate.bounds.expanded(by: pad, clampedToWidth: w, height: h)
             guard !roiRect.isEmpty else {
                 refined.append(candidate)
@@ -3956,6 +4088,13 @@ public enum DefectDetector: Sendable {
                 refinedBitMask = hairRes.coreMask
                 addedPixels = hairRes.addedWidthPixels + hairRes.addedShadowPixels
             } else {
+                let effSigma = HaloRefiner.estimateEffectiveDefocusSigma(
+                    roi: roi,
+                    targetMask: targetMask,
+                    otherDefectsMask: otherMask,
+                    defocusMapSigma: mapSig,
+                    edgeShield: localEdge
+                )
                 let res = HaloRefiner.refineCandidateMask(
                     roi: roi,
                     targetMask: targetMask,
@@ -3964,6 +4103,8 @@ public enum DefectDetector: Sendable {
                     textShield: localText,
                     haloRefinementStrength: settings.haloRefinementStrength,
                     featherRadius: 0.0,
+                    localDefocusSigma: effSigma,
+                    defectType: candidate.type,
                     settings: settings
                 )
                 refinedBitMask = res.coreMask

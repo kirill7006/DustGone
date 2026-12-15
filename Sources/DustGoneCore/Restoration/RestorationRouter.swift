@@ -213,6 +213,7 @@ public struct RestorationRouter: Sendable {
             let prelimDefocusSigma = defocusMap?.localSigma(in: targetBounds)
             let defocusPad = prelimDefocusSigma.map { Int(ceilf(max(0.0, $0 - 1.0) * 2.2)) }
                 ?? (settings.defocusDustSensitivity > 0.35 && settings.haloRefinementStrength > 0.01 ? 6 : 0)
+            let smudgePad = (candidate.type == .smudge) ? 10 : 0
 
             let pad: Int
             if prelimAlgo == .lamaCoreML {
@@ -220,7 +221,7 @@ public struct RestorationRouter: Sendable {
             } else if options.allowMicroInpaint && MicroInpaintInpainter.isModelAvailable() && prelimAlgo == .patchTexture {
                 pad = max(basePadding, min(64, max(24, (128 - max(targetBounds.width, targetBounds.height)) / 2)))
             } else {
-                pad = basePadding + (settings.haloRefinementStrength > 0.01 ? 4 : 0) + defocusPad
+                pad = basePadding + (settings.haloRefinementStrength > 0.01 ? 4 : 0) + defocusPad + smudgePad
             }
             let roiRect = targetBounds.expanded(by: pad, clampedToWidth: buffer.width, height: buffer.height)
             guard !roiRect.isEmpty else { continue }
@@ -269,7 +270,28 @@ public struct RestorationRouter: Sendable {
             let localTextShield = sliceProtectionMap(protectionMaps?.textShield, mapWidth: buffer.width, mapHeight: buffer.height, rect: roiRect)
 
             let localDefocusSigma: Float?
-            if let prelimDefocusSigma {
+            if candidate.type != .hairOrLint {
+                let rawMapSigma: Float?
+                if let prelimDefocusSigma {
+                    rawMapSigma = prelimDefocusSigma
+                } else if settings.defocusDustSensitivity > 0.05 && roiRect.width >= 16 && roiRect.height >= 16 {
+                    rawMapSigma = estimateLocalDefocusSigma(
+                        roi: roi,
+                        excludeMask: targetMask,
+                        pendingMask: pendingSlice,
+                        targetBounds: targetBounds
+                    )
+                } else {
+                    rawMapSigma = nil
+                }
+                localDefocusSigma = HaloRefiner.estimateEffectiveDefocusSigma(
+                    roi: roi,
+                    targetMask: targetMask,
+                    otherDefectsMask: pendingSlice,
+                    defocusMapSigma: rawMapSigma,
+                    edgeShield: localEdgeShield
+                )
+            } else if let prelimDefocusSigma {
                 localDefocusSigma = prelimDefocusSigma
             } else if settings.defocusDustSensitivity > 0.05 && roiRect.width >= 16 && roiRect.height >= 16 {
                 localDefocusSigma = estimateLocalDefocusSigma(
@@ -314,6 +336,7 @@ public struct RestorationRouter: Sendable {
                     haloRefinementStrength: candidate.isHaloRefined ? 0.0 : settings.haloRefinementStrength,
                     featherRadius: 0.0,
                     localDefocusSigma: localDefocusSigma,
+                    defectType: candidate.type,
                     settings: settings
                 )
                 activeCoreMask = refinement.coreBoolMask
@@ -352,7 +375,8 @@ public struct RestorationRouter: Sendable {
                 settings: settings,
                 profile: effectiveProfile,
                 options: options,
-                nearProtectedEdge: nearEdge
+                nearProtectedEdge: nearEdge,
+                localDefocusSigma: localDefocusSigma
             )
             algorithmsUsed[candidate.id] = chosenAlgo
             if chosenAlgo == .lamaCoreML { usedLaMa = true }
@@ -370,6 +394,10 @@ public struct RestorationRouter: Sendable {
             let useRibbonHair = (candidate.type == .hairOrLint)
                 && (options.algorithmOverride == nil || options.algorithmOverride == .adaptive)
                 && !useMicroInpaintHook
+            let useSmudgeInpaint = (candidate.type == .smudge)
+                && (options.algorithmOverride == nil || options.algorithmOverride == .adaptive)
+                && !useMicroInpaintHook
+                && chosenAlgo != .lamaCoreML
             let restoredROI = try await runAlgorithm(
                 chosenAlgo,
                 roi: roi,
@@ -381,6 +409,9 @@ public struct RestorationRouter: Sendable {
                 linearLight: settings.linearLightRestoration,
                 useMicroInpaintHook: useMicroInpaintHook,
                 useRibbonHair: useRibbonHair,
+                useSmudgeInpaint: useSmudgeInpaint,
+                nearProtectedEdge: nearEdge,
+                localDefocusSigma: localDefocusSigma,
                 defectID: candidate.id,
                 zoneLayerAngleDeg: zoneLayerAngle,
                 edgeShield: localEdgeShield,
@@ -552,6 +583,10 @@ public struct RestorationRouter: Sendable {
             let useRibbonHair = (manualType == .hairOrLint)
                 && (options.algorithmOverride == nil || options.algorithmOverride == .adaptive)
                 && !useMicroInpaintHook
+            let useSmudgeInpaint = (manualType == .smudge)
+                && (options.algorithmOverride == nil || options.algorithmOverride == .adaptive)
+                && !useMicroInpaintHook
+                && chosenAlgo != .lamaCoreML
 
             let restoredROI = try await runAlgorithm(
                 chosenAlgo,
@@ -564,6 +599,7 @@ public struct RestorationRouter: Sendable {
                 linearLight: settings.linearLightRestoration,
                 useMicroInpaintHook: useMicroInpaintHook,
                 useRibbonHair: useRibbonHair,
+                useSmudgeInpaint: useSmudgeInpaint,
                 defectID: comp.id,
                 zoneLayerAngleDeg: zoneLayerAngle,
                 edgeShield: manualEdgeShield,
@@ -773,7 +809,8 @@ public struct RestorationRouter: Sendable {
         settings: RetouchSettings,
         profile: MaterialProfile,
         options: RestorationOptions,
-        nearProtectedEdge: Bool = false
+        nearProtectedEdge: Bool = false,
+        localDefocusSigma: Float? = nil
     ) -> RestorationAlgorithm {
         if let override = options.algorithmOverride, override != .adaptive {
             return override
@@ -824,6 +861,14 @@ public struct RestorationRouter: Sendable {
             if area <= 650 {
                 return .patchTexture
             } else if area <= 2_400 {
+                return .frequencySelective
+            }
+        }
+
+        // 3.5. Slightly defocused dust on smooth/low-HF surfaces routes to FrequencySelective (clean bokeh blend without HF grain hallucination)
+        let effDefSigma = localDefocusSigma ?? 1.0
+        if effDefSigma >= 1.45 && defectType != .hairOrLint && defectType != .smudge && area <= 650 {
+            if hfStd < 0.0055 {
                 return .frequencySelective
             }
         }
@@ -918,6 +963,9 @@ public struct RestorationRouter: Sendable {
         linearLight: Bool,
         useMicroInpaintHook: Bool,
         useRibbonHair: Bool = false,
+        useSmudgeInpaint: Bool = false,
+        nearProtectedEdge: Bool = false,
+        localDefocusSigma: Float? = nil,
         defectID: UUID? = nil,
         zoneLayerAngleDeg: Float? = nil,
         edgeShield: [Float]? = nil,
@@ -960,6 +1008,14 @@ public struct RestorationRouter: Sendable {
                 edgeShield: edgeShield,
                 textShield: textShield
             )
+        } else if useSmudgeInpaint {
+            restoredWorking = SmudgeInpainter.inpaint(
+                roi: workingROI,
+                mask: mask,
+                nearProtectedEdge: nearProtectedEdge,
+                edgeShield: edgeShield,
+                textShield: textShield
+            )
         } else {
         switch algorithm {
         case .harmonic, .adaptive:
@@ -970,7 +1026,8 @@ public struct RestorationRouter: Sendable {
                 tolerance: 1e-6,
                 useBiharmonicRefinement: true
             )
-            if workingStats.highFreqStdDev > 0.006 && profile != .glossyPlastic && profile != .glassDisplay {
+            let suppressMicroTextureForDefocus = (localDefocusSigma ?? 1.0) >= 1.45 && workingStats.highFreqStdDev < 0.012
+            if !suppressMicroTextureForDefocus && workingStats.highFreqStdDev > 0.006 && profile != .glossyPlastic && profile != .glassDisplay {
                 restoredWorking = PatchTextureInpainter.transferMicroTexture(
                     baseRestored: base,
                     originalROI: workingROI,

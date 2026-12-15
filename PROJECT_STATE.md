@@ -1,6 +1,6 @@
 # DustGone Project State & Readiness Assessment
 
-**Version:** `1.0.0` | **Platform:** macOS 15.0+ (Apple Silicon `arm64`) | **Build:** Swift 6 Release (`230 MB` `.app` bundle)
+**Version:** `1.1.0` | **Platform:** macOS 15.0+ (Apple Silicon `arm64`) | **Build:** Swift 6 Release (`230 MB` `.app` bundle)
 
 ---
 
@@ -20,9 +20,10 @@
 | **Mask-Free Canvas & Full-Auto Batch Separation (`v0.8.0`)** | Zero auto-masks on interactive GUI open (`autoIsolateOnOpen = false`); inspector `ZoneKind` switching + undo/redo; seamless Full-Auto Batch for untouched frames & CLI `autoMaterial` | **PASS** | `V080HairAndWorkflowTests` (`testAllProfilesDefaultToMaskFreeInteractiveStartup`, `setZoneKind` Undo/Redo, 16-bit full-auto batch) |
 | **Shadow-Aware Hair Removal (`v0.8.0`)** | Capture parallel opposite-polarity drop-shadow skirt & bridge collinear fragments (`HairMaskRefiner`) + ribbon synthesis (`RibbonHairInpainter`) across 11 regimes | **PASS** | `bench-restore` (`adaptive`, `0.8.0`): **`45.39 dB`** (vs `43.96`), SSIM **`0.9758`** (vs `0.9148`), `hair_with_shadow` **`21.49 → 36.28 dB`** (`SSIM 0.3027 → 0.9765`), `OutDiff=0` |
 | **Mask-Free Smart `Auto (Recommended)` Mode (`v1.0.0`)** | `smartAutoForeground = true` (`sens=0.56, hair=0.72, thr=0.75`) keeps `session.zones` empty while achieving fast internal subject focus & full holdout accuracy | **PASS** | `V100FinalizationTests` (`3/3` PASS); 5-frame holdout `13.9 s/frame`, `visibleZones=0`, `DustR=0.2810` (`59/210`), `HairR=0.0870` (`2/23`), `ForbidFP=5,584` (`exp=1`) |
-| **Resolution Scaling & Idle Footprint (`12–60 MP`)** | Bounded Peak RAM `<= 3.5 GB`, idle physical footprint `< 150 MB`, ICC & 16-bit preserved, `0` outside diffs | **PASS** | Release `1.0.0` CLI: `24 MP` **`1.98 GiB` RSS (`2.12 GiB` peak footprint)**; `60 MP` **`2.27 GiB` RSS (`2.41 GiB` peak footprint)**; `zoneCount=0`, `bits=16` |
-| **Memory Leak Checks (`Release dustgone`)** | `0` leaks with `/usr/bin/leaks --atExit` on Release CLI | **PASS** | `/usr/bin/leaks --atExit` (12 MP): **`0 leaks for 0 total leaked bytes`** (`139,307` nodes, `1.0G` phys / `1.7G` peak) |
-| **Full Unit & Integration Test Suite** | `swift test -j 2 --parallel --num-workers 2` clean pass | **PASS** | **`69/69`** tests pass across 12 suites (`0` failures) |
+| **Smudge & Slight-Defocus Upgrade (`v1.1.0`)** | 4-quadrant PSF skirt capture, round defocus classification, pure-Laplace `SmudgeInpainter` (`0` dome overshoot), `2×` grid `detectSmudges` with wood-grain clutter veto | **PASS** | `bench-restore` New-4 **`48.72 dB`** (`+5.90 dB` vs `42.82`); Suite A `hybrid`: `defocus` **`50.64 dB`** (`+5.30 dB`), `smudge` **`8/10`** (`0.80` vs `0.40`, PixF1 `5.0×`); unmasked `mattePlastic` FPs `71 → 1`; Suite C `1,944` vs `1,943` |
+| **Resolution Scaling & Idle Footprint (`12–60 MP`)** | Bounded Peak RAM `<= 3.5 GB`, idle physical footprint `< 150 MB`, ICC & 16-bit preserved, `0` outside diffs | **PASS** | Release `1.1.0` CLI: `24 MP` **`1.11 GiB` RSS (`2.08 GiB` peak footprint)**; `60 MP` **`1.57 GiB` RSS (`2.33 GiB` peak footprint)**; `zoneCount=0`, `bits=16`, `outDiffs=0` |
+| **Memory Leak Checks (`Release dustgone`)** | `0` leaks with `/usr/bin/leaks --atExit` on Release CLI | **PASS** | `/usr/bin/leaks --atExit` (12 MP): **`0 leaks for 0 total leaked bytes`** (`138,370` nodes, `1.0G` phys / `1.6G` peak) |
+| **Full Unit & Integration Test Suite** | `swift test -j 2 --parallel --num-workers 2` clean pass | **PASS** | **`73/73`** tests pass across 13 suites (`0` failures, incl. `V110SmudgeAndDefocusTests`) |
 
 ---
 

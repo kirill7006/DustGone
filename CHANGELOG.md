@@ -4,6 +4,28 @@ All notable changes to **DustGone** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-15
+
+Smudge & Slightly-Out-of-Focus Dust Detection and Texture-Preserving Restoration Upgrade (`SmudgeInpainter`, 4-Quadrant `HaloRefiner`, Compact Round-Defocus Routing, Fast `2×` Grid `detectSmudges`, and Verified A/B Gates).
+
+### Added & Improved
+
+- **Frequency-Separated Texture-Preserving `SmudgeInpainter` (`SmudgeInpainter.swift`, `RestorationRouter.swift`):**
+  - Added scene-linear `SmudgeInpainter` for `.smudge` regions: reconstructs the low-frequency surface from clean `!mask` pixels using `ROIOps.normalizedGaussianBlur` + **pure Laplace PDE (`useBiharmonicRefinement: false`)** (strictly satisfying the Maximum Principle with zero interior dome overshoot when masks end partway down a haze skirt), recovers zero-dome interior high-frequency micro-texture (`ratioHF`), finishes via `PoissonBlender.seamlessHeal` (`maxIterations: 340`), falls back to `PatchTexture` on opaque blotches, and leaves `!mask` pixels bit-identical (`0` diffs).
+  - Expanded `RestorationBenchmarker` (`bench-restore`) from 11 to **15 regimes** adding `slight_defocus_dust_smooth`, `slight_defocus_dust_fdm`, `smudge_semi_transparent_textured`, and `smudge_semi_transparent_smooth`.
+- **4-Quadrant Defocus Sigma, Smudge Skirts & Compact Defocus Routing (`HaloRefiner.swift`, `DefectDetector.swift`, `RestorationRouter.swift`):**
+  - Added `HaloRefiner.estimateEffectiveDefocusSigma(..., edgeShield:)` with 4-quadrant directional uniformity (`>= 3/4` quads positive) and monotonic skirt decay checks so isotropic defocused PSF specks expand to capture soft skirts (`sizeCap <= 7.0`, edge cutoff `0.22`) while asymmetric macro chamfers stay uninflated (`sigma <= 1.0`).
+  - Expanded `HaloRefiner.refineCandidateMask` (`defectType == .smudge`) to sample clean background outside wider smudge skirts (`sizeCap <= 10.0`).
+  - Routed `.smudge` to `SmudgeInpainter` and low-HF defocused dust (`effDefSigma >= 1.45 && hfStd < 0.0055`) to `.frequencySelective`.
+  - Fixed round slightly-defocused dust (`aspectRatio < 1.65`, `circularity >= 0.55`, `maxSpan <= 15`, `area <= 115`) in `DefectDetector` so circular blurred specks classify as `.brightDust`/`.darkDust` rather than `.hairOrLint` (boosting `defocus_fdm_ridges` `34.0 → 42.8 dB`).
+- **Fast `2×` Grid `detectSmudges` & Clutter-Vetoed Hybrid Fusion (`SpecializedDetectors.swift`, `DefectDetector.swift`):**
+  - Moved `SpecializedDetectors.detectSmudges` per-pixel filtering, 4-axis bilateral checks, and BFS onto the `2×` downsampled grid (`CIE L*` + `(a*, b*)` against `4×` wide blurs), adding texture/gradient vetoes (`meanTex2x < 0.16`, `meanGradOut <= 0.015`, `meanGradIn <= 1.35 * meanGradOut + 0.014`) and a **per-tile clutter veto** (`<= 6` components and `<= 4%` tile area) so wood-grain and wave backgrounds produce `0` FPs.
+  - Tightened `isVerifiedSmudge` / `isVerifiedHybridSmudge` (`smudgeConfirmedVotes >= 60`, shield/texture guards, legacy `area >= 180` floor) — cutting false smudges on unmasked `mattePlastic` 24 MP real macro from `71` (pre-tuning prototype) down to **`1`**.
+- **Rejected Hypothesis Documented (Adopt-Only-If-Proven Gate):**
+  - Evaluated lowering `SpecializedDetectors.detectDefocusedBokeh` (`sigmaBlur >= 1.35/1.55`, `area <= 900`) on real macro holdout frames; it added `+456..+893 px` false positives on illuminated macro chamfers with no synthetic recall gain (`17/17` already met by ANE + Top-Hat) and was reverted to `v1.0.0` bounds.
+- **New Unit Tests (`Tests/DustGoneTests/V110SmudgeAndDefocusTests.swift`):**
+  - Added 4 tests verifying `HaloRefiner.estimateEffectiveDefocusSigma` quadrant uniformity, `SmudgeInpainter` zero-dome Laplace + HF texture preservation + opaque fallback, round defocused dust classification (P3 + 16-bit + `0` outside diffs), and end-to-end 16-bit smudge detection/toggle/clutter-veto safety (**`73/73`** total Swift tests pass).
+
 ## [1.0.0] - 2026-12-15
 
 Production Finalization Release: Streamlined Studio Inspector & Toolbar, Fixed Mask/Zone Hiding & Zoomed Before/After Split, Layout-Independent RU/EN Shortcuts, and Calibrated Smart Mask-Free `Auto (Recommended)` Mode.
