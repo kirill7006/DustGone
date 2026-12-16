@@ -78,8 +78,8 @@ ditto -c -k --sequesterRsrc --keepParent "${DUSTSEG_BUNDLE}" "${DIST_DIR}/${MODE
 
 APP_SHA256="$(awk -v f="${APP_ZIP}" '$2 == f {print $1}' "${DIST_DIR}/SHA256SUMS.txt")"
 MODEL_SHA256="$(awk -v f="${MODEL_ZIP}" '$2 == f {print $1}' "${DIST_DIR}/SHA256SUMS.txt")"
-APP_SIZE="$(du -sh "${DIST_DIR}/${APP_ZIP}" | awk '{print $1}')"
-MODEL_SIZE="$(du -sh "${DIST_DIR}/${MODEL_ZIP}" | awk '{print $1}')"
+APP_SIZE="$(ls -lh "${DIST_DIR}/${APP_ZIP}" | awk '{print $5}')"
+MODEL_SIZE="$(ls -lh "${DIST_DIR}/${MODEL_ZIP}" | awk '{print $5}')"
 
 cat > "${DIST_DIR}/RELEASE_NOTES_v${VERSION}.md" <<EOF
 # DustGone v${VERSION} (Build ${BUILD_NUM}) — Apple Silicon macOS 15+

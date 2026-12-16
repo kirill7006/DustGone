@@ -25,6 +25,16 @@
 
 ---
 
+## Видеодемонстрация
+
+| Очистка 16-битных предметных фото (0:36) | Рабочий процесс за 4 клика в реальном времени (0:36) |
+| :---: | :---: |
+| [![Смотреть демонстрацию 16-битной очистки](docs/assets/video_showcase_ru.jpg)](https://github.com/kirill7006/DustGone/releases/download/v1.3.0/DustGone_Showcase_RU_1080p.mp4) | [![Смотреть рабочий процесс студии](docs/assets/video_workflow_ru.jpg)](https://github.com/kirill7006/DustGone/releases/download/v1.3.0/DustGone_Workflow_RU_1080p.mp4) |
+
+*Полные ролики 1080p 60 fps со студийным звуком приложены в разделе [GitHub Releases (`v1.3.0`)](https://github.com/kirill7006/DustGone/releases/latest).*
+
+---
+
 ## Примеры «До / После» в авторежиме
 
 Все примеры ниже обработаны автоматически через Release `dustgone 1.3.0` строго **в базовом Авторежиме по умолчанию (`--profile autoMaterial --backend hybrid`)** — без ручных кистей и подкрутки ползунков — на открытых реальных макрофотографиях (**Public Domain / CC0 / CC BY 4.0**):
@@ -84,7 +94,7 @@
 
 Релизный архив (`DustGone-v1.3.0-macos-arm64.zip`) уже включает нативное приложение, CLI-утилиту `dustgone`, `DustClassifierANE` и `DustSegANE v0.6.0` (`CC BY-NC-SA 4.0`). Так как сборка подписана локальной **ad-hoc подписью** без платной нотаризации Apple Developer ID:
 
-1. Скачайте и распакуйте `DustGone-v1.3.0-macos-arm64.zip` из раздела Releases и перенесите `DustGone.app` в `/Applications/`.
+1. Скачайте и распакуйте `DustGone-v1.3.0-macos-arm64.zip` из [GitHub Releases](https://github.com/kirill7006/DustGone/releases/latest) и перенесите `DustGone.app` в `/Applications/`.
 2. Один раз снимите карантин macOS перед первым запуском:
    ```bash
    xattr -cr /Applications/DustGone.app
@@ -113,8 +123,6 @@ open build/Release/DustGone.app
 > **Опциональные модели** (устанавливаются в `~/Library/Application Support/DustGone/Models/`, `Apache-2.0`):
 > - **SAM 2.1 Tiny** (`apple/coreml-sam2.1-tiny`) для выделения объекта по клику (`S`): `./scripts/install_v3_models.sh`
 > - **Big-LaMa FP32** (`saic-mdal/lama`) для экспериментов с `--allow-ml`: `./scripts/install_optional_lama_coreml.sh`
-
-> **Ветки предыдущих релизов:** `release/v1.2.0` … `release/v0.3.0`.
 
 ---
 

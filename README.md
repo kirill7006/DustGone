@@ -25,6 +25,16 @@ Designed as a specialized retouching tool rather than a bloated photo editor, it
 
 ---
 
+## Video Demos
+
+| 16-Bit Product Retouch Showcase (0:36) | Real-Time 4-Click Studio Workflow (0:36) |
+| :---: | :---: |
+| [![Watch 16-Bit Product Cleaning Showcase](docs/assets/video_showcase_en.jpg)](https://github.com/kirill7006/DustGone/releases/download/v1.3.0/DustGone_Showcase_EN_1080p.mp4) | [![Watch Real-Time Studio Workflow](docs/assets/video_workflow_en.jpg)](https://github.com/kirill7006/DustGone/releases/download/v1.3.0/DustGone_Workflow_EN_1080p.mp4) |
+
+*Full 1080p 60 fps videos with subtle studio audio are attached to [GitHub Releases (`v1.3.0`)](https://github.com/kirill7006/DustGone/releases/latest).*
+
+---
+
 ## Before & After (Auto Mode)
 
 Every example below was processed automatically by Release `dustgone 1.3.0` in **strict default Auto mode (`--profile autoMaterial --backend hybrid`)** — zero manual brushes or slider tuning — on open-licensed **Public Domain / CC0 / CC BY 4.0** macro photographs:
@@ -84,7 +94,7 @@ Every example below was processed automatically by Release `dustgone 1.3.0` in *
 
 Release archives (`DustGone-v1.3.0-macos-arm64.zip`) already include the native GUI app, CLI (`dustgone`), `DustClassifierANE`, and `DustSegANE v0.6.0` (`CC BY-NC-SA 4.0`). Because builds are **ad-hoc signed** (`codesign --force --deep --sign -`) rather than Apple-notarized:
 
-1. Download and unzip `DustGone-v1.3.0-macos-arm64.zip` from Releases, then move `DustGone.app` to `/Applications/`.
+1. Download and unzip `DustGone-v1.3.0-macos-arm64.zip` from [GitHub Releases](https://github.com/kirill7006/DustGone/releases/latest), then move `DustGone.app` to `/Applications/`.
 2. Clear the macOS download quarantine attribute once before first launch:
    ```bash
    xattr -cr /Applications/DustGone.app
@@ -113,8 +123,6 @@ open build/Release/DustGone.app
 > **Optional Add-On Models** (installed into `~/Library/Application Support/DustGone/Models/`, Apache-2.0):
 > - **SAM 2.1 Tiny** (`apple/coreml-sam2.1-tiny`) for click-to-segment (`S`): `./scripts/install_v3_models.sh`
 > - **Big-LaMa FP32** (`saic-mdal/lama`) for `--allow-ml` experiments: `./scripts/install_optional_lama_coreml.sh`
-
-> **Rollback Branches:** Previous releases are preserved on `release/v1.2.0` through `release/v0.3.0`.
 
 ---
 
