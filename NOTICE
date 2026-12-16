@@ -1,0 +1,20 @@
+DustGone
+Copyright 2026 kirill7006
+
+This product includes software developed by the DustGone contributors
+and licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Split Licensing Notice (Model Weights):
+- The bundled Stage-2 classifier weights `DustClassifierANE` (trained purely on
+  synthetic 16-bit data and CC0 / Public Domain photographs) and all source
+  code in `Sources/`, `Tests/`, and `scripts/` are licensed under Apache-2.0.
+- The separate pretrained dense segmentation weights `DustSegANE` (`v0.6.0`,
+  available as a standalone release archive and bundled inside prebuilt
+  non-commercial convenience builds) are NOT licensed under Apache-2.0. Those
+  pretrained weights are distributed separately under Creative Commons
+  Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0) due
+  to non-commercial training corpus restrictions (VisA and MVTec AD); see
+  MODEL_LICENSE.md for full terms, attributions, and commercial-use guidance.
+- Optional user-installed Core ML add-on models (`apple/coreml-sam2.1-tiny` and
+  `saic-mdal/lama` Big-LaMa) are distributed under Apache-2.0 by their
+  respective upstream authors (see THIRD_PARTY_LICENSES.md).

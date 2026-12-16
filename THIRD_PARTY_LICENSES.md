@@ -1,10 +1,9 @@
 # Licenses & Third-Party Notices
 
-## 1. DustGone License (Proprietary)
+## 1. DustGone Split Licensing (`Apache-2.0` + `CC BY-NC-SA 4.0`)
 
-**DustGone** (including `DustGoneCore`, `DustGoneCLI` / `dustgone`, `DustGoneApp`, and `DustGoneTestGen`) is a **private, proprietary project — All Rights Reserved**.
-
-No public open-source license is assigned to DustGone. Unauthorized copying, redistribution, or commercial distribution outside authorized project use is prohibited.
+- **Source Code, Stage-2 Classifier & Samples (`Apache-2.0`):** All source code (`Sources/`, `Tests/`, `scripts/`), documentation, synthetic data generators, `DustClassifierANE` weights (trained purely on synthetic 16-bit and CC0 surfaces), and CC0 / Public Domain test images in `testdata/real_samples/` are licensed under the **Apache License, Version 2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
+- **Pretrained `DustSegANE` Weights (`CC BY-NC-SA 4.0`):** Because offline multi-domain training of `DustSegANE v0.6.0` included industrial anomaly tiles from `VisA` and `MVTec AD`, the pretrained `DustSegANE` weights (`DustSegANE.mlmodelc` / `DustSegANE.mlpackage`) are licensed separately under **CC BY-NC-SA 4.0** (Non-Commercial; see [`MODEL_LICENSE.md`](MODEL_LICENSE.md)). Omitting or removing `DustSegANE.mlmodelc` leaves a 100% Apache-2.0 application running `classicalPhysics` + `DustClassifierANE`.
 
 ---
 

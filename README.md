@@ -1,5 +1,10 @@
 # DustGone
 
+![Platform: macOS 15+ Apple Silicon](https://img.shields.io/badge/platform-macOS%2015%2B%20Apple%20Silicon-0A84FF)
+![Swift 6](https://img.shields.io/badge/Swift-6.0%2B-F05138)
+![Code License: Apache-2.0](https://img.shields.io/badge/Code%20License-Apache--2.0-blue)
+![DustSegANE Weights: CC BY-NC-SA 4.0](https://img.shields.io/badge/DustSegANE%20Weights-CC%20BY--NC--SA%204.0-orange)
+
 **Precision-first native macOS (Apple Silicon) utility for non-destructive 16-bit dust, lint, hair, and smudge removal in product and macro photography.**
 
 **DustGone** — нативная утилита для macOS (Apple Silicon, macOS 15+) для неразрушающего удаления пыли, ворсинок, волос и пятен с предметных и макрофотографий в сквозной точности **16 бит** с сохранением ICC-профилей, `93.1%` ANE-нейросетевой сегментацией `ConvNeXt-Small U-Net` и побитовой неизменностью фона вне масок дефектов.
@@ -81,28 +86,42 @@ Visual before/after comparison crops in [`testdata/examples/`](testdata/examples
 - **Platform:** Apple Silicon Mac (`arm64`), **macOS 15.0+**, Swift 6 toolchain (Xcode 16+ / Swift 6.0+).
 - **Zero external Swift package dependencies:** Built exclusively on native Apple frameworks (`ImageIO`, `CoreGraphics`, `ColorSync`, `Accelerate`, `Metal`, `CoreML`, `Vision`, `UniformTypeIdentifiers`, `AppKit`, `SwiftUI`).
 
-### Build & Run / Сборка и запуск
+### Prebuilt Install (macOS Gatekeeper Note) / Установка готовой сборки
+
+Prebuilt releases (`DustGone-v1.3.0-macos-arm64.zip`) are signed with a local **ad-hoc** signature (`codesign --force --deep --sign -`), not an Apple Developer ID / notarized ticket. After unzipping into `/Applications/`:
 
 ```bash
-# 1. Run full Swift test suite
-swift test --parallel --num-workers 2
-
-# 2. Build Release DustGone.app and CLI, assemble bundle, compile Core ML ANE models, and ad-hoc sign
-./scripts/build_app.sh
-
-# 3. Launch the native macOS app
-open build/Release/DustGone.app
-
-# 4. Run CLI & MLComputePlan ANE diagnostics
-./build/Release/DustGone.app/Contents/Helpers/dustgone doctor
-
-# 5. (Optional) Install SAM 2.1 Tiny Core ML models for click-to-segment (S)
-./scripts/install_v3_models.sh
+# Clear macOS download quarantine attribute before first launch
+xattr -cr /Applications/DustGone.app
+open /Applications/DustGone.app
 ```
 
-> **Local Ad-Hoc Code Signing Note:** `scripts/build_app.sh` signs `build/Release/DustGone.app` locally with an ad-hoc signature (`codesign --force --deep --sign -`) and verifies it with `codesign --verify --deep --strict`. The app is **not** signed with a Developer ID certificate or Apple-notarized for public Gatekeeper distribution.
+### Build from Source / Сборка из исходников
 
-> **Rollback Branches:** Previous releases preserved on `release/v0.8.0` (`v0.8.0`), `release/v0.7.0` (`v0.7.0`), `release/v0.6.0` (`v0.6.0`), `release/v0.5.1` (`v0.5.1`), `release/v0.4.0` (`v0.4.0`), and `release/v0.3.0` (`v0.3.0`).
+```bash
+# 1. Run core 16-bit & restoration unit tests (works out-of-the-box without downloading 108 MB weights)
+swift test --parallel --num-workers 2
+
+# 2. (Optional, recommended for full Hybrid / ANE mode) Download & verify DustSegANE v0.6.0 (CC BY-NC-SA 4.0)
+./scripts/download_models.sh
+
+# 3. Build Release DustGone.app and CLI, assemble bundle, compile Core ML ANE models, and ad-hoc sign
+./scripts/build_app.sh
+
+# 4. Launch the native macOS app
+open build/Release/DustGone.app
+
+# 5. Run CLI & MLComputePlan ANE diagnostics
+./build/Release/DustGone.app/Contents/Helpers/dustgone doctor
+
+# 6. (Optional) Install SAM 2.1 Tiny Core ML models for click-to-segment (S)
+./scripts/install_v3_models.sh
+
+# 7. Package distributable release archives + SHA256SUMS.txt into build/dist/
+./scripts/package_release.sh
+```
+
+> **Rollback Branches:** Previous releases preserved on `release/v1.2.0` (`v1.2.0`), `release/v1.1.0` (`v1.1.0`), `release/v1.0.0` (`v1.0.0`), `release/v0.8.0` (`v0.8.0`), `release/v0.7.0` (`v0.7.0`), `release/v0.6.0` (`v0.6.0`), `release/v0.5.1` (`v0.5.1`), `release/v0.4.0` (`v0.4.0`), and `release/v0.3.0` (`v0.3.0`).
 
 ---
 
@@ -195,6 +214,21 @@ DustGone runs **100% natively out-of-the-box** with its bundled `DustSegANE.mlmo
   ```bash
   ./scripts/install_optional_lama_coreml.sh
   ```
+
+---
+
+## Split Licensing & Commercial Use / Лицензирование проекта
+
+DustGone uses a **Split Licensing** model so all code stays free and open for contributions while properly honoring upstream research dataset licenses:
+
+| Component | License | Commercial Use | Notes |
+| :--- | :--- | :---: | :--- |
+| **Source Code, CLI, MCP, GUI, Docs** (`Sources/`, `Tests/`, `scripts/`) | **Apache-2.0** ([`LICENSE`](LICENSE)) | **Yes** | Patent grant included; PRs welcome ([`CONTRIBUTING.md`](CONTRIBUTING.md)) |
+| **`DustClassifierANE` & `testdata/real_samples/`** | **Apache-2.0 / CC0 / Public Domain** ([`SOURCES_AND_LICENSES.md`](testdata/SOURCES_AND_LICENSES.md)) | **Yes** | Trained purely on synthetic 16-bit + CC0 images |
+| **Pretrained `DustSegANE v0.6.0` weights** (`DustSegANE.mlmodelc`) | **CC BY-NC-SA 4.0** ([`MODEL_LICENSE.md`](MODEL_LICENSE.md)) | **No** *(Non-Commercial)* | Trained on multi-domain corpora including MVTec AD & VisA |
+| **Optional `SAM 2.1 Tiny` & `Big-LaMa` add-ons** | **Apache-2.0** ([`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md)) | **Yes** *(upstream terms)* | Downloaded separately by user script |
+
+- **Commercial Usage / Pure Apache-2.0 Mode:** Build without running `./scripts/download_models.sh` (or remove `DustSegANE.mlmodelc` from inside `DustGone.app/Contents/Resources/` and `DustGone_DustGoneCore.bundle/Contents/Resources/`). The app automatically runs in 100% Apache-2.0 **`classicalPhysics` + `DustClassifierANE`** mode.
 
 ---
 

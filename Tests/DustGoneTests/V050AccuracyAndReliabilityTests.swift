@@ -129,8 +129,7 @@ final class V050AccuracyAndReliabilityTests: XCTestCase {
 
     func testDustSegANEMLComputePlanAtLeast93PercentANE() async throws {
         guard let segURL = DustSegANEDetector.resolveModelURL() else {
-            XCTFail("DustSegANE.mlmodelc not found")
-            return
+            throw XCTSkip("DustSegANE.mlmodelc not installed; run ./scripts/download_models.sh to enable ANE model tests")
         }
         let report = try await ANEDiagnostics.inspect(modelURL: segURL, computeUnits: .all)
         let computeOps = report.anePreferredOps + report.gpuPreferredOps + report.cpuPreferredOps

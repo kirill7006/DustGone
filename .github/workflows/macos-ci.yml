@@ -1,0 +1,53 @@
+name: macOS CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: macos-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build, Core Tests & CLI Smoke (macOS 15 arm64)
+    runs-on: macos-15
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Print environment info
+        run: |
+          sw_vers
+          uname -m
+          swift --version
+
+      - name: Build all Swift targets
+        run: swift build -j 2
+
+      - name: Run core 16-bit & restoration unit tests
+        run: |
+          swift test -j 2 --filter "ImageIO16BitTests|DetectionTests|RestorationTests|PipelineAndMemoryTests|V110SmudgeAndDefocusTests|V120HairsDefocusAndUXTests|V130BatchCacheAndPerfTests"
+
+      - name: CLI smoke check (classicalPhysics)
+        run: |
+          swift run dustgone profiles --json >/dev/null
+          swift run dustgone doctor --json >/dev/null
+          TMP_OUT="${RUNNER_TEMP:-/tmp}/dustgone-gh-smoke.tiff"
+          rm -f "$TMP_OUT"
+          swift run dustgone clean testdata/real_samples/molded_plastic.jpg \
+            --out "$TMP_OUT" \
+            --profile mattePlastic \
+            --backend classicalPhysics \
+            --mode automatic \
+            --format tiff-lzw \
+            --json >/dev/null
+          test -s "$TMP_OUT"
+          rm -f "$TMP_OUT"

@@ -62,7 +62,7 @@ elif [[ -d "$DUSTSEG_BUILD_C" ]]; then
 elif [[ -d "$DUSTSEG_APPSUPPORT_C" ]]; then
     cp -R "$DUSTSEG_APPSUPPORT_C" "$RESOURCES_DIR/DustSegANE.mlmodelc"
 else
-    echo "warning: DustSegANE model not found; standalone .app will fall back to classicalPhysics unless installed." >&2
+    echo "warning: DustSegANE model not found; standalone .app will run purely in 100% Apache-2.0 classicalPhysics + DustClassifierANE mode. Run ./scripts/download_models.sh to install DustSegANE (CC BY-NC-SA 4.0)." >&2
 fi
 
 if [[ -d "$BIN_DIR/DustGone_DustGoneCore.bundle" ]]; then

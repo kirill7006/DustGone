@@ -51,7 +51,10 @@
 - **Current Signing Mode:** **Ad-hoc local code signature** (`codesign --force --deep --sign - build/Release/DustGone.app`), verified strictly via `codesign --verify --deep --strict`.
 - **Notarization / Developer ID Status:** **Not signed with an Apple Developer ID certificate and not Apple-notarized.**
   - Running on the local build machine works immediately.
-  - Distributing the `.app` bundle to other macOS machines requires Developer ID signing + notarization (`notarytool`) or local clearance in Privacy & Security.
+  - Distributing the `.app` bundle to other macOS machines requires Developer ID signing + notarization (`notarytool`) or clearing the Gatekeeper quarantine flag (`xattr -cr /Applications/DustGone.app`).
+- **Open-Source Split Licensing & GitHub Release Readiness:**
+  - Source code (`Sources/`, `Tests/`, `scripts/`), `DustClassifierANE`, and CC0/Public Domain samples are licensed under **Apache-2.0** (`LICENSE`, `NOTICE`); pretrained `DustSegANE v0.6.0` weights are licensed separately under **CC BY-NC-SA 4.0** (`MODEL_LICENSE.md`, `THIRD_PARTY_LICENSES.md`).
+  - Added `.github/workflows/macos-ci.yml` (`macos-15`), `CONTRIBUTING.md`, `.github/` issue/PR templates, `scripts/download_models.sh` (with `weight.bin` SHA-256 verification), `scripts/package_release.sh`, `scripts/README.md`, and graceful `XCTSkip` in ANE model tests when `DustSegANE` weights are absent.
 
 ---
 

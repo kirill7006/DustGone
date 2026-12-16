@@ -334,8 +334,7 @@ final class V030ZoneAndANETests: XCTestCase {
 
     func testDustSegANEMLComputePlanUsesNeuralEngineAtLeast90Percent() async throws {
         guard let modelURL = DustSegANEDetector.resolveModelURL() else {
-            XCTFail("DustSegANE.mlmodelc not found in candidate paths")
-            return
+            throw XCTSkip("DustSegANE.mlmodelc not installed; run ./scripts/download_models.sh to enable ANE model tests")
         }
         let report = try await ANEDiagnostics.inspect(modelURL: modelURL, computeUnits: .all)
         XCTAssertTrue(report.isANEActive, "Expected ANE to be active for \(modelURL.lastPathComponent)")
