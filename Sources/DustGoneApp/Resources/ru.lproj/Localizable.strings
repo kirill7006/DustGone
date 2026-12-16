@@ -29,13 +29,13 @@
 "sidebar.empty_subtitle" = "Перетащите сюда 16-битные TIFF, PNG или JPEG либо откройте папку.";
 "sidebar.items_count" = "Файлов: %d";
 "sidebar.bit_depth_badge" = "%d бит";
-"sidebar.defects_badge" = "убрано: %d";
+"sidebar.defects_badge" = "%d";
 "sidebar.filter.all" = "Все";
 "sidebar.filter.selected" = "Выбрано";
 "sidebar.filter.edited" = "Изменено";
 "sidebar.open_item" = "Открыть фото";
 "sidebar.remove_item" = "Удалить";
-"sidebar.badge.edited" = "Изменено";
+"sidebar.badge.edited" = "Правки";
 "sidebar.badge.queued" = "В очереди";
 "sidebar.badge.exporting" = "Экспорт";
 "sidebar.badge.done" = "Готово ✓";

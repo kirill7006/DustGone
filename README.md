@@ -6,6 +6,12 @@
   <strong>English</strong> &nbsp;|&nbsp; <a href="README.ru.md">Русский (README.ru.md)</a>
 </p>
 
+<p>
+  <a href="#quick-start"><img src="docs/assets/btn_download_en.png" alt="Download & Install" height="36"></a>
+  &nbsp;&nbsp;
+  <a href="#before--after-auto-mode"><img src="docs/assets/btn_examples_en.png" alt="Before / After" height="36"></a>
+</p>
+
 ![Platform: macOS 15+ Apple Silicon](https://img.shields.io/badge/platform-macOS%2015%2B%20Apple%20Silicon-0A84FF)
 ![Swift 6](https://img.shields.io/badge/Swift-6.0%2B-F05138)
 ![Code License: Apache-2.0](https://img.shields.io/badge/Code%20License-Apache--2.0-blue)
@@ -19,21 +25,24 @@ Designed as a specialized retouching tool rather than a bloated photo editor, it
 
 ---
 
-## Before & After (`v1.3.0`)
+## Before & After (Auto Mode)
 
-Generated directly by Release `dustgone 1.3.0` on public **CC0** macro samples (`aqua_dusty_metal.jpg`, `brushed_metal.jpg`) and **16-bit TIFF** studio test scenes:
+Every example below was processed automatically by Release `dustgone 1.3.0` in **strict default Auto mode (`--profile autoMaterial --backend hybrid`)** — zero manual brushes or slider tuning — on open-licensed **Public Domain / CC0 / CC BY 4.0** macro photographs:
 
-| Real CC0 Coated Metal (`mattePlastic`) | Real CC0 Brushed Metal (`brushedMetal`) |
-| :---: | :---: |
-| ![Coated Metal](docs/examples/v130_01_real_aqua_metal.png) | ![Brushed Metal](docs/examples/v130_02_real_brushed_metal.png) |
+<p><strong>1. Macro Cleaning Swab &amp; Dark Fiber (<code>4936×3296</code>, <code>CC BY 4.0</code>)</strong> — removes embedded dark fiber inside delicate cotton strands (<code>320</code> defects cleaned):</p>
+<p><img src="docs/examples/v130_real_01_fiber_macro.png" alt="Macro Fiber Removal in Default Auto Mode" width="100%"></p>
 
-| 16-Bit Glossy Surface — Curved Dark Hair (`49.28 dB`) | 16-Bit FDM Ridges — Defocused Dust |
-| :---: | :---: |
-| ![Glossy Hair](docs/examples/v130_03_16bit_glossy_hair.png) | ![Defocus FDM](docs/examples/v130_04_16bit_defocus_fdm.png) |
+<p><strong>2. 24 MP Black Vinyl LP (<code>6000×4000</code>, <code>Public Domain</code>)</strong> — clears white dust particles while keeping micro-grooves completely sharp (<code>141</code> defects cleaned):</p>
+<p><img src="docs/examples/v130_real_02_vinyl_24mp.png" alt="24 MP Vinyl Micro-Groove Dust Removal" width="100%"></p>
 
-<div align="center">
-  <img src="docs/examples/v130_05_16bit_smudge.png" alt="16-Bit Semi-Transparent Oil Smudge Removal" width="760">
-</div>
+<p><strong>3. Matte IC Package with Laser Markings (<code>1920×1440</code>, <code>CC0 1.0</code>)</strong> — cleans surface dust around markings while leaving laser lettering untouched:</p>
+<p><img src="docs/examples/v130_real_03_ic_lettering.png" alt="Matte IC Package Laser Lettering Protection" width="100%"></p>
+
+<p><strong>4. Anodized Aluminum Hardware (<code>1600×1200</code>, <code>Public Domain</code>)</strong> — cleans specular dust spots on curved metal while protecting highlights and embossed edges (<code>51</code> defects cleaned):</p>
+<p><img src="docs/examples/v130_real_04_anodized_metal.png" alt="Anodized Hardware Auto Cleaning" width="100%"></p>
+
+<p><strong>5. Coated Metal Patina Plate (<code>1774×1774</code>, <code>CC0 1.0</code>)</strong> — clears bright surface specks with patina grain intact (<code>282</code> defects cleaned):</p>
+<p><img src="docs/examples/v130_real_05_coated_metal.png" alt="Coated Aqua Metal Auto Cleaning" width="100%"></p>
 
 ---
 

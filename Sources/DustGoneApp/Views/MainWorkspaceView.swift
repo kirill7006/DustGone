@@ -90,6 +90,7 @@ public struct MainWorkspaceView: View {
                     .pickerStyle(.segmented)
                     .labelsHidden()
                     .controlSize(.small)
+                    .id("sidebar.filter.\(LocalizationManager.shared.effectiveLanguage)")
                     .accessibilityIdentifier("sidebar.filter_picker")
 
                     if viewModel.isPreparingGallery {
@@ -255,6 +256,8 @@ public struct MainWorkspaceView: View {
                     if let depth = item.bitDepth {
                         Text(LF("sidebar.bit_depth_badge", depth))
                             .font(.caption2.monospacedDigit().weight(.medium))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
                             .background(Color.primary.opacity(0.10))
@@ -264,6 +267,8 @@ public struct MainWorkspaceView: View {
                     if item.hasEdits {
                         Text(L("sidebar.badge.edited"))
                             .font(.caption2.weight(.medium))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
                             .background(isActive ? Color.white.opacity(0.24) : Color.accentColor.opacity(0.16))
@@ -292,6 +297,8 @@ public struct MainWorkspaceView: View {
                         if let applied = item.appliedCount {
                             Text(LF("sidebar.defects_badge", applied))
                                 .font(.caption2.monospacedDigit())
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .foregroundStyle(.secondary)
                         }
                     }

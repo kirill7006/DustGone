@@ -6,6 +6,12 @@
   <a href="README.md">English (README.md)</a> &nbsp;|&nbsp; <strong>Русский</strong>
 </p>
 
+<p>
+  <a href="#быстрый-старт"><img src="docs/assets/btn_download_ru.png" alt="Скачать и установить" height="36"></a>
+  &nbsp;&nbsp;
+  <a href="#примеры-до--после-в-авторежиме"><img src="docs/assets/btn_examples_ru.png" alt="До / После" height="36"></a>
+</p>
+
 ![Платформа: macOS 15+ Apple Silicon](https://img.shields.io/badge/platform-macOS%2015%2B%20Apple%20Silicon-0A84FF)
 ![Swift 6](https://img.shields.io/badge/Swift-6.0%2B-F05138)
 ![Лицензия кода: Apache-2.0](https://img.shields.io/badge/Code%20License-Apache--2.0-blue)
@@ -19,21 +25,24 @@
 
 ---
 
-## Примеры «До / После» (`v1.3.0`)
+## Примеры «До / После» в авторежиме
 
-Получены напрямую через Release `dustgone 1.3.0` на открытых **CC0**-макрофотографиях (`aqua_dusty_metal.jpg`, `brushed_metal.jpg`) и контрольных **16-битных TIFF**-сценах:
+Все примеры ниже обработаны автоматически через Release `dustgone 1.3.0` строго **в базовом Авторежиме по умолчанию (`--profile autoMaterial --backend hybrid`)** — без ручных кистей и подкрутки ползунков — на открытых реальных макрофотографиях (**Public Domain / CC0 / CC BY 4.0**):
 
-| Окрашенный металл, реальное фото CC0 (`mattePlastic`) | Шлифованный металл, реальное фото CC0 (`brushedMetal`) |
-| :---: | :---: |
-| ![Окрашенный металл](docs/examples/v130_01_real_aqua_metal.png) | ![Шлифованный металл](docs/examples/v130_02_real_brushed_metal.png) |
+<p><strong>1. Макросъёмка волокна на ватной палочке (<code>4936×3296</code>, <code>CC BY 4.0</code>)</strong> — тёмная ворсинка удалена без размытия тонких волокон (<code>320</code> дефектов):</p>
+<p><img src="docs/examples/v130_real_01_fiber_macro.png" alt="Удаление тёмного волокна в Авторежиме" width="100%"></p>
 
-| Глянцевая поверхность 16 бит — изогнутые тёмные волоски (`49.28 dB`) | Слои FDM 16 бит — пыль в расфокусе с защитой рёбер |
-| :---: | :---: |
-| ![Волоски на глянце](docs/examples/v130_03_16bit_glossy_hair.png) | ![Пыль в расфокусе на FDM](docs/examples/v130_04_16bit_defocus_fdm.png) |
+<p><strong>2. Виниловая пластинка 24 Мп (<code>6000×4000</code>, <code>Public Domain</code>)</strong> — светлая пыль удалена с сохранением рельефа микродорожек (<code>141</code> дефект):</p>
+<p><img src="docs/examples/v130_real_02_vinyl_24mp.png" alt="Очистка винила 24 Мп от пыли в Авторежиме" width="100%"></p>
 
-<div align="center">
-  <img src="docs/examples/v130_05_16bit_smudge.png" alt="Удаление полупрозрачного пятна 16 бит" width="760">
-</div>
+<p><strong>3. Микросхема с лазерной маркировкой (<code>1920×1440</code>, <code>CC0 1.0</code>)</strong> — пыль убрана вокруг символов без малейшего повреждения гравировки:</p>
+<p><img src="docs/examples/v130_real_03_ic_lettering.png" alt="Защита лазерной маркировки в Авторежиме" width="100%"></p>
+
+<p><strong>4. Анодированный металл (<code>1600×1200</code>, <code>Public Domain</code>)</strong> — убрана пыль на изогнутой глянцевой поверхности с сохранением бликов и рёбер (<code>51</code> дефект):</p>
+<p><img src="docs/examples/v130_real_04_anodized_metal.png" alt="Очистка анодированного металла в Авторежиме" width="100%"></p>
+
+<p><strong>5. Крашеная металлическая пластина с патиной (<code>1774×1774</code>, <code>CC0 1.0</code>)</strong> — удалена светлая пыль без смазывания фактуры покрытия (<code>282</code> дефекта):</p>
+<p><img src="docs/examples/v130_real_05_coated_metal.png" alt="Очистка крашеного металла в Авторежиме" width="100%"></p>
 
 ---
 

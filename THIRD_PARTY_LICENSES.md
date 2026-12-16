@@ -61,6 +61,6 @@ The following external projects, pretrained weights, corpora, and libraries were
 
 ---
 
-## 4. Real-World Sample Photographs (`testdata/real_samples/`)
+## 4. Real-World Sample & Showcase Photographs (`testdata/real_samples/`, `docs/examples/`)
 
-All **13** real-world test photographs in `testdata/real_samples/` (`7` in `real_dev`, `6` strictly held-out in `real_test`; `9.43 MiB` total) are **Public Domain** or **CC0 1.0 Universal** works retrieved from Wikimedia Commons. Exact source URLs, authors, dimensions, color profiles, file sizes, licenses, split assignments, and SHA-256 checksums are documented in [`testdata/SOURCES_AND_LICENSES.md`](testdata/SOURCES_AND_LICENSES.md).
+All **13** real-world test photographs in `testdata/real_samples/` (`7` in `real_dev`, `6` strictly held-out in `real_test`; `9.43 MiB` total) are **Public Domain** or **CC0 1.0 Universal** works retrieved from Wikimedia Commons. The additional visual comparison cards in [`docs/examples/`](docs/examples/) use Public Domain, CC0 1.0, and CC BY 4.0 Wikimedia Commons product photographs. Exact source URLs, authors, dimensions, color profiles, file sizes, licenses, split assignments, and SHA-256 checksums are documented in [`testdata/SOURCES_AND_LICENSES.md`](testdata/SOURCES_AND_LICENSES.md).
