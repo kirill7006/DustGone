@@ -333,7 +333,7 @@ public enum ColorSpaceManager {
 
         let floatRGBBitmapInfo = CGBitmapInfo(
             rawValue: CGBitmapInfo.floatComponents.rawValue |
-                CGImageByteOrderInfo.order32Host.rawValue |
+                CGImageByteOrderInfo.order32Little.rawValue |
                 CGImageAlphaInfo.none.rawValue
         )
 

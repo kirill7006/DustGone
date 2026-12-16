@@ -489,7 +489,7 @@ final class ImageIO16BitTests: XCTestCase {
                   bitsPerPixel: 48,
                   bytesPerRow: buffer.width * 6,
                   space: buffer.colorSpace,
-                  bitmapInfo: CGBitmapInfo(rawValue: CGImageByteOrderInfo.order16Host.rawValue | CGImageAlphaInfo.none.rawValue),
+                  bitmapInfo: CGBitmapInfo(rawValue: CGImageByteOrderInfo.order16Little.rawValue | CGImageAlphaInfo.none.rawValue),
                   provider: provider,
                   decode: nil,
                   shouldInterpolate: false,

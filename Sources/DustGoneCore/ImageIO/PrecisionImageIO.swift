@@ -439,7 +439,7 @@ public enum PrecisionImageIO {
             cgImage.alphaInfo != .noneSkipLast
 
         let targetBitmapInfo = CGBitmapInfo(
-            rawValue: CGImageByteOrderInfo.order16Host.rawValue |
+            rawValue: CGImageByteOrderInfo.order16Little.rawValue |
                 (hasAlpha ? CGImageAlphaInfo.last.rawValue : CGImageAlphaInfo.noneSkipLast.rawValue)
         )
         var format = vImage_CGImageFormat(
@@ -644,7 +644,7 @@ public enum PrecisionImageIO {
             if includeAlpha, let alpha = buffer.alpha {
                 bitsPerPixel = 64
                 bytesPerRow = width * 8
-                bitmapInfo = CGBitmapInfo(rawValue: CGImageByteOrderInfo.order16Host.rawValue | CGImageAlphaInfo.last.rawValue)
+                bitmapInfo = CGBitmapInfo(rawValue: CGImageByteOrderInfo.order16Little.rawValue | CGImageAlphaInfo.last.rawValue)
                 var rgba16 = [UInt16](repeating: 0, count: pixelCount * 4)
                 for i in 0..<pixelCount {
                     let s = i * 3
@@ -658,7 +658,7 @@ public enum PrecisionImageIO {
             } else {
                 bitsPerPixel = 48
                 bytesPerRow = width * 6
-                bitmapInfo = CGBitmapInfo(rawValue: CGImageByteOrderInfo.order16Host.rawValue | CGImageAlphaInfo.none.rawValue)
+                bitmapInfo = CGBitmapInfo(rawValue: CGImageByteOrderInfo.order16Little.rawValue | CGImageAlphaInfo.none.rawValue)
                 rawData = buffer.pixels.withUnsafeBytes { Data($0) }
             }
 

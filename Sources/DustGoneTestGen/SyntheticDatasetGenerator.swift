@@ -1419,7 +1419,7 @@ private func writeTIFF16RGB(
     guard let provider = CGDataProvider(data: data as CFData) else {
         throw TestGenError.imageCreationFailed(url.path)
     }
-    let bitmapInfo = CGBitmapInfo(rawValue: CGImageByteOrderInfo.order16Host.rawValue | CGImageAlphaInfo.none.rawValue)
+    let bitmapInfo = CGBitmapInfo(rawValue: CGImageByteOrderInfo.order16Little.rawValue | CGImageAlphaInfo.none.rawValue)
     guard let cgImage = CGImage(
         width: width,
         height: height,
