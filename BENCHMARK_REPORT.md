@@ -1,6 +1,39 @@
-# DustGone Benchmark & Diagnostics Report (`v1.1.0`)
+# DustGone Benchmark & Diagnostics Report (`v1.1.0` + `exp/v1.2-hairs-defocus-perf`)
 
-## 0. `v1.1.0` Final Release Summary (Smudge & Slight-Defocus Upgrade, `v1.0.0` -> `v1.1.0` A/B)
+## 0. Experimental Branch `exp/v1.2-hairs-defocus-perf` Verified Summary (`v1.1.0` -> `v1.2`)
+
+Measured on Release `.build/release/dustgone` and `build/Release/DustGone.app` (`230 MB`, ad-hoc signed, `plutil -lint` OK) under `taskpolicy -b -c background nice -n 15` on Apple M2 Pro / `16.0 GB` Unified Memory (macOS `27.2.1`, Build `26B131`). `main` remains strictly fixed at `v1.1.0` (`f9c80e0ca488332b2be77ab7c267528e325a8923`).
+
+### 0-v1.2A. Track 1 — Warm 24 MP Speedup (`--profile autoMaterial --backend hybrid --json`)
+
+Same-session comparison (1 warmup + 1 timed run per binary on identical 24 MP 16-bit TIFF frame):
+
+| Metric | `v1.1.0` (`f9c80e0`) | **`v1.2` (`exp/v1.2`)** | Delta / Speedup |
+| :--- | :---: | :---: | :--- |
+| Wall Clock Time | `18,151.8 ms` | **`12,381.1 ms`** | **`1.47×` faster (`-31.8%`)** |
+| Engine `total` | `16,519.2 ms` | **`10,805.9 ms`** | **`1.53×` faster** |
+| Stage `fusionAndCCL` | `3,059.0 ms` | **`220.1 ms`** | **`13.9×` faster** |
+| Detected Candidates | `31` (`26` conf / `5` unc) | **`31` (`26` conf / `5` unc)** | **Identical counts** |
+
+### 0-v1.2B. Tracks 2 & 3 — Long Dark Hairs, Seams, Defocus & Holdout A/B
+
+| Suite / Bucket | Metric | `v1.1.0` Baseline | **`v1.2` Final (`hybrid` / noted)** | Delta / Verdict |
+| :--- | :--- | :---: | :---: | :--- |
+| **Suite A+ `long_dark_hair`** *(3×512p 16-bit, 6 objs)* | ObjR / ObjP / PixF1 / Mean PSNR | `0.8333 (5/6)` / `0.8182` / `0.5250` / `17.47 dB` | **`1.00 (6/6)` / `1.00` / `0.9136` / `41.84 dB`** | **`+24.37 dB`**, `fp_objs=0`, `SSIM 0.99812` (`matte 48.05`, `gloss 49.28`, `fdm 28.20 dB`) |
+| **Suite A+ `long_dark_hair`** *(`classicalPhysics`)* | ObjR / ObjP / PixF1 / Mean PSNR | — | **`1.00 (6/6)` / `0.75` / `0.7749` / `46.55 dB`** | Full curved dark-hair capture without ANE |
+| **Suite A+ `neg_dark_seams_engraving`** | FP Objects / FP Pixels | `3` / `1,764 px` (`hybrid`); `2` / `3,040 px` (`classical`) | **`0` / `0 px`** *(both `hybrid` & `classical`)* | **`-100%` structural dark seam/groove FPs** |
+| **Suite A+ `hard_neg` total** *(7 clean 512p scenes)* | FP Objects / FP Pixels | `7` / `1,951 px` | **`4` / `49 px`** | **`-97.5%` FP pixels** across all 7 hard negatives |
+| **Suite A+ `defocus_dust` & `defocus_soft`** | ObjR / PixF1 / Mean PSNR | `17/17` (`50.64 dB`); `9/9` (`53.36 dB`) | **`17/17` (`0.8510`, `50.64 dB`); `9/9` (`0.7462`, `53.36 dB`)** | Preserved `1.00` recall, `fp_objs=0` |
+| **Suite A+ `smudge`** *(4×512p, 10 objs)* | ObjR / ObjP / PixF1 / Mean PSNR | `0.80` / `1.00` / `0.6089` / `36.49 dB` | **`0.80` / `1.00` / `0.6150` / `36.59 dB`** | `+0.10 dB`, higher PixF1, `fp_objs=0` |
+| **Suite B Holdout** *(5×24 MP real macro)* | DustR / HairR / ObjP / ForbidFP / RSS / outDiffs | `0.2810` / `0.0870` / `0.1898` / `3,584 px` / `950.2 MB` / `0` | **`0.2810` / `0.0870` / `0.1898` / `3,574 px` / `826.7 MB` / `0`** | `fusionAndCCL` **`7.08×`** faster (`2,570.6 → 363.3 ms`), `-10 px` ForbidFP, **`-123.5 MB`** RSS |
+| **Suite C CC0 Studio Set** *(13 photos)* | Detected / Applied / Peak RSS / Elapsed | — | **`1,922` / `1,811` / `1,077.2 MB` / `200.35 s`** | Zero FP explosion on unseen CC0 studio photos |
+
+- **Evidence-Gated Rejection (Track 3 Defocus A/B):** Tested lowering `isJointDefocusDust` (`aneMaxDust >= 0.18`); measured `defocus_soft` `pix_f1 0.7437` vs `0.7462` (`53.42` vs `53.36 dB`) and `Suite B` `ForbidFP=3,575` (`+1 px` FP, zero recall gain) -> **reverted** cleanly per evidence rule.
+- **Verification (`exp/v1.2` Final):** `swift test -j 2` **`76 / 76` PASS** (`0` failures across 14 suites incl. `V120HairsDefocusAndUXTests`); `/usr/bin/leaks --atExit` **`0 leaks for 0 total leaked bytes`** (`259.9 MB` peak footprint); `--gui-functional-test` (`passed: true`, `idleUpdateNSViewCount: 0`, `hitTested=13/13 popUps=1 sliders=3 clicked=6 failureReasons=[]`, `exportOutsideMaskDiffCount=0`) & `--verify-windowgroup-inspector` (`passed=true`, `idleUpdates=0`, `errors=[]`).
+
+---
+
+## 0-v1.1. `v1.1.0` Final Release Summary (Smudge & Slight-Defocus Upgrade, `v1.0.0` -> `v1.1.0` A/B)
 
 Measured on final Release `build/Release/DustGone.app` (`1.1.0`, `230 MB`, ad-hoc signed, `codesign --verify --deep --strict` pass, `plutil -lint` OK, `dustgone 1.1.0`) under `taskpolicy -b -c background nice -n 15` on Apple M2 Pro / `16.0 GB` Unified Memory (macOS `27.2.1`, Build `26B131`):
 

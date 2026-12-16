@@ -4,6 +4,26 @@ All notable changes to **DustGone** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased - exp/v1.2-hairs-defocus-perf] - 2026-12-16
+
+Branch-isolated optimization, long curved dark-hair detection & structural seam filtering, and focused studio UX improvements (`main` strictly fixed at `v1.1.0`).
+
+### Added & Improved
+
+- **Performance & Memory Optimizations (`DefectDetector.swift`, `DustSegANEDetector.swift`, `MorphologyEngine.swift`, `ProtectionMaps.swift`, `QuantizedProbabilityCache.swift`, `SpecializedDetectors.swift`, `SubjectIsolator.swift`):**
+  - Parallelized heavy per-tile computations, vectorized integral noise/CCL passes, added deterministic `QuantizedProbabilityCache`, and eliminated redundant dictionary lookups in hot fusion loops — delivering **`1.47×` warm 24 MP wall speedup** (`18,151.8 → 12,381.1 ms`), **`13.9×` faster `fusionAndCCL`** (`3,059.0 → 220.1 ms`), **`7.08×` faster Suite B `fusionAndCCL`** (`2,570.6 → 363.3 ms`), and **`-123.5 MB` Peak RSS** (`950.2 → 826.7 MB`) on 5×24 MP real macro frames with `0` outside-mask diffs.
+- **Long Curved Dark Hairs & Straight Seam Filtering (`ProtectionMaps.swift`, `DefectDetector.swift`, `HairDetector.swift`):**
+  - Added `O(1)` weighted fine gradient energy (`eFine`) and perpendicular flank persistence checks (`d = 11, 15, 19`) in `ProtectionMaps.computeTextureShield` so isolated curved dark hairs on smooth matte/glossy surfaces stay unshielded (`< 0.05`) while periodic FDM layer ridges stay shielded.
+  - Added isolated `dhMask` Curved Dark-Hair Rescue Pass, extended Hessian scales for `hairSensitivity >= 0.40`, `isRulerStraightDarkSeam` structural seam/groove suppression, and endpoint stub absorption in `finalizeCandidates` — raising `Suite A+ long_dark_hair` from `5/6 (17.47 dB, PixF1 0.525)` to **`6/6 (41.84 dB, PixF1 0.9136)`** while eliminating `neg_dark_seams_engraving` false positives (`3/1,764 px` -> **`0/0 px`** in `hybrid`, `2/3,040 px` -> **`0/0 px`** in `classicalPhysics`) and lowering `Suite B ForbidFP` (`3,584 → 3,574 px`).
+  - Restored zero-noise bright compact speck fallback (`role & 2 == 0 || aneProt < 0.35`) in `isUltraCleanCompact` / `isUltraCleanCompactSpeck`.
+- **Track 3 Out-of-Focus A/B (Evaluated & Reverted):**
+  - Evaluated relaxing `isJointDefocusDust`; measured no recall benefit and `+1 px` `Suite B ForbidFP`, so Track 3 was reverted cleanly under the evidence gate.
+- **Studio UX — Defect-Jump Navigation & One-Click Smudge Spot (`MaskProcessor.swift`, `RetouchTypes.swift`, `RetouchSession.swift`, `AppViewModel.swift`, `PhotoCanvasNSView.swift`, `MainWorkspaceView.swift`, `en/ru Localizable.strings`):**
+  - Added top-right reading-order defect-jump HUD (`Tab` / `Shift+Tab` previous/next candidate, `X` toggle enabled) with canvas auto-pan/focus (`focusRequestSeq`), keeping `InspectorView.swift` untouched.
+  - Added one-click `Smudge Spot` (`drop.halffull`, shortcut `O`, `MaskProcessor.smartSmudgeSpotMask` -> `RetouchSession.applySmartSmudgeSpot` -> `SmudgeInpainter` with ROI Undo/Redo).
+- **Tests (`Tests/DustGoneTests/V120HairsDefocusAndUXTests.swift`):**
+  - Added 3 unit/integration tests verifying bit-exact parallel detector determinism, curved dark-hair isolation vs periodic FDM ridges + straight seam rejection, and one-click `Smudge Spot` + ROI Undo (`76/76` total unit tests pass; `/usr/bin/leaks`: `0 leaks`; GUI functional & WindowGroup inspector checks passed).
+
 ## [1.1.0] - 2026-12-15
 
 Smudge & Slightly-Out-of-Focus Dust Detection and Texture-Preserving Restoration Upgrade (`SmudgeInpainter`, 4-Quadrant `HaloRefiner`, Compact Round-Defocus Routing, Fast `2×` Grid `detectSmudges`, and Verified A/B Gates).

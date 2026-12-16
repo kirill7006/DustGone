@@ -1,10 +1,21 @@
 # DustGone Project State & Readiness Assessment
 
-**Version:** `1.1.0` | **Platform:** macOS 15.0+ (Apple Silicon `arm64`) | **Build:** Swift 6 Release (`230 MB` `.app` bundle)
+**Active Experimental Branch:** `exp/v1.2-hairs-defocus-perf` (`main` fixed at **`v1.1.0`** / `f9c80e0ca488332b2be77ab7c267528e325a8923`) | **Platform:** macOS 15.0+ (Apple Silicon `arm64`) | **Build:** Swift 6 Release (`230 MB` `.app` bundle)
 
 ---
 
-## 1. Readiness Criteria Checklist
+## 0. Experimental Branch `exp/v1.2-hairs-defocus-perf` Status
+
+| Area | Implemented / Measured Status | Evidence |
+| :--- | :--- | :--- |
+| **Track 1 — Parallel & Cache Perf Optimization** | Parallelized `DetectTileContext` 5× (`SpecializedDetectors` LUTs + `localSigma` + `hairMask` + `destripe` + `wth`/`bth` tile work), replaced dynamic `[tIdx]` dict lookups with flat slices, and parallelized O(1) integral `HF` noise & CCL passes with zero quality loss | Same-session 24 MP warm `analyze`: Wall **`18.15 → 12.38 s`** (**`1.47×`**), `fusionAndCCL` **`3,059.0 → 220.1 ms`** (**`13.9×`**); Suite B `fusionAndCCL` **`2,570.6 → 363.3 ms`** (**`7.08×`**), Peak RSS `-123.5 MB` |
+| **Track 2 — Curved Dark Hairs & Seam Suppression** | Perpendicular flank persistence check in `ProtectionMaps.computeTextureShield` + isolated `dhMask` curved dark-hair rescue pass + ruler-straight dark-seam/engraving invariant (`isRulerStraightDarkSeam`) | `Suite A+ hybrid long_dark_hair`: **`5/6 → 6/6`**, PixF1 **`0.525 → 0.9136`**, PSNR **`17.47 → 41.84 dB` (`+24.37 dB`)**; `neg_dark_seams_engraving`: **`0` FPs / `0 px`** in both `hybrid` and `classicalPhysics`; `Suite B ForbidFP`: `3,584 → 3,574 px`, `outDiffs = 0` |
+| **Track 3 — Out-of-Focus Dust A/B** | Tested `isJointDefocusDust` threshold relaxation and **cleanly reverted** under Adopt-Only-If-Proven gate (`pix_f1 0.7437 vs 0.7462`, `+1 px` holdout FP, `0` recall gain) | Preserved `defocus_dust 17/17 (50.64 dB)` & `defocus_soft 9/9 (53.36 dB)` |
+| **Track 4 — Focused Studio UX** | Added reading-order Defect-Jump HUD (`Tab` / `Shift+Tab`, `X` toggle enabled) and one-click `Smudge Spot` (`O`, `MaskProcessor.smartSmudgeSpotMask` -> `SmudgeInpainter` with ROI Undo); `InspectorView.swift` untouched | `--gui-functional-test` (`passed=true`, `idleUpdateNSViewCount=0`) & `--verify-windowgroup-inspector` (`passed=true`); **`76/76` XCTest PASS**; `/usr/bin/leaks` **`0` leaks** |
+
+---
+
+## 1. Readiness Criteria Checklist (`v1.1.0` Baseline + `exp/v1.2`)
 
 | Criterion | Target / Expectation | Verified Status | Evidence |
 | :--- | :--- | :---: | :--- |
