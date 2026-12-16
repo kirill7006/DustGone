@@ -12,16 +12,22 @@
   <a href="#примеры-до--после-в-авторежиме"><img src="docs/assets/btn_examples_ru.png" alt="До / После" height="36"></a>
 </p>
 
-![Платформа: macOS 15+ Apple Silicon](https://img.shields.io/badge/platform-macOS%2015%2B%20Apple%20Silicon-0A84FF)
-![Swift 6](https://img.shields.io/badge/Swift-6.0%2B-F05138)
-![Лицензия кода: Apache-2.0](https://img.shields.io/badge/Code%20License-Apache--2.0-blue)
-![Веса DustSegANE: CC BY-NC-SA 4.0](https://img.shields.io/badge/DustSegANE%20Weights-CC%20BY--NC--SA%204.0-orange)
+[![Latest Release](https://img.shields.io/github/v/release/kirill7006/DustGone?color=0A84FF&label=Release)](https://github.com/kirill7006/DustGone/releases/latest)
+[![macOS CI](https://github.com/kirill7006/DustGone/actions/workflows/macos-ci.yml/badge.svg)](https://github.com/kirill7006/DustGone/actions/workflows/macos-ci.yml)
+[![Статус: Экспериментальный](https://img.shields.io/badge/Status-Experimental-D97706)](#экспериментальный-проект-и-идеи-для-улучшений)
+[![Платформа: macOS 15+ Apple Silicon](https://img.shields.io/badge/Platform-macOS%2015%2B%20Apple%20Silicon-0A84FF)](#системные-требования)
+[![Swift 6](https://img.shields.io/badge/Swift-6.0%2B-F05138)](#2-сборка-из-исходников)
+[![Лицензия кода: Apache-2.0](https://img.shields.io/badge/Code%20License-Apache--2.0-blue)](LICENSE)
+[![Веса DustSegANE: CC BY-NC-SA 4.0](https://img.shields.io/badge/DustSegANE%20Weights-CC%20BY--NC--SA%204.0-orange)](MODEL_LICENSE.md)
 
 </div>
 
 **DustGone** — нативная утилита для **macOS (Apple Silicon)**, созданная специально для точного автоматического и полуавтоматического удаления пыли, ворсинок, длинных изогнутых волосков и пятен с предметных и макрофотографий в сквозной точности **16 бит**.
 
 Приложение сфокусировано именно на предметной ретуши (не перегружено функциями универсального фоторедактора), работает **полностью локально** на нативных фреймворках Apple (`ImageIO`, `CoreGraphics`, `ColorSync`, `Accelerate`, `Metal`, `CoreML`, `Vision`, `AppKit`, `SwiftUI`) без сторонних Swift-пакетов и облачных вызовов, гарантируя **побитовую неизменность пикселей вне масок (`outsideMaskDiffCount == 0`)**.
+
+> [!NOTE]
+> **Экспериментальный открытый проект:** DustGone уже подходит для практической 16-битной ретуши предметных фото, однако точное автоматическое распознавание мелкой пыли, ворсинок, изогнутых волосков и расфокусных пятен на реальном пластике, металле, стекле и FDM-печати остаётся сложной исследовательской задачей. Относитесь к `v1.3.0` как к рабочей экспериментальной базе — сложные реальные кейсы, критика и PR по улучшению детекции, реставрации и скорости в рамках этой концепции очень приветствуются!
 
 ---
 
@@ -159,6 +165,22 @@ dustgone bench-restore --out restore_report.json --strips-dir ./qa_strips   # 15
 dustgone doctor
 dustgone mcp   # локальный stdio JSON-RPC 2.0 MCP-сервер (см. docs/MCP_CONFIG.md)
 ```
+
+---
+
+## Экспериментальный проект и идеи для улучшений
+
+DustGone публикуется как **открытый экспериментальный проект**. Ключевая цель — развивать инструмент строго в рамках исходной концепции: быстрая, полностью локальная утилита без внешних зависимостей для **16-битной ретуши на нативном macOS (Apple Silicon)** с **побитовой неизменностью пикселей вне маски (`outsideMaskDiffCount == 0`)**, не превращая её в тяжёлый универсальный фоторедактор или облачный/Python-стек.
+
+Если вы снимаете предметку/макро или работаете с обработкой изображений, Metal или Core ML — особенно приветствуются улучшения по таким направлениям:
+
+- **Точность детекции на сложных поверхностях:** более уверенный захват тонких изогнутых волосков поверх ярких бликов и фасок, полупрозрачной пыли на стекле/акриле и ещё меньшее число ложных срабатываний на гравировке и регулярных микротекстурах.
+- **Полностью открытая замена весов `Apache-2.0 / CC0`:** сбор открытых макрофотографий с пылью/ворсом для обучения модели без ограничений `CC BY-NC-SA 4.0` вместо `DustSegANE`.
+- **Текстурная 16-битная реставрация:** более чистое восстановление в линейном свете при пересечении волосков с чёткими гранями, направленным сатином шлифованного металла и слоями FDM-печати.
+- **Оптимизация под Metal и ANE (Apple Silicon):** перенос части многомасштабных ядер на Metal и снижение пикового потребления RAM при пакетной обработке 45–60 Мп.
+- **Эргономика студии:** доработка клавиатурного разбора спорных дефектов, ещё более удобный обмен 16-битными TIFF с Capture One и VoiceOver / Accessibility.
+
+Текущие измеренные ограничения описаны в [PROJECT_STATE.md](PROJECT_STATE.md), инженерные требования — в [CONTRIBUTING.md](CONTRIBUTING.md), а идеи и баги можно присылать через [Issues / Proposals](https://github.com/kirill7006/DustGone/issues/new/choose).
 
 ---
 

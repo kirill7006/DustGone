@@ -82,11 +82,46 @@ APP_SIZE="$(ls -lh "${DIST_DIR}/${APP_ZIP}" | awk '{print $5}')"
 MODEL_SIZE="$(ls -lh "${DIST_DIR}/${MODEL_ZIP}" | awk '{print $5}')"
 
 cat > "${DIST_DIR}/RELEASE_NOTES_v${VERSION}.md" <<EOF
+<div align="center">
+
+<img src="https://raw.githubusercontent.com/kirill7006/DustGone/v${VERSION}/docs/assets/dustgone_banner_en.png" alt="DustGone — Experimental Native 16-Bit macOS Product Retouching" width="100%">
+
 # DustGone v${VERSION} (Build ${BUILD_NUM}) — Apple Silicon macOS 15+
 
-Native 16-bit product & macro photography dust, lint, hair, and smudge removal utility built strictly on Apple frameworks (\`ImageIO\`, \`CoreGraphics\`, \`ColorSync\`, \`Accelerate\`, \`Metal\`, \`CoreML\`, \`Vision\`, \`AppKit\`, \`SwiftUI\`) with bit-exact background invariance (\`outsideMaskDiffCount == 0\`).
+<p>
+  <a href="https://github.com/kirill7006/DustGone/releases/download/v${VERSION}/${APP_ZIP}"><img src="https://img.shields.io/badge/Download_v${VERSION}-macOS_arm64_${APP_SIZE}-0A84FF?style=for-the-badge" alt="Download DustGone macOS arm64"></a>
+  &nbsp;
+  <a href="https://github.com/kirill7006/DustGone#experimental-project--call-for-contributions"><img src="https://img.shields.io/badge/Status-Experimental-D97706?style=for-the-badge" alt="Experimental Project"></a>
+  &nbsp;
+  <a href="https://github.com/kirill7006/DustGone#system-requirements"><img src="https://img.shields.io/badge/macOS-15%2B%20Apple%20Silicon-1F2937?style=for-the-badge" alt="macOS 15+ Apple Silicon"></a>
+  &nbsp;
+  <a href="https://github.com/kirill7006/DustGone/blob/v${VERSION}/LICENSE"><img src="https://img.shields.io/badge/Code-Apache--2.0-2563EB?style=for-the-badge" alt="Apache-2.0 Code License"></a>
+  &nbsp;
+  <a href="https://github.com/kirill7006/DustGone/blob/v${VERSION}/MODEL_LICENSE.md"><img src="https://img.shields.io/badge/DustSegANE-CC%20BY--NC--SA%204.0-EA580C?style=for-the-badge" alt="CC BY-NC-SA 4.0 Model Weights"></a>
+</p>
 
-> **Русская версия описания ниже / Russian release notes below.**
+</div>
+
+> [!NOTE]
+> **Experimental Open-Source Release:** Native **16-bit** product & macro photography dust, lint, hair, and smudge removal built strictly on Apple frameworks (\`ImageIO\`, \`CoreGraphics\`, \`ColorSync\`, \`Accelerate\`, \`Metal\`, \`CoreML\`, \`Vision\`, \`AppKit\`, \`SwiftUI\`) with bit-exact background invariance (\`outsideMaskDiffCount == 0\`). Ideas, edge-case samples, and PRs improving detection, texture restoration, or Apple Silicon optimization within this focused local concept are warmly welcome!
+>
+> *Русская версия описания ниже / Russian release notes below.*
+
+## Video Demos (1080p 60fps MP4s attached below)
+
+| 16-Bit Product Cleaning Showcase (0:36) | Real-Time 4-Click Studio Workflow (0:36) |
+| :---: | :---: |
+| [![Watch 16-Bit Product Cleaning Showcase](https://raw.githubusercontent.com/kirill7006/DustGone/v${VERSION}/docs/assets/video_showcase_en.jpg)](https://github.com/kirill7006/DustGone/releases/download/v${VERSION}/DustGone_Showcase_EN_1080p.mp4) | [![Watch Real-Time Studio Workflow](https://raw.githubusercontent.com/kirill7006/DustGone/v${VERSION}/docs/assets/video_workflow_en.jpg)](https://github.com/kirill7006/DustGone/releases/download/v${VERSION}/DustGone_Workflow_EN_1080p.mp4) |
+
+*Russian-localized \`DustGone_Showcase_RU_1080p.mp4\` and \`DustGone_Workflow_RU_1080p.mp4\` are also attached to this release.*
+
+## Interface & Auto-Mode Preview
+
+| Native Dark UI (EN) | 16-Bit Split Before / After |
+| :---: | :---: |
+| ![Dark EN](https://raw.githubusercontent.com/kirill7006/DustGone/v${VERSION}/docs/screenshots/dustgone_dark_en.png) | ![Split Light](https://raw.githubusercontent.com/kirill7006/DustGone/v${VERSION}/docs/screenshots/dustgone_split_light.png) |
+
+<p><img src="https://raw.githubusercontent.com/kirill7006/DustGone/v${VERSION}/docs/examples/v130_real_01_fiber_macro.png" alt="Strict Default Auto Mode Fiber Removal" width="100%"></p>
 
 ## Highlights (EN)
 
@@ -100,6 +135,7 @@ Native 16-bit product & macro photography dust, lint, hair, and smudge removal u
 | :--- | :---: | :--- | :--- |
 | \`${APP_ZIP}\` | ${APP_SIZE} | App/Code \`Apache-2.0\` + bundled \`DustSegANE\` \`CC BY-NC-SA 4.0\` | \`${APP_SHA256}\` |
 | \`${MODEL_ZIP}\` | ${MODEL_SIZE} | \`CC BY-NC-SA 4.0\` (Non-Commercial standalone Core ML bundle for source builds) | \`${MODEL_SHA256}\` |
+| \`DustGone_Showcase_{EN,RU}_1080p.mp4\` & \`DustGone_Workflow_{EN,RU}_1080p.mp4\` | 33M / 20M | Repo Assets | — |
 
 ## Installation / Установка (macOS Gatekeeper Note)
 
@@ -122,11 +158,12 @@ This release bundle is **ad-hoc signed** (\`codesign --force --deep --sign -\`) 
 - **Эфемерный сессионный кэш \`SparseDelta16\`:** мгновенное переключение между обработанными кадрами и пакетный экспорт без повторного пересчёта (сжатие LZFSE, лимит 1.5 ГБ LRU, автоочистка при выходе из приложения, \`0\` отличий вне маски).
 - **Ускорение без потери качества и защита от гонок:** оптимизированы многомасштабные детекторы и защитные карты (\`-10.8%\` на 24 Мп кадре, \`-12.3%\` на пакете из 13 фото) и усилена потокобезопасность \`RetouchSession\`.
 
-## Split Licensing / Раздельное лицензирование
+## Split Licensing & Contributions / Лицензии и участие
 
 - **Source Code, CLI, \`DustClassifierANE\`, and CC0 samples:** **Apache License 2.0** (\`LICENSE\`).
 - **Pretrained \`DustSegANE v0.6.0\` weights:** **CC BY-NC-SA 4.0** (\`MODEL_LICENSE.md\`, Non-Commercial).
 - **Commercial / Pure Apache-2.0 Usage:** Omit \`DustSegANE.mlmodelc\` when building from source or remove \`DustGone.app/Contents/Resources/DustSegANE.mlmodelc\` (and \`DustGone_DustGoneCore.bundle/Contents/Resources/DustSegANE.mlmodelc\`) to run strictly in Apache-2.0 \`classicalPhysics\` + \`DustClassifierANE\` mode.
+- **Want to help push accuracy & speed further?** Check [\`CONTRIBUTING.md\`](https://github.com/kirill7006/DustGone/blob/v${VERSION}/CONTRIBUTING.md) and [\`PROJECT_STATE.md\`](https://github.com/kirill7006/DustGone/blob/v${VERSION}/PROJECT_STATE.md) or [open an issue / proposal](https://github.com/kirill7006/DustGone/issues/new/choose).
 EOF
 
 echo "[package_release] Done:"

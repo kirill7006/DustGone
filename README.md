@@ -12,16 +12,22 @@
   <a href="#before--after-auto-mode"><img src="docs/assets/btn_examples_en.png" alt="Before / After" height="36"></a>
 </p>
 
-![Platform: macOS 15+ Apple Silicon](https://img.shields.io/badge/platform-macOS%2015%2B%20Apple%20Silicon-0A84FF)
-![Swift 6](https://img.shields.io/badge/Swift-6.0%2B-F05138)
-![Code License: Apache-2.0](https://img.shields.io/badge/Code%20License-Apache--2.0-blue)
-![DustSegANE Weights: CC BY-NC-SA 4.0](https://img.shields.io/badge/DustSegANE%20Weights-CC%20BY--NC--SA%204.0-orange)
+[![Latest Release](https://img.shields.io/github/v/release/kirill7006/DustGone?color=0A84FF&label=Release)](https://github.com/kirill7006/DustGone/releases/latest)
+[![macOS CI](https://github.com/kirill7006/DustGone/actions/workflows/macos-ci.yml/badge.svg)](https://github.com/kirill7006/DustGone/actions/workflows/macos-ci.yml)
+[![Status: Experimental](https://img.shields.io/badge/Status-Experimental-D97706)](#experimental-project--call-for-contributions)
+[![Platform: macOS 15+ Apple Silicon](https://img.shields.io/badge/Platform-macOS%2015%2B%20Apple%20Silicon-0A84FF)](#system-requirements)
+[![Swift 6](https://img.shields.io/badge/Swift-6.0%2B-F05138)](#2-build-from-source)
+[![Code License: Apache-2.0](https://img.shields.io/badge/Code%20License-Apache--2.0-blue)](LICENSE)
+[![DustSegANE Weights: CC BY-NC-SA 4.0](https://img.shields.io/badge/DustSegANE%20Weights-CC%20BY--NC--SA%204.0-orange)](MODEL_LICENSE.md)
 
 </div>
 
 **DustGone** is a native **macOS (Apple Silicon)** utility built for precision **16-bit** automatic and semi-automatic removal of dust, lint, curved hairs, and smudges from product and macro photographs.
 
 Designed as a specialized retouching tool rather than a bloated photo editor, it runs **100% locally** on native Apple frameworks (`ImageIO`, `CoreGraphics`, `ColorSync`, `Accelerate`, `Metal`, `CoreML`, `Vision`, `AppKit`, `SwiftUI`) with zero external Swift dependencies, zero cloud uploads, and **bit-exact pixel invariance outside active masks (`outsideMaskDiffCount == 0`)**.
+
+> [!NOTE]
+> **Experimental Open-Source Project:** DustGone is ready for practical 16-bit product retouching, yet reliable automatic detection of subtle dust, lint, curved hairs, and defocus specks across real plastics, metals, glass, and FDM 3D prints remains an open engineering challenge. Treat `v1.3.0` as an experimental foundation — real-world edge cases, feedback, and PRs improving detection, restoration, or performance within this focused native concept are very welcome!
 
 ---
 
@@ -159,6 +165,22 @@ dustgone bench-restore --out restore_report.json --strips-dir ./qa_strips   # 15
 dustgone doctor
 dustgone mcp   # stdio JSON-RPC 2.0 MCP server (see docs/MCP_CONFIG.md)
 ```
+
+---
+
+## Experimental Project & Call for Contributions
+
+DustGone is published as an **open experimental project**. The goal is to stay strictly faithful to its core concept — a fast, 100% local, zero-dependency, **16-bit native macOS (Apple Silicon)** retouching utility with **bit-exact background invariance (`outsideMaskDiffCount == 0`)**, rather than turning into a general photo editor or a heavy cloud/Python stack.
+
+If you shoot product/macro photography or work on image processing, Metal, or Core ML, improvements within this concept are especially welcome:
+
+- **Hard-Surface Detection Accuracy:** Better recall on faint curved hairs over high-glare bevels, translucent dust on clear glass/acrylic, and even fewer false positives on fine engravings or regular micro-textures.
+- **Fully Open Apache-2.0 / CC0 Dataset & Weights:** Contributing clean, open-licensed macro dust/hair pairs to train a 100% Apache-2.0 commercial-friendly replacement for `DustSegANE` (`CC BY-NC-SA 4.0`).
+- **16-Bit Texture-Aware Restoration:** Sharper linear-light hair/ribbon synthesis across crossing edges, anisotropic brushed metal, and periodic FDM print layers without disturbing clean neighbors.
+- **Apple Silicon Metal / ANE Optimization:** Offloading additional multi-scale tile kernels to Metal and reducing peak memory on 45–60 MP batches.
+- **Focused Studio Ergonomics:** Keyboard-first triage refinements, smoother Capture One 16-bit TIFF round-trips, and macOS Accessibility polish.
+
+See [PROJECT_STATE.md](PROJECT_STATE.md) for current measured limitations, read [CONTRIBUTING.md](CONTRIBUTING.md) for non-negotiable engineering invariants, or [open an issue / proposal](https://github.com/kirill7006/DustGone/issues/new/choose).
 
 ---
 

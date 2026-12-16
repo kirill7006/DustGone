@@ -18,6 +18,16 @@ Every pull request must uphold these non-negotiable guarantees:
 3. **Non-Destructive File I/O:** Source files must never be overwritten (`cannotOverwriteSource`).
 4. **Native-Only Dependencies:** Do not add third-party SwiftPM dependencies unless there is a clear, measured technical justification.
 
+## Areas Where Improvements Are Most Welcome
+
+DustGone intentionally stays focused on specialized, 100% local 16-bit product retouching rather than expanding into a general photo editor. Contributions aligned with this direction are especially appreciated:
+
+1. **Hard-Surface Detection Accuracy:** Improving recall on faint curved hairs over glare/bevels and translucent dust on clear glass/acrylic while keeping engraving and micro-texture false positives near zero.
+2. **Open `Apache-2.0 / CC0` Weights:** Contributing open-licensed macro dust/hair pairs to train a fully permissive commercial-friendly replacement for `DustSegANE` (`CC BY-NC-SA 4.0`).
+3. **16-Bit Texture-Aware Restoration:** Cleaner linear-light synthesis across sharp edges, directional brushed metal, and periodic FDM ridges without disturbing clean neighbors.
+4. **Apple Silicon Metal & Memory Efficiency:** Offloading multi-scale detection/restoration kernels to Metal and tightening peak memory on 45–60 MP batches.
+5. **Studio Ergonomics & Accessibility:** Refining keyboard-first triage, Capture One 16-bit TIFF round-trips, and macOS Accessibility support.
+
 ## Local Build & Testing
 
 ```bash
