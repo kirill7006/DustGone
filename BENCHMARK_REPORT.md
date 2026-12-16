@@ -1,8 +1,8 @@
-# DustGone Benchmark & Diagnostics Report (`v1.1.0` + `exp/v1.2-hairs-defocus-perf`)
+# DustGone Benchmark & Diagnostics Report (`v1.2.0`)
 
-## 0. Experimental Branch `exp/v1.2-hairs-defocus-perf` Verified Summary (`v1.1.0` -> `v1.2`)
+## 0. `v1.2.0` Release Summary (Performance, Curved Dark-Hair Rescue & Studio UX, `v1.1.0` -> `v1.2.0`)
 
-Measured on Release `.build/release/dustgone` and `build/Release/DustGone.app` (`230 MB`, ad-hoc signed, `plutil -lint` OK) under `taskpolicy -b -c background nice -n 15` on Apple M2 Pro / `16.0 GB` Unified Memory (macOS `27.2.1`, Build `26B131`). `main` remains strictly fixed at `v1.1.0` (`f9c80e0ca488332b2be77ab7c267528e325a8923`).
+Measured on Release `.build/release/dustgone` and `build/Release/DustGone.app` (`230 MB`, ad-hoc signed, `plutil -lint` OK) under `taskpolicy -b -c background nice -n 15` on Apple M2 Pro / `16.0 GB` Unified Memory (macOS `27.2.1`, Build `26B131`). `release/v1.1.0` is preserved at `f9c80e0ca488332b2be77ab7c267528e325a8923`.
 
 ### 0-v1.2A. Track 1 — Warm 24 MP Speedup (`--profile autoMaterial --backend hybrid --json`)
 

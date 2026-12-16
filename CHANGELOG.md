@@ -4,9 +4,9 @@ All notable changes to **DustGone** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased - exp/v1.2-hairs-defocus-perf] - 2026-12-16
+## [1.2.0] - 2026-12-16
 
-Branch-isolated optimization, long curved dark-hair detection & structural seam filtering, and focused studio UX improvements (`main` strictly fixed at `v1.1.0`).
+Performance optimization, long curved dark-hair detection & structural seam filtering, and focused studio UX improvements (`release/v1.1.0` preserved at `f9c80e0`).
 
 ### Added & Improved
 

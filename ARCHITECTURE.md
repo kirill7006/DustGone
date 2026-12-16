@@ -1,4 +1,4 @@
-# DustGone Architecture (`v1.1.0`)
+# DustGone Architecture (`v1.2.0`)
 
 ## 1. High-Level Modular Design
 
@@ -179,3 +179,15 @@ All zones are stored as compact `RetouchZone` structs (`ZoneTypes.swift`) holdin
   - Compact round blurred specks (`aspectRatio < 1.65`, `circularity >= 0.55` or `bboxFill >= 0.52`, `maxSpan <= 15`, `area <= 115`) avoid false `.hairOrLint` routing in both `evaluateTileCandidate` and Hybrid Path 1.
 - **`2×` Grid `SpecializedDetectors.detectSmudges` & Clutter Veto:**
   - Runs CIE `L*` + `(a*, b*)` band-pass filtering against `4×` wide blurs, 4-axis bilateral checks, and BFS strictly on the `2×` grid (`+0.22 s` stage overhead on 24 MP), enforcing structural shield caps, interior roughness/surround-flatness (`meanGradOut <= 0.015`, `meanGradIn <= 1.35 * meanGradOut + 0.014`), and a **per-tile clutter veto** (`<= 6` components and `<= 4%` tile area) paired with `isVerifiedSmudge` (`smudgeMask` confirmed-only ANE bypass in `.hybrid`).
+
+---
+
+## 9. `v1.2.0` Performance, Curved Dark-Hair Rescue & Studio UX
+
+- **Parallel Tile Pipeline & Flat Fusion (`DefectDetector.swift`, `DustSegANEDetector.swift`, `QuantizedProbabilityCache.swift`):**
+  - Parallelizes per-tile specialized detection, `localSigma`, `HairDetector`, destriping, and top-hat stages across bounded worker groups while replacing dynamic `[tIdx]` hash-map lookups in fusion/CCL loops with direct flat arrays, cutting warm 24 MP `fusionAndCCL` from `3,059.0 ms` to `220.1 ms` (`13.9×`) and total wall time `1.47×` with identical detections and `0` outside-mask diffs.
+- **Texture-Shield Flank Persistence & Isolated Curved Dark-Hair Rescue (`ProtectionMaps.swift`, `DefectDetector.swift`):**
+  - `ProtectionMaps.computeTextureShield` computes O(1) `boxFilter(radius: 2)` weighted gradient energy (`eFine`) and verifies texture persistence along perpendicular flanks (`d = 11, 15, 19`), preventing smooth-surface curved dark hairs (`textureShield < 0.05`) from being misclassified as periodic ridges.
+  - `DefectDetector` adds an isolated `dhMask` curved dark-hair pass (with straight-seam suppression `isRulerStraightDarkSeam` and ANE endpoint stub absorption) so curved dark hairs connect end-to-end (`41.84 dB`, `6/6`) without letting structural seams swallow nearby compact specks (`neg_dark_seams_engraving = 0` FPs).
+- **Canvas Defect Navigation & One-Click `Smudge Spot` (`MainWorkspaceView.swift`, `PhotoCanvasNSView.swift`, `MaskProcessor.swift`, `RetouchSession.swift`):**
+  - Adds reading-order defect navigation (`Tab` / `Shift+Tab`, `X` toggle enabled) with canvas focus synchronization and one-click `Smudge Spot` (`O`, `MaskProcessor.smartSmudgeSpotMask` -> `SmudgeInpainter` with ROI Undo/Redo), keeping `InspectorView.swift` clean.

@@ -1,10 +1,10 @@
 # DustGone Project State & Readiness Assessment
 
-**Active Experimental Branch:** `exp/v1.2-hairs-defocus-perf` (`main` fixed at **`v1.1.0`** / `f9c80e0ca488332b2be77ab7c267528e325a8923`) | **Platform:** macOS 15.0+ (Apple Silicon `arm64`) | **Build:** Swift 6 Release (`230 MB` `.app` bundle)
+**Version:** `1.2.0` (`main`, `release/v1.1.0` preserved at `f9c80e0ca488332b2be77ab7c267528e325a8923`) | **Platform:** macOS 15.0+ (Apple Silicon `arm64`) | **Build:** Swift 6 Release (`230 MB` `.app` bundle)
 
 ---
 
-## 0. Experimental Branch `exp/v1.2-hairs-defocus-perf` Status
+## 0. `v1.2.0` Release Summary (`main`)
 
 | Area | Implemented / Measured Status | Evidence |
 | :--- | :--- | :--- |

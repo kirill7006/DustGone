@@ -8,7 +8,12 @@
 
 ---
 
-## Key Highlights / Ключевые возможности (`v1.1.0`)
+## Key Highlights / Ключевые возможности (`v1.2.0`)
+
+- **Performance, Curved Dark-Hair Rescue & Studio UX (`v1.2.0`):**
+  - **1.47× Faster Warm 24 MP Processing & Zero Quality Loss:** Parallelized `DetectTileContext` pipelines, vectorized O(1) noise/CCL passes, flat cache indexing, and quantized probability caching reduce warm 24 MP wall time **`18.15 → 12.38 s`** (`1.47×`), stage `fusionAndCCL` **`3,059.0 → 220.1 ms`** (`13.9×`), and Suite B Peak RSS **`950.2 → 826.7 MB`** (`-123.5 MB`) with **`0`** outside-mask diffs.
+  - **Long Curved Dark Hairs & Zero Dark-Seam False Positives:** Flank persistence verification in `ProtectionMaps.computeTextureShield` + isolated `dhMask` dark-hair rescue + ruler-straight dark-seam suppression (`isRulerStraightDarkSeam`) raise curved dark-hair quality **`5/6 → 6/6`** (**`17.47 → 41.84 dB`**, PixF1 `0.525 → 0.9136`) while eliminating dark casing-seam FPs (`0 / 0 px` in both `hybrid` and `classicalPhysics`).
+  - **Defect-Jump Navigation & One-Click Smudge Spot:** Top-right canvas defect navigator (`Tab` / `Shift+Tab`, `X` toggle enabled) + `Smudge Spot` (`O`, `MaskProcessor.smartSmudgeSpotMask` -> `SmudgeInpainter` with ROI Undo).
 
 - **Smudge & Slight-Defocus Upgrade (`v1.1.0`):**
   - **Scene-Linear `SmudgeInpainter` & 4-Quadrant `HaloRefiner`:** Reconstructs semi-transparent smudges via pure-Laplace PDE (`useBiharmonicRefinement: false`, zero interior dome overshoot) + high-frequency texture preservation (`+5.90 dB` across 4 new smudge/defocus regimes `42.82 → 48.72 dB`, `smudge_semi_transparent_smooth = 54.38 dB`, `0` outside-mask diffs) and captures isotropic defocused PSF skirts while rejecting asymmetric macro chamfers.

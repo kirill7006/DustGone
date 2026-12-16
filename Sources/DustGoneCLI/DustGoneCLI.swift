@@ -262,7 +262,7 @@ struct DustGoneCLI {
             return
         }
         if subcommand == "--version" || subcommand == "-v" {
-            print("dustgone 1.1.0")
+            print("dustgone 1.2.0")
             return
         }
 
