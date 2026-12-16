@@ -862,9 +862,10 @@ public final class AppViewModel {
                 self.imageColorSpaceDescription = csName
                 self.updateGalleryMetadata(id: item.id, snapshot: snap, colorSpace: csName)
 
-                self.isLoading = false
                 if let cachedPrepared,
                    (savedEditState == nil || cachedPrepared.editState == savedEditState) {
+                    self.isProcessing = true
+                    self.isLoading = false
                     self.profile = cachedPrepared.editState.profile
                     self.mode = cachedPrepared.editState.mode
                     self.settings = cachedPrepared.editState.settings
@@ -893,6 +894,7 @@ public final class AppViewModel {
                     self.statusMessage = LF("status.done", self.snapshot?.enabledCount ?? 0)
                 } else if let savedEditState {
                     self.isProcessing = true
+                    self.isLoading = false
                     self.statusMessage = L("status.restoring")
                     self.profile = savedEditState.profile
                     self.mode = savedEditState.mode
@@ -916,7 +918,10 @@ public final class AppViewModel {
                 } else if currentMode == .manual {
                     self.statusMessage = L("status.ready")
                     await self.refreshSessionOutputs(session: loadedSession, generation: gen)
+                    self.isLoading = false
                 } else {
+                    self.isProcessing = true
+                    self.isLoading = false
                     try await self.runDetectionAndRestorationPipeline(
                         on: loadedSession,
                         itemID: item.id,
