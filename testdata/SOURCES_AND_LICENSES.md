@@ -27,12 +27,14 @@ All real-world sample photographs in `testdata/real_samples/` are Public Domain 
 
 ## Showcase Source Photographs (`docs/examples/`)
 
-Additional Wikimedia Commons photographs processed ephemerally in default Auto mode (`autoMaterial + hybrid`) to generate the comparison cards in [`docs/examples/`](../docs/examples/):
+Additional real commercial 16-bit product crops and Wikimedia Commons photographs processed in strict default Auto mode (`autoMaterial + hybrid`) to generate the comparison cards in [`docs/examples/`](../docs/examples/):
 
 | Showcase Card | Subject | Dimensions | Author | License | Source SHA-256 | Source |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `v130_product_01_fdm_ridges.png` & `v130_product_01_fdm_mask.png` | Real 16-bit product shoot: stepped black FDM stand + pixel mask proof | 3307 x 4961 | `kirill7006` | Apache-2.0 *(author-contributed repo documentation asset)* | — | Ephemeral local 16-bit Adobe RGB product shoot *(source TIFF not committed)* |
+| `v130_product_02_white_housing_hair.png` | Real 16-bit product shoot: white matte housing dark hair & FDM base | 3307 x 4961 | `kirill7006` | Apache-2.0 *(author-contributed repo documentation asset)* | — | Ephemeral local 16-bit Adobe RGB product shoot *(source TIFF not committed)* |
+| `v130_product_03_lcd_bezel.png` | Real 16-bit product shoot: glossy LCD digits, bezel & FDM rim | 3307 x 4961 | `kirill7006` | Apache-2.0 *(author-contributed repo documentation asset)* | — | Ephemeral local 16-bit Adobe RGB product shoot *(source TIFF not committed)* |
+| `v130_product_04_back_casing_edgecase.png` | Real 16-bit product shoot: borderline out-of-focus specks on matte plastic | 3307 x 4961 | `kirill7006` | Apache-2.0 *(author-contributed repo documentation asset)* | — | Ephemeral local 16-bit Adobe RGB product shoot *(source TIFF not committed)* |
 | `v130_real_01_fiber_macro.png` | Macro cotton cleaning swab & dark fiber | 4936 x 3296 | `Trougnouf` | CC BY 4.0 | `27bdc1a5cc78701c4d0c0edae97be6de6d2efa4e3a0484ff233e42ccfb793e91` | [Commons Page](https://commons.wikimedia.org/wiki/File:Close-up_of_a_cotton_swab_and_some_lens_dust_(DSCF3016).jpg) / [Direct](https://upload.wikimedia.org/wikipedia/commons/f/ff/Close-up_of_a_cotton_swab_and_some_lens_dust_%28DSCF3016%29.jpg) |
 | `v130_real_02_vinyl_24mp.png` | 24 MP black 12-inch vinyl LP micro-grooves & dust | 6000 x 4000 | `Evan-Amos` | Public Domain | `1a0bca153c1647b8a8281a1c869b50ec83e9212d1599cb700d52961a1ba5b6c9` | [Commons Page](https://commons.wikimedia.org/wiki/File:12in-LP-Vinyl-Record-Macro-Grooves.jpg) / [Direct](https://upload.wikimedia.org/wikipedia/commons/1/1b/12in-LP-Vinyl-Record-Macro-Grooves.jpg) |
 | `v130_real_03_ic_lettering.png` | Matte black RP2350 IC package with laser markings | 1920 x 1440 | `Profpcde` | CC0 1.0 | `f1daba7055d816b77c72fee01931fbc80a39947e87480f8eb3fc61bac4c2164e` | `testdata/real_samples/ic_laser_markings.jpg` (listed above) |
-| `v130_real_04_anodized_metal.png` | Anodized aluminum hardware with embossed markings | 1600 x 1200 | `User:Polyparadigm` | Public Domain | `864b691fa539950c745a421e53cba318b2d8759e00d75c2b4a86ddfe6b9668b8` | `testdata/real_samples/anodized_carabiners.jpg` (listed above) |
-| `v130_real_05_coated_metal.png` | Coated aqua-blue metal macro patina & bright dust | 1774 x 1774 | `Sisters.seamless` | CC0 1.0 | `1c210595476ed1e534f3487a3d33aaa3297b16dd620f9f4ce0539aeea54169d8` | `testdata/real_samples/aqua_dusty_metal.jpg` (listed above) |

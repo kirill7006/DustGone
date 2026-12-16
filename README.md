@@ -43,22 +43,32 @@ Designed as a specialized retouching tool rather than a bloated photo editor, it
 
 ## Before & After (Auto Mode)
 
-Every example below was processed automatically by Release `dustgone 1.3.0` in **strict default Auto mode (`--profile autoMaterial --backend hybrid`)** — zero manual brushes or slider tuning — on open-licensed **Public Domain / CC0 / CC BY 4.0** macro photographs:
+Every example below was processed automatically by Release `dustgone 1.3.0` in **strict default Auto mode (`--profile autoMaterial --backend hybrid`)** — zero manual brushes, masks, or slider tuning — on real **16-bit Adobe RGB** commercial product photographs and open-licensed **Public Domain / CC0 / CC BY 4.0** macros:
 
-<p><strong>1. Macro Cleaning Swab &amp; Dark Fiber (<code>4936×3296</code>, <code>CC BY 4.0</code>)</strong> — removes embedded dark fiber inside delicate cotton strands (<code>320</code> defects cleaned):</p>
+<p><strong>1. 16-Bit Product Shoot — Stepped Black FDM Stand (<code>3307×4961</code>, <code>16-bit Adobe RGB</code>)</strong> — removes curved white lint fibers and surface dust across diagonal FDM ridges and pocket edges while keeping print layers razor sharp (<code>120</code> defects / <code>3,862 px</code>):</p>
+<p><img src="docs/examples/v130_product_01_fdm_ridges.png" alt="16-Bit Product Shoot Dark FDM Ridges Auto Cleaning" width="100%"></p>
+
+<details>
+<summary>Inspect exact modified pixels (Auto Mask — 0 diffs outside masks)</summary>
+
+<p><img src="docs/examples/v130_product_01_fdm_mask.png" alt="Pixel-Exact Auto Mask on Dark FDM Ridges" width="100%"></p>
+
+</details>
+
+<p><strong>2. 16-Bit Product Shoot — White Matte Housing Hair &amp; FDM Base (<code>3307×4961</code>, <code>16-bit Adobe RGB</code>)</strong> — clears a curved dark hair on the white housing plus fine dust near the material boundary without softening edges or layer lines (<code>33</code> defects / <code>2,058 px</code>):</p>
+<p><img src="docs/examples/v130_product_02_white_housing_hair.png" alt="16-Bit Product Shoot White Matte Housing Hair Removal" width="100%"></p>
+
+<p><strong>3. 16-Bit Product Shoot — Glossy LCD Display, Digits &amp; Matte Bezel (<code>3307×4961</code>, <code>16-bit Adobe RGB</code>)</strong> — removes smudges and dust specs across the bezel, rim, and glass next to monochrome LCD digits while protecting the segments completely (<code>50</code> defects / <code>3,277 px</code>):</p>
+<p><img src="docs/examples/v130_product_03_lcd_bezel.png" alt="16-Bit Product Shoot LCD Display and Bezel Cleaning" width="100%"></p>
+
+<p><strong>4. Macro Cleaning Swab &amp; Dark Fiber (<code>4936×3296</code>, <code>CC BY 4.0</code>)</strong> — removes embedded dark fiber inside delicate cotton strands (<code>320</code> defects cleaned):</p>
 <p><img src="docs/examples/v130_real_01_fiber_macro.png" alt="Macro Fiber Removal in Default Auto Mode" width="100%"></p>
 
-<p><strong>2. 24 MP Black Vinyl LP (<code>6000×4000</code>, <code>Public Domain</code>)</strong> — clears white dust particles while keeping micro-grooves completely sharp (<code>141</code> defects cleaned):</p>
+<p><strong>5. 24 MP Black Vinyl LP (<code>6000×4000</code>, <code>Public Domain</code>)</strong> — clears white dust particles while keeping micro-grooves completely sharp (<code>141</code> defects cleaned):</p>
 <p><img src="docs/examples/v130_real_02_vinyl_24mp.png" alt="24 MP Vinyl Micro-Groove Dust Removal" width="100%"></p>
 
-<p><strong>3. Matte IC Package with Laser Markings (<code>1920×1440</code>, <code>CC0 1.0</code>)</strong> — cleans surface dust around markings while leaving laser lettering untouched:</p>
+<p><strong>6. Matte IC Package with Laser Markings (<code>1920×1440</code>, <code>CC0 1.0</code>)</strong> — cleans surface dust around markings while leaving laser lettering untouched:</p>
 <p><img src="docs/examples/v130_real_03_ic_lettering.png" alt="Matte IC Package Laser Lettering Protection" width="100%"></p>
-
-<p><strong>4. Anodized Aluminum Hardware (<code>1600×1200</code>, <code>Public Domain</code>)</strong> — cleans specular dust spots on curved metal while protecting highlights and embossed edges (<code>51</code> defects cleaned):</p>
-<p><img src="docs/examples/v130_real_04_anodized_metal.png" alt="Anodized Hardware Auto Cleaning" width="100%"></p>
-
-<p><strong>5. Coated Metal Patina Plate (<code>1774×1774</code>, <code>CC0 1.0</code>)</strong> — clears bright surface specks with patina grain intact (<code>282</code> defects cleaned):</p>
-<p><img src="docs/examples/v130_real_05_coated_metal.png" alt="Coated Aqua Metal Auto Cleaning" width="100%"></p>
 
 ---
 
@@ -179,6 +189,14 @@ If you shoot product/macro photography or work on image processing, Metal, or Co
 - **16-Bit Texture-Aware Restoration:** Sharper linear-light hair/ribbon synthesis across crossing edges, anisotropic brushed metal, and periodic FDM print layers without disturbing clean neighbors.
 - **Apple Silicon Metal / ANE Optimization:** Offloading additional multi-scale tile kernels to Metal and reducing peak memory on 45–60 MP batches.
 - **Focused Studio Ergonomics:** Keyboard-first triage refinements, smoother Capture One 16-bit TIFF round-trips, and macOS Accessibility polish.
+
+<details>
+<summary>Real-world edge case (open area for improvements): slightly defocused specks on matte plastic</summary>
+
+<p>In default Auto mode, sharper specks near the rim are removed while two soft, low-contrast out-of-focus specks on the matte back casing are intentionally left untouched rather than risking plastic grain smearing — a concrete target for better defocused-dust recall:</p>
+<p><img src="docs/examples/v130_product_04_back_casing_edgecase.png" alt="Borderline Defocused Dust Edge Case on Matte Plastic" width="100%"></p>
+
+</details>
 
 See [PROJECT_STATE.md](PROJECT_STATE.md) for current measured limitations, read [CONTRIBUTING.md](CONTRIBUTING.md) for non-negotiable engineering invariants, or [open an issue / proposal](https://github.com/kirill7006/DustGone/issues/new/choose).
 

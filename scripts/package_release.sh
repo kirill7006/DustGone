@@ -121,7 +121,8 @@ cat > "${DIST_DIR}/RELEASE_NOTES_v${VERSION}.md" <<EOF
 | :---: | :---: |
 | ![Dark EN](https://raw.githubusercontent.com/kirill7006/DustGone/v${VERSION}/docs/screenshots/dustgone_dark_en.png) | ![Split Light](https://raw.githubusercontent.com/kirill7006/DustGone/v${VERSION}/docs/screenshots/dustgone_split_light.png) |
 
-<p><img src="https://raw.githubusercontent.com/kirill7006/DustGone/v${VERSION}/docs/examples/v130_real_01_fiber_macro.png" alt="Strict Default Auto Mode Fiber Removal" width="100%"></p>
+<p><img src="https://raw.githubusercontent.com/kirill7006/DustGone/v${VERSION}/docs/examples/v130_product_01_fdm_ridges.png" alt="16-Bit Product Shoot: Dark FDM Ridges Auto Cleaning" width="100%"></p>
+<p><img src="https://raw.githubusercontent.com/kirill7006/DustGone/v${VERSION}/docs/examples/v130_product_02_white_housing_hair.png" alt="16-Bit Product Shoot: White Housing Hair Removal" width="100%"></p>
 
 ## Highlights (EN)
 
