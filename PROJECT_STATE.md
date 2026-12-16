@@ -1,10 +1,18 @@
 # DustGone Project State & Readiness Assessment
 
-**Version:** `1.2.0` (`main`, `release/v1.1.0` preserved at `f9c80e0ca488332b2be77ab7c267528e325a8923`) | **Platform:** macOS 15.0+ (Apple Silicon `arm64`) | **Build:** Swift 6 Release (`230 MB` `.app` bundle)
+**Version:** `1.3.0` (`main`, `release/v1.2.0` preserved at `49e4c69dc35d70b9f20d6810a526f8316bad315a`) | **Platform:** macOS 15.0+ (Apple Silicon `arm64`) | **Build:** Swift 6 Release
 
 ---
 
-## 0. `v1.2.0` Release Summary (`main`)
+## 0. `v1.3.0` Release Summary (`main`)
+
+| Area | Implemented / Measured Status | Evidence |
+| :--- | :--- | :--- |
+| **Track A — Ephemeral Sparse 16-Bit Session Cache & Left-Gallery Pre-Cleaning** | Added `Clean Unprocessed (N)` in the left gallery sidebar with per-row badges + cancel bar (`MainWorkspaceView.swift`, `InspectorView.swift` untouched), LZFSE `SparseDelta16` `SessionPreparedCache` (1.5 GB LRU, stale-PID cleanup, deleted on `applicationWillTerminate`), instant preview hydration, and Fast Path 1/2 zero-recompute batch export | `V130BatchCacheAndPerfTests` (`5/5` PASS): bit-identical 16-bit TIFF batch output vs uncached pipeline (`0` outside diffs), cache invalidation & exit cleanup verified; `--gui-functional-test` `editStateSaveRestoreVerified: true` |
+| **Track B — Zero-Quality-Loss CPU & Cache Perf Optimizations** | Parallelized `ProtectionMaps`, `HairDetector` scales, `DefectDetector` Top-Hat/Z-scores, `LocalTangentField` blurs, `SpecializedDetectors` blurs (`count >= 65_536`), unsafe-pointer `DustSegANEDetector` channel packing, and row-major `MaterialZoneClassifier.boxBlur` | Same-session 24 MP warm: **`-10.8%`** wall (`10,533.1 → 9,397.2 ms`), **`-12.3%`** engine `total`; Suite B (`5×24 MP`): `15.06 s` mean (`outDiffs=0`); Suite C (`13` CC0): **`200.35 → 175.72 s`** (`-12.3%`), identical `1,922 / 1,811`; Suite A+ 100% bit-exact |
+| **Actor Re-entrancy & Manual Edit Serialization** | Added `RetouchSession` checkout gate (`beginWorkingBufferCheckout` / `endWorkingBufferCheckout` + `waitForWorkingBufferReady()`), `isBusy` continuity during cache hydration, and `@MainActor` FIFO serialization in `AppViewModel` | `81/81` XCTest PASS (`15` suites), `/usr/bin/leaks --atExit`: **`0 leaks`**, live `--gui-functional-test`: `passed: true` (`idleUpdateNSViewCount: 0`) & `--verify-windowgroup-inspector`: `passed=true` |
+
+## 0-v1.2. `v1.2.0` Summary (`release/v1.2.0`)
 
 | Area | Implemented / Measured Status | Evidence |
 | :--- | :--- | :--- |
@@ -53,7 +61,7 @@
    - Upgrading to `ConvNeXt_Small_UNet` + diagonal Zhang-Suen tolerance + macro-bevel invariants + strict internal `autoMaterial` zone isolation on full-auto frames lifts real-macro dust recall (`0.2762`), cuts forbidden structural FPs by **`65%`** (`9,589 → 3,353 px`), and maintains clean LCD/edge safety. Tightly gated `DustSegANE_v8` fine-tuning (`<= 923 MB` RSS) scored lower on real macro holdout (`DustR=0.081` vs `0.2762`, `HairR=0.000` vs `0.0870`), so the adopt-only-if-better gate retained the proven `v0.6.0` ANE weights (`637/684` ops = `93.1%` ANE). Remaining very faint hairline segments in high-glare bevels can be healed in one click via the upgraded `Hair Trace` (`L`, now shadow-skirt aware).
 2. **Macro Anomaly Filtering vs Dust Focus on Industrial Datasets:**
    - Because `v0.6.0` applies a diagonal-span macro-bevel invariant (`area >= 550 && area / hypot(w, h) >= 6.8`) to protect molded seams and wall rims on product photos, large structural anomalies (`> 550 px` cracked capsules or missing hardware parts in `VisA`/`MVTec`) are intentionally filtered, reducing pixel F1 on industrial anomaly benchmarks while protecting real studio casings.
-3. **No Built-in Camera RAW Demosaicing:** DustGone operates exclusively on rendered 16-bit/8-bit raster files (`TIFF`, `PNG`, `JPEG`) rather than raw camera sensor formats (`.CR3`/`.NEF`/`.ARW`/`.IIQ`).
+3. **No Built-in Camera RAW Demosaicing (Capture One -> 16-Bit TIFF Recommended):** DustGone operates exclusively on rendered 16-bit/8-bit raster files (`TIFF`, `PNG`, `JPEG`) rather than raw camera sensor formats (`.CR3`/`.NEF`/`.ARW`/`.IIQ`). Theoretical evaluation confirmed that pre-cleaning RAWs and exporting third-party Linear or Bayer DNGs degrades Capture One's proprietary demosaicing, camera ICC color science, highlight recovery, and lens profiles; exporting 16-bit TIFF from Capture One into DustGone remains strictly superior.
 4. **Optional External Core ML Models Not Bundled in Git:**
    - `SAM2_1Tiny` (`apple/coreml-sam2.1-tiny`) is installed separately via `./scripts/install_v3_models.sh`.
    - `LaMaFP32.mlmodelc` is installed optionally via `./scripts/install_optional_lama_coreml.sh` (excluded by default because Phase 5 measured classical 16-bit restoration ahead on PSNR, speed, and RAM).

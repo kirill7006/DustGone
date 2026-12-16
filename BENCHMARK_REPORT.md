@@ -1,4 +1,25 @@
-# DustGone Benchmark & Diagnostics Report (`v1.2.0`)
+# DustGone Benchmark & Diagnostics Report (`v1.3.0`)
+
+## 0-v1.3. `v1.3.0` Release Summary (Session Cache, Left-Gallery Pre-Cleaning, Track B Perf & Actor Hardening)
+
+Measured on Release `.build/release/dustgone` and `build/Release/DustGone.app` under `taskpolicy -b -c background nice -n 15` (CLI/XCTest/leaks) and foreground AppKit (live GUI tests) on Apple M2 Pro / `16.0 GB` Unified Memory (macOS `27.2.1`, Build `26B131`). `release/v1.2.0` is preserved at `49e4c69dc35d70b9f20d6810a526f8316bad315a`.
+
+### 0-v1.3A. Track B — Same-Session 24 MP & Batch Speedup (`v1.2.0` vs `v1.3.0`, Bit-Identical Outputs)
+
+| Workload / Metric | `v1.2.0` (`49e4c69`) | **`v1.3.0` (`main`)** | Delta / Quality Check |
+| :--- | :---: | :---: | :--- |
+| **Warm 24 MP Frame** (`autoMaterial`, `hybrid`, Wall) | `10,533.1 ms` | **`9,397.2 ms`** | **`-10.8%` faster** (`31` cands `26/5` identical) |
+| └─ Engine `total` | `9,140.0 ms` | **`8,017.6 ms`** | **`-12.3%`** (`hairDetector 602.9 → 351.5`, `protectionMaps 1,362.7 → 1,054.5`, `sz_classify 924.0 → 649.2`, `topHatAndZ 362.5 → 291.1 ms`) |
+| **Suite B Holdout** *(5×24 MP real macro, `final_v130`)* | `17.65 s` mean wall / `12,359.7 ms` `total` | **`15.06 s` mean wall / `10,031.5 ms` `total`** | **`-14.7%` wall / `-18.8%` `total`**, `DustR 0.2810`, `HairR 0.0870`, `ObjP 0.1898`, `ForbidFP 3,574 px`, `outDiffs = 0` |
+| **Suite C CC0 Studio Set** *(13 photos)* | `200.35 s` | **`175.72 s`** (`1,528.3 MB` RSS) | **`-12.3%` faster**, identical `1,922` detected / `1,811` applied |
+| **Suite A+ (`hybrid` & `classical`)** *(20 scenes)* | `long_dark_hair 6/6 (41.84 dB, PixF1 0.9136)` | **Bit-exact match** | `defocus_dust 17/17 (50.64 dB)`, `defocus_soft 9/9 (53.36 dB)`, `smudge 8/10 (36.59 dB)`, `neg_dark_seams_engraving 0/0 px`, `hard_neg 4/49 px` |
+
+### 0-v1.3B. Track A — Ephemeral Sparse 16-Bit Delta Cache & Stability Gates
+
+- **Session Cache & Zero-Recompute Export (`V130BatchCacheAndPerfTests`, 5/5 PASS):** `SparseDelta16` (LZFSE-compressed sparse modified RGB16 pixels + BitMask) round-trips bit-identically with `0` outside-mask diffs, invalidates automatically on source size/mtime or settings changes, cleans up synchronously on app exit (`clearAllSync()`), and makes cached 16-bit TIFF batch export bit-identical to the full pipeline.
+- **Full Verification:** `swift test -j 2` **`81 / 81` PASS** across 15 suites (`0` failures); `/usr/bin/leaks --atExit` **`0 leaks for 0 total leaked bytes`** (`272.4 MB` peak footprint); `--gui-functional-test` (`passed: true`, `editStateSaveRestoreVerified: true`, `idleUpdateNSViewCount: 0`, `exportOutsideMaskDiffCount: 0`, `exportICCProfileByteMatch: true`); `--verify-windowgroup-inspector` (`passed=true`, `idleUpdates=0`, `errors=[]`).
+
+---
 
 ## 0. `v1.2.0` Release Summary (Performance, Curved Dark-Hair Rescue & Studio UX, `v1.1.0` -> `v1.2.0`)
 

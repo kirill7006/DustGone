@@ -1,4 +1,4 @@
-# DustGone Architecture (`v1.2.0`)
+# DustGone Architecture (`v1.3.0`)
 
 ## 1. High-Level Modular Design
 
@@ -47,8 +47,11 @@ DustGone strictly separates core 16-bit image processing (`DustGoneCore`) from i
 │  │                       PatchTextureInpainter (Criminisi + Top-3),     │
 │  │                       SensorNoiseModel, LaMaInpainter, MicroInpaint  │
 │  ├── Diagnostics/        ANEDiagnostics (macOS 15+ MLComputePlan audit) │
-│  ├── Pipeline/           RetouchSession (actor, dirty-rect preview),    │
-│  │                       ExportRecipe, BatchQueueManager                │
+│  ├── Pipeline/           RetouchSession (actor, checkout-gated,        │
+│  │                       dirty-rect preview), SessionPreparedCache      │
+│  │                       (ephemeral LZFSE SparseDelta16 1.5 GB LRU),    │
+│  │                       ExportRecipe, BatchQueueManager (zero-recompute│
+│  │                       prepared fast path)                            │
 │  ├── ResourceManagement/ ResourceGovernor, PreviewCache (<= 128 MB LRU) │
 │  └── QualityControl/     QualityEvaluator (eval metrics & integrity)    │
 └───────────────────────────────┬─────────────────────────────────────────┘

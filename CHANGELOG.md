@@ -4,6 +4,28 @@ All notable changes to **DustGone** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-16
+
+Session Sparse 16-bit Delta Cache, Left-Gallery "Clean Unprocessed", Zero-Recompute Batch Export, Zero-Quality-Loss Track B Parallel Optimizations, and Actor Re-entrancy Hardening (`release/v1.2.0` preserved at `49e4c69`).
+
+### Added & Improved
+
+- **Ephemeral Session Prepared Cache & Zero-Recompute Export (`ImageBuffer16.swift`, `SessionPreparedCache.swift`, `RetouchSession.swift`, `BatchQueueManager.swift`, `AppViewModel.swift`, `DustGoneApp.swift`):**
+  - Added LZFSE-compressed **Sparse 16-bit Pixel Deltas (`SparseDelta16`)** storing strictly the changed `(R, G, B)` UInt16 pixels inside `changedMask` with exact bit-for-bit restoration and `0` outside-mask pixel diffs.
+  - Added `SessionPreparedCache` (ephemeral temp storage deleted on app termination via `AppDelegate.applicationWillTerminate`, stale-PID directory cleanup on launch, bounded `1.5 GB` LRU cap, and automatic invalidation on source file size/mtime or recipe changes).
+  - Switching gallery photos and running batch exports (`BatchQueueManager`) use **Fast Path 1** (active in-memory session) or **Fast Path 2** (`SessionPreparedCache` sparse delta hit) to skip redundant `detect()` and `restore()` recomputation while remaining 100% bit-identical to full-pipeline 16-bit TIFF export.
+- **Left-Gallery Batch Pre-Cleaning (`MainWorkspaceView.swift`, `AppViewModel.swift`, EN/RU `Localizable.strings`):**
+  - Added **`Clean Unprocessed (N)`** / **`Очистить необработанные (N)`** directly above the left gallery list, processing strictly unprepared items sequentially with per-row status badges (`unprepared`, `queued`, `preparing`, `prepared`), inline progress + cancel bar, and `All Ready` / `Все готовы` completion indicator; kept `InspectorView.swift` untouched.
+- **Track B Zero-Quality-Loss CPU & Cache Optimizations (`ProtectionMaps.swift`, `HairDetector.swift`, `DefectDetector.swift`, `LocalTangentField.swift`, `DustSegANEDetector.swift`, `MaterialZoneClassifier.swift`, `SpecializedDetectors.swift`):**
+  - Parallelized the 4 `ProtectionMaps` shields, `HairDetector` Hessian scales (with deterministic ascending-order merge), `DefectDetector` multi-scale Top-Hat and Z-score passes, `LocalTangentField.computeForDustSegANE` tensor blurs, and `SpecializedDetectors.detectTextureAwareLoGMAD` Gaussian blurs (`count >= 65_536`), rewrote `MaterialZoneClassifier.boxBlur` vertical pass to row-major running column sums, and switched `DustSegANEDetector.buildSixChannelFeatures` to unsafe pointer assembly.
+  - Reduced warm 24 MP runtime (`10,533.1 → 9,397.2 ms`, **`-10.8%`** wall / **`-12.3%`** engine `total`) and 13-photo CC0 batch elapsed time (`200.35 → 175.72 s`, **`-12.3%`**) with **100% bit-identical** detection counts and restoration metrics across `Suite A+`, `Suite B Holdout`, and `Suite C`.
+- **Stability & Concurrency Hardening (`RetouchSession.swift`, `AppViewModel.swift`):**
+  - Added an actor-level `workingBuffer` checkout gate (`beginWorkingBufferCheckout` / `endWorkingBufferCheckout` + `waitForWorkingBufferReady()`) so concurrent calls never observe a transient `0×0` placeholder across `await`, kept `isBusy` active across prepared-cache hydration in `AppViewModel.loadAndProcessItem`, and serialized interactive manual edits/undo/redo/reset on `@MainActor`.
+- **Theoretical Investigation — RAW vs Capture One -> 16-Bit TIFF:**
+  - Evaluated RAW -> DustGone -> DNG export vs **Capture One -> 16-bit TIFF -> DustGone**: kept RAW demosaicing excluded because exporting third-party Linear or Bayer DNGs forfeits Capture One's proprietary demosaicing, lab-calibrated ICC color science, HDR highlight recovery, and lens profiles.
+- **Tests & Verification (`Tests/DustGoneTests/V130BatchCacheAndPerfTests.swift`):**
+  - Added 5 unit/integration tests (`SparseDelta16` round-trip, cache lifecycle/invalidation/cleanup, hydrate + zero-recompute batch export bit-equality, deterministic parallel Track B kernels, and concurrent `RetouchSession` re-entrancy stress) — **`81/81` PASS** across 15 suites, `/usr/bin/leaks --atExit` **`0` leaks**, live `--gui-functional-test` (`passed: true`, `editStateSaveRestoreVerified: true`) and `--verify-windowgroup-inspector` (`passed=true`).
+
 ## [1.2.0] - 2026-12-16
 
 Performance optimization, long curved dark-hair detection & structural seam filtering, and focused studio UX improvements (`release/v1.1.0` preserved at `f9c80e0`).

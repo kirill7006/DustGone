@@ -8,7 +8,12 @@
 
 ---
 
-## Key Highlights / Ключевые возможности (`v1.2.0`)
+## Key Highlights / Ключевые возможности (`v1.3.0`)
+
+- **Session Sparse 16-bit Cache, Left-Gallery Pre-Cleaning & Zero-Recompute Export (`v1.3.0`):**
+  - **Left-Gallery "Clean Unprocessed (N)":** Pre-cleans only unprepared photos directly in the gallery sidebar with per-row status badges, inline progress/cancel, and instant preview hydration when switching between prepared frames (`InspectorView.swift` untouched).
+  - **Ephemeral LZFSE `SparseDelta16` Cache & Fast-Path Batch Export:** Stores only modified 16-bit pixels inside `changedMask` under a `1.5 GB` LRU budget (cleared cleanly on app exit + stale-PID cleanup on launch) so preview switching and batch export skip redundant `detect()`/`restore()` passes with `0` outside-mask diffs.
+  - **Zero-Quality-Loss Track B Parallel Speedups & Actor Safety:** Parallelized `ProtectionMaps`, `HairDetector` scales, `DefectDetector` Top-Hat/Z-scores, `LocalTangentField`, `SpecializedDetectors`, unsafe-pointer `DustSegANE` assembly, and row-major `boxBlur` (`-10.8%` warm 24 MP wall time, `-12.3%` on 13-photo CC0 suite, `100%` bit-identical metrics), plus `RetouchSession` checkout locking and `@MainActor` edit serialization (`81/81` XCTest PASS).
 
 - **Performance, Curved Dark-Hair Rescue & Studio UX (`v1.2.0`):**
   - **1.47× Faster Warm 24 MP Processing & Zero Quality Loss:** Parallelized `DetectTileContext` pipelines, vectorized O(1) noise/CCL passes, flat cache indexing, and quantized probability caching reduce warm 24 MP wall time **`18.15 → 12.38 s`** (`1.47×`), stage `fusionAndCCL` **`3,059.0 → 220.1 ms`** (`13.9×`), and Suite B Peak RSS **`950.2 → 826.7 MB`** (`-123.5 MB`) with **`0`** outside-mask diffs.
