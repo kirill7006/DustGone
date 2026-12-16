@@ -1012,24 +1012,44 @@ public enum MaterialZoneClassifier: Sendable {
             }
         }
 
-        for x in 0..<width {
-            var sum: Float = 0
-            var winCount = 0
-            for y in 0...min(height - 1, radius) {
-                sum += horiz[y * width + x]
-                winCount += 1
-            }
-            for y in 0..<height {
-                out[y * width + x] = sum / Float(max(1, winCount))
-                let addY = y + radius + 1
-                let remY = y - radius
-                if addY < height {
-                    sum += horiz[addY * width + x]
-                    winCount += 1
-                }
-                if remY >= 0 {
-                    sum -= horiz[remY * width + x]
-                    winCount -= 1
+        // Row-major vertical sliding window eliminates column-strided L1/L2 cache misses.
+        var colSum = [Float](repeating: 0, count: width)
+        var winCount = min(height, radius + 1)
+        horiz.withUnsafeBufferPointer { hPtr in
+            out.withUnsafeMutableBufferPointer { oPtr in
+                colSum.withUnsafeMutableBufferPointer { cPtr in
+                    guard let hp = hPtr.baseAddress,
+                          let op = oPtr.baseAddress,
+                          let cp = cPtr.baseAddress else { return }
+                    for iy in 0..<winCount {
+                        let iRow = iy * width
+                        for x in 0..<width {
+                            cp[x] += hp[iRow + x]
+                        }
+                    }
+                    for y in 0..<height {
+                        let inv = 1.0 / Float(max(1, winCount))
+                        let oRow = y * width
+                        for x in 0..<width {
+                            op[oRow + x] = cp[x] * inv
+                        }
+                        let addY = y + radius + 1
+                        let remY = y - radius
+                        if addY < height {
+                            let aRow = addY * width
+                            for x in 0..<width {
+                                cp[x] += hp[aRow + x]
+                            }
+                            winCount += 1
+                        }
+                        if remY >= 0 {
+                            let rRow = remY * width
+                            for x in 0..<width {
+                                cp[x] -= hp[rRow + x]
+                            }
+                            winCount -= 1
+                        }
+                    }
                 }
             }
         }

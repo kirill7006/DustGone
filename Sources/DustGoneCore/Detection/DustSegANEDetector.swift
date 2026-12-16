@@ -1430,14 +1430,59 @@ public final class DustSegANEDetector: @unchecked Sendable {
         var res1D = [Float](repeating: 0.5, count: count)
         var edgeMag = [Float](repeating: 0, count: count)
 
-        for i in 0..<count {
-            ch0[i] = min(max(roi.red[i], 0.0), 1.0)
-            ch1[i] = min(max(roi.green[i], 0.0), 1.0)
-            ch2[i] = min(max(roi.blue[i], 0.0), 1.0)
-            let l = lStar[i]
-            res2D[i] = min(max((l - med15[i]) * 4.0 + 0.5, 0.0), 1.0)
-            res1D[i] = min(max((l - tangentMed19[i]) * 4.0 + 0.5, 0.0), 1.0)
-            edgeMag[i] = min(max(tangentField.sobelGradMag[i], 0.0), 1.0)
+        roi.red.withUnsafeBufferPointer { rPtr in
+            roi.green.withUnsafeBufferPointer { gPtr in
+                roi.blue.withUnsafeBufferPointer { bPtr in
+                    lStar.withUnsafeBufferPointer { lPtr in
+                        med15.withUnsafeBufferPointer { m15Ptr in
+                            tangentMed19.withUnsafeBufferPointer { m19Ptr in
+                                tangentField.sobelGradMag.withUnsafeBufferPointer { sobPtr in
+                                    ch0.withUnsafeMutableBufferPointer { c0Ptr in
+                                        ch1.withUnsafeMutableBufferPointer { c1Ptr in
+                                            ch2.withUnsafeMutableBufferPointer { c2Ptr in
+                                                res2D.withUnsafeMutableBufferPointer { r2Ptr in
+                                                    res1D.withUnsafeMutableBufferPointer { r1Ptr in
+                                                        edgeMag.withUnsafeMutableBufferPointer { emPtr in
+                                                            guard let r = rPtr.baseAddress,
+                                                                  let g = gPtr.baseAddress,
+                                                                  let b = bPtr.baseAddress,
+                                                                  let ls = lPtr.baseAddress,
+                                                                  let m15 = m15Ptr.baseAddress,
+                                                                  let m19 = m19Ptr.baseAddress,
+                                                                  let sob = sobPtr.baseAddress,
+                                                                  let c0 = c0Ptr.baseAddress,
+                                                                  let c1 = c1Ptr.baseAddress,
+                                                                  let c2 = c2Ptr.baseAddress,
+                                                                  let o2 = r2Ptr.baseAddress,
+                                                                  let o1 = r1Ptr.baseAddress,
+                                                                  let em = emPtr.baseAddress else { return }
+                                                            for i in 0..<count {
+                                                                let rv = r[i]
+                                                                c0[i] = rv < 0.0 ? 0.0 : (rv > 1.0 ? 1.0 : rv)
+                                                                let gv = g[i]
+                                                                c1[i] = gv < 0.0 ? 0.0 : (gv > 1.0 ? 1.0 : gv)
+                                                                let bv = b[i]
+                                                                c2[i] = bv < 0.0 ? 0.0 : (bv > 1.0 ? 1.0 : bv)
+                                                                let lv = ls[i]
+                                                                let d2 = (lv - m15[i]) * 4.0 + 0.5
+                                                                o2[i] = d2 < 0.0 ? 0.0 : (d2 > 1.0 ? 1.0 : d2)
+                                                                let d1 = (lv - m19[i]) * 4.0 + 0.5
+                                                                o1[i] = d1 < 0.0 ? 0.0 : (d1 > 1.0 ? 1.0 : d1)
+                                                                let sv = sob[i]
+                                                                em[i] = sv < 0.0 ? 0.0 : (sv > 1.0 ? 1.0 : sv)
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         return SixChannelFeatures(

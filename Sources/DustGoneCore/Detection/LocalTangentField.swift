@@ -43,6 +43,10 @@ public struct LocalTangentFieldResult: Sendable {
 /// orientation coherence, and all-angle 1D tangent median residuals.
 public enum LocalTangentField: Sendable {
 
+    private final class ConcurrentArrayBox: @unchecked Sendable {
+        var value: [Float]?
+    }
+
     // MARK: - sRGB -> CIE L* / Lab (IEC 61966-2-1 + D65)
 
     private static let srgbLinearLUT: [Float] = {
@@ -266,9 +270,31 @@ public enum LocalTangentField: Sendable {
             jyyRaw[i] = dy * dy
         }
 
-        let jxx = gaussianBlurFixedRadius(jxxRaw, width: width, height: height, sigma: 2.0, radius: 4)
-        let jxy = gaussianBlurFixedRadius(jxyRaw, width: width, height: height, sigma: 2.0, radius: 4)
-        let jyy = gaussianBlurFixedRadius(jyyRaw, width: width, height: height, sigma: 2.0, radius: 4)
+        let jxx: [Float]
+        let jxy: [Float]
+        let jyy: [Float]
+        if count >= 65_536 {
+            let jxxIn = jxxRaw
+            let jxyIn = jxyRaw
+            let jyyIn = jyyRaw
+            let b0 = ConcurrentArrayBox()
+            let b1 = ConcurrentArrayBox()
+            let b2 = ConcurrentArrayBox()
+            DispatchQueue.concurrentPerform(iterations: 3) { idx in
+                switch idx {
+                case 0: b0.value = gaussianBlurFixedRadius(jxxIn, width: width, height: height, sigma: 2.0, radius: 4)
+                case 1: b1.value = gaussianBlurFixedRadius(jxyIn, width: width, height: height, sigma: 2.0, radius: 4)
+                default: b2.value = gaussianBlurFixedRadius(jyyIn, width: width, height: height, sigma: 2.0, radius: 4)
+                }
+            }
+            jxx = b0.value!
+            jxy = b1.value!
+            jyy = b2.value!
+        } else {
+            jxx = gaussianBlurFixedRadius(jxxRaw, width: width, height: height, sigma: 2.0, radius: 4)
+            jxy = gaussianBlurFixedRadius(jxyRaw, width: width, height: height, sigma: 2.0, radius: 4)
+            jyy = gaussianBlurFixedRadius(jyyRaw, width: width, height: height, sigma: 2.0, radius: 4)
+        }
 
         return extractFieldFromTensor(
             lStar: lStar,

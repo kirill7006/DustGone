@@ -1000,21 +1000,42 @@ public enum DefectDetector: Sendable {
 
         // Multi-scale White & Black Top-Hat on destriped luma for bright/dark dust (scoped to free temp buffers)
         let enableCoarseRescue = highRecallMode || (aneMaps != nil && settings.defocusDustSensitivity >= 0.40)
+        final class TopHatSlot: @unchecked Sendable { var value: [Float] = [] }
         let (wthMax, bthMax, wth4, bthSmall): ([Float], [Float], [Float], [Float]) = {
-            let w4 = MorphologyEngine.whiteTopHat(analysisLuma, width: w, height: h, radius: 4, usePyramidForLargeRadii: false)
-            let wth10 = MorphologyEngine.whiteTopHat(analysisLuma, width: w, height: h, radius: 10, usePyramidForLargeRadii: false)
-            let wth18 = MorphologyEngine.whiteTopHat(analysisLuma, width: w, height: h, radius: 18, usePyramidForLargeRadii: false)
+            let radii: [Int] = highRecallMode ? [4, 10, 18, 26] : [4, 10, 18]
+            let nMaps = radii.count * 2
+            let slots = (0..<nMaps).map { _ in TopHatSlot() }
+            if count >= 65_536 {
+                DispatchQueue.concurrentPerform(iterations: nMaps) { idx in
+                    let isBlack = idx >= radii.count
+                    let r = radii[idx % radii.count]
+                    slots[idx].value = isBlack
+                        ? MorphologyEngine.blackTopHat(analysisLuma, width: w, height: h, radius: r, usePyramidForLargeRadii: false)
+                        : MorphologyEngine.whiteTopHat(analysisLuma, width: w, height: h, radius: r, usePyramidForLargeRadii: false)
+                }
+            } else {
+                for idx in 0..<nMaps {
+                    let isBlack = idx >= radii.count
+                    let r = radii[idx % radii.count]
+                    slots[idx].value = isBlack
+                        ? MorphologyEngine.blackTopHat(analysisLuma, width: w, height: h, radius: r, usePyramidForLargeRadii: false)
+                        : MorphologyEngine.whiteTopHat(analysisLuma, width: w, height: h, radius: r, usePyramidForLargeRadii: false)
+                }
+            }
 
-            let bth4 = MorphologyEngine.blackTopHat(analysisLuma, width: w, height: h, radius: 4, usePyramidForLargeRadii: false)
-            let bth10 = MorphologyEngine.blackTopHat(analysisLuma, width: w, height: h, radius: 10, usePyramidForLargeRadii: false)
-            let bth18 = MorphologyEngine.blackTopHat(analysisLuma, width: w, height: h, radius: 18, usePyramidForLargeRadii: false)
+            let w4 = slots[0].value
+            let wth10 = slots[1].value
+            let wth18 = slots[2].value
+            let bth4 = slots[radii.count].value
+            let bth10 = slots[radii.count + 1].value
+            let bth18 = slots[radii.count + 2].value
 
             var wm = [Float](repeating: 0, count: count)
             var bm = [Float](repeating: 0, count: count)
             var bs = highRecallMode ? [Float](repeating: 0, count: count) : []
             if highRecallMode {
-                let wth26 = MorphologyEngine.whiteTopHat(analysisLuma, width: w, height: h, radius: 26, usePyramidForLargeRadii: false)
-                let bth26 = MorphologyEngine.blackTopHat(analysisLuma, width: w, height: h, radius: 26, usePyramidForLargeRadii: false)
+                let wth26 = slots[3].value
+                let bth26 = slots[7].value
                 for i in 0..<count {
                     wm[i] = max(max(w4[i], wth10[i]), max(wth18[i], wth26[i]))
                     bm[i] = max(max(bth4[i], bth10[i]), max(bth18[i], bth26[i]))
@@ -1029,29 +1050,8 @@ public enum DefectDetector: Sendable {
             return (wm, bm, highRecallMode ? [] : w4, bs)
         }()
 
-        let zWhite = robustZWithNoiseCap(
-            wthMax,
-            hfNoise: bgNoise,
-            edgeShield: nil,
-            width: w,
-            height: h,
-            windowRadius: 48,
-            sigmaFloor: 0.0038,
-            minNoiseCap: highRecallMode ? 0.0085 : nil
-        )
-        let zBlack = robustZWithNoiseCap(
-            bthMax,
-            hfNoise: bgNoise,
-            edgeShield: nil,
-            width: w,
-            height: h,
-            windowRadius: 48,
-            sigmaFloor: 0.0038,
-            minNoiseCap: highRecallMode ? 0.0085 : nil
-        )
-
-        // Opponent-chroma (CIE Lab a*, b*) local top-hat anomaly (2x downsampled for r=14, scoped to free temp buffers)
-        let (chromaAnomaly, chromaDomChannel, zChroma): ([Float], [UInt8], [Float]) = {
+        final class ZChromaSlot: @unchecked Sendable { var value: ([Float], [UInt8], [Float])? }
+        @Sendable func computeChromaTuple() -> ([Float], [UInt8], [Float]) {
             let wthA4 = MorphologyEngine.whiteTopHat(labA, width: w, height: h, radius: 4, usePyramidForLargeRadii: false)
             let bthA4 = MorphologyEngine.blackTopHat(labA, width: w, height: h, radius: 4, usePyramidForLargeRadii: false)
             let wthB4 = MorphologyEngine.whiteTopHat(labB, width: w, height: h, radius: 4, usePyramidForLargeRadii: false)
@@ -1093,13 +1093,61 @@ public enum DefectDetector: Sendable {
             let chromaBgNoise = MorphologyEngine.erode(chromaHf, width: w, height: h, radius: 18, usePyramidForLargeRadii: false)
             let zC = robustZWithNoiseCap(cAnom, hfNoise: chromaBgNoise, edgeShield: nil, width: w, height: h, windowRadius: 48, sigmaFloor: 0.012)
             return (cAnom, cDom, zC)
-        }()
+        }
 
+        let zWhite: [Float]
+        let zBlack: [Float]
+        let chromaAnomaly: [Float]
+        let chromaDomChannel: [UInt8]
+        let zChroma: [Float]
         let zDir: [Float]
-        if settings.preservePeriodicRidges {
-            zDir = robustZWithNoiseCap(maps.directionalResidual, hfNoise: bgNoise, edgeShield: nil, width: w, height: h, windowRadius: 36, sigmaFloor: 0.0040)
+
+        if count >= 65_536 {
+            let zwSlot = TopHatSlot()
+            let zbSlot = TopHatSlot()
+            let zdSlot = TopHatSlot()
+            let zcSlot = ZChromaSlot()
+            let iterCount = settings.preservePeriodicRidges ? 4 : 3
+            DispatchQueue.concurrentPerform(iterations: iterCount) { idx in
+                switch idx {
+                case 0:
+                    zwSlot.value = robustZWithNoiseCap(
+                        wthMax, hfNoise: bgNoise, edgeShield: nil, width: w, height: h,
+                        windowRadius: 48, sigmaFloor: 0.0038, minNoiseCap: highRecallMode ? 0.0085 : nil
+                    )
+                case 1:
+                    zbSlot.value = robustZWithNoiseCap(
+                        bthMax, hfNoise: bgNoise, edgeShield: nil, width: w, height: h,
+                        windowRadius: 48, sigmaFloor: 0.0038, minNoiseCap: highRecallMode ? 0.0085 : nil
+                    )
+                case 2:
+                    zcSlot.value = computeChromaTuple()
+                default:
+                    zdSlot.value = robustZWithNoiseCap(
+                        maps.directionalResidual, hfNoise: bgNoise, edgeShield: nil,
+                        width: w, height: h, windowRadius: 36, sigmaFloor: 0.0040
+                    )
+                }
+            }
+            zWhite = zwSlot.value
+            zBlack = zbSlot.value
+            (chromaAnomaly, chromaDomChannel, zChroma) = zcSlot.value!
+            zDir = settings.preservePeriodicRidges ? zdSlot.value : []
         } else {
-            zDir = []
+            zWhite = robustZWithNoiseCap(
+                wthMax, hfNoise: bgNoise, edgeShield: nil, width: w, height: h,
+                windowRadius: 48, sigmaFloor: 0.0038, minNoiseCap: highRecallMode ? 0.0085 : nil
+            )
+            zBlack = robustZWithNoiseCap(
+                bthMax, hfNoise: bgNoise, edgeShield: nil, width: w, height: h,
+                windowRadius: 48, sigmaFloor: 0.0038, minNoiseCap: highRecallMode ? 0.0085 : nil
+            )
+            (chromaAnomaly, chromaDomChannel, zChroma) = computeChromaTuple()
+            if settings.preservePeriodicRidges {
+                zDir = robustZWithNoiseCap(maps.directionalResidual, hfNoise: bgNoise, edgeShield: nil, width: w, height: h, windowRadius: 36, sigmaFloor: 0.0040)
+            } else {
+                zDir = []
+            }
         }
 
         // Smudge cue (large low-contrast soft region; .hybrid uses SpecializedDetectors.detectSmudges via isVerifiedSmudge)

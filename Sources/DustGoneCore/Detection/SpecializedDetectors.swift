@@ -2055,14 +2055,36 @@ public enum SpecializedDetectors: Sendable {
             ? dilateMaskBytes(protectMask!, width: width, height: height, radius: 2)
             : [UInt8](repeating: 0, count: count)
 
-        let smoothed2D = MorphologyEngine.gaussianBlur(lStar, width: width, height: height, sigma: 0.7)
+        final class BlurSlot: @unchecked Sendable { var value: [Float] = [] }
+        let smoothed2D: [Float]
+        let g1: [Float]
+        let g2: [Float]
+        let g3: [Float]
+        let gBg: [Float]
+        if count >= 65_536 {
+            let slots = (0..<5).map { _ in BlurSlot() }
+            DispatchQueue.concurrentPerform(iterations: 5) { idx in
+                switch idx {
+                case 0: slots[0].value = MorphologyEngine.gaussianBlur(lStar, width: width, height: height, sigma: 0.7)
+                case 1: slots[1].value = MorphologyEngine.gaussianBlur(lStar, width: width, height: height, sigma: 1.0)
+                case 2: slots[2].value = MorphologyEngine.gaussianBlur(lStar, width: width, height: height, sigma: 2.2)
+                case 3: slots[3].value = MorphologyEngine.gaussianBlurFast(lStar, width: width, height: height, sigma: 4.5)
+                default: slots[4].value = MorphologyEngine.gaussianBlurFast(lStar, width: width, height: height, sigma: 9.0)
+                }
+            }
+            smoothed2D = slots[0].value
+            g1 = slots[1].value
+            g2 = slots[2].value
+            g3 = slots[3].value
+            gBg = slots[4].value
+        } else {
+            smoothed2D = MorphologyEngine.gaussianBlur(lStar, width: width, height: height, sigma: 0.7)
+            g1 = MorphologyEngine.gaussianBlur(lStar, width: width, height: height, sigma: 1.0)
+            g2 = MorphologyEngine.gaussianBlur(lStar, width: width, height: height, sigma: 2.2)
+            g3 = MorphologyEngine.gaussianBlurFast(lStar, width: width, height: height, sigma: 4.5)
+            gBg = MorphologyEngine.gaussianBlurFast(lStar, width: width, height: height, sigma: 9.0)
+        }
         let sharpStepGuard = computeBevelAndTextGuard(smoothed2D, width: width, height: height, textShield: textShield)
-
-        // Multi-scale normalized DoG (approximates scale-normalized LoG across r=1..7px)
-        let g1 = MorphologyEngine.gaussianBlur(lStar, width: width, height: height, sigma: 1.0)
-        let g2 = MorphologyEngine.gaussianBlur(lStar, width: width, height: height, sigma: 2.2)
-        let g3 = MorphologyEngine.gaussianBlurFast(lStar, width: width, height: height, sigma: 4.5)
-        let gBg = MorphologyEngine.gaussianBlurFast(lStar, width: width, height: height, sigma: 9.0)
         let gBgBlur = MorphologyEngine.boxFilter(gBg, width: width, height: height, radius: 3)
 
         var dogResp = [Float](repeating: 0, count: count)

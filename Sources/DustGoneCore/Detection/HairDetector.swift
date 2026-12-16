@@ -25,6 +25,18 @@ public enum HairDetector: Sendable {
     public static let standardScales: [Float] = [1.0, 2.0, 3.2]
     public static let extendedScales: [Float] = [1.0, 2.0, 3.2, 4.5]
 
+    private struct ScaleEvalResult: Sendable {
+        let sigma: Float
+        let strength: [Float]
+        let polarity: [Int8]
+        let tx: [Float]
+        let ty: [Float]
+    }
+
+    private final class ScaleSlot: @unchecked Sendable {
+        var value: ScaleEvalResult?
+    }
+
     public static func detect(
         luma: [Float],
         width: Int,
@@ -76,139 +88,190 @@ public enum HairDetector: Sendable {
         let minRawAbs: Float = highRecall ? 0.0042 : 0.005
         let minRawSig: Float = highRecall ? 0.46 : 0.5
 
-        for sigma in scales {
+        @Sendable func evalSingleScale(_ sigma: Float) -> ScaleEvalResult {
             let smoothed = MorphologyEngine.gaussianBlur(luma, width: width, height: height, sigma: sigma)
             let s2 = sigma * sigma
             let d1 = max(2.2, (highRecall && sigma >= 3.0 ? 2.15 : 2.0) * sigma)
             let d2 = d1 + 1.5
 
+            var sStrength = [Float](repeating: 0, count: count)
+            var sPolarity = [Int8](repeating: 0, count: count)
+            var sTx = [Float](repeating: 0, count: count)
+            var sTy = [Float](repeating: 0, count: count)
+
             smoothed.withUnsafeBufferPointer { smPtr in
                 refLuma.withUnsafeBufferPointer { refPtr in
                     luma.withUnsafeBufferPointer { rawPtr in
                         noiseFloor.withUnsafeBufferPointer { nfPtr in
-                            guard let sm = smPtr.baseAddress,
-                                  let rf = refPtr.baseAddress,
-                                  let raw = rawPtr.baseAddress,
-                                  let nf = nfPtr.baseAddress else { return }
+                            sStrength.withUnsafeMutableBufferPointer { stPtr in
+                                sPolarity.withUnsafeMutableBufferPointer { poPtr in
+                                    sTx.withUnsafeMutableBufferPointer { txPtr in
+                                        sTy.withUnsafeMutableBufferPointer { tyPtr in
+                                            guard let sm = smPtr.baseAddress,
+                                                  let rf = refPtr.baseAddress,
+                                                  let raw = rawPtr.baseAddress,
+                                                  let nf = nfPtr.baseAddress,
+                                                  let outStr = stPtr.baseAddress,
+                                                  let outPol = poPtr.baseAddress,
+                                                  let outTx = txPtr.baseAddress,
+                                                  let outTy = tyPtr.baseAddress else { return }
 
-                            for y in 1..<(height - 1) {
-                                let rowM = (y - 1) * width
-                                let row = y * width
-                                let rowP = (y + 1) * width
+                                            for y in 1..<(height - 1) {
+                                                let rowM = (y - 1) * width
+                                                let row = y * width
+                                                let rowP = (y + 1) * width
 
-                                for x in 1..<(width - 1) {
-                                    let idx = row + x
-                                    let c = sm[idx]
-                                    let lx1 = 0.5 * (sm[row + x + 1] - sm[row + x - 1])
-                                    let ly1 = 0.5 * (sm[rowP + x] - sm[rowM + x])
-                                    let lxx = s2 * (sm[row + x - 1] - 2.0 * c + sm[row + x + 1])
-                                    let lyy = s2 * (sm[rowM + x] - 2.0 * c + sm[rowP + x])
-                                    let lxy = s2 * 0.25 * (
-                                        sm[rowP + x + 1] - sm[rowP + x - 1]
-                                        - sm[rowM + x + 1] + sm[rowM + x - 1]
-                                    )
-                                    guard abs(lxx) + abs(lyy) + 2.0 * abs(lxy) > 2e-5 else { continue }
+                                                for x in 1..<(width - 1) {
+                                                    let idx = row + x
+                                                    let c = sm[idx]
+                                                    let lx1 = 0.5 * (sm[row + x + 1] - sm[row + x - 1])
+                                                    let ly1 = 0.5 * (sm[rowP + x] - sm[rowM + x])
+                                                    let lxx = s2 * (sm[row + x - 1] - 2.0 * c + sm[row + x + 1])
+                                                    let lyy = s2 * (sm[rowM + x] - 2.0 * c + sm[rowP + x])
+                                                    let lxy = s2 * 0.25 * (
+                                                        sm[rowP + x + 1] - sm[rowP + x - 1]
+                                                        - sm[rowM + x + 1] + sm[rowM + x - 1]
+                                                    )
+                                                    guard abs(lxx) + abs(lyy) + 2.0 * abs(lxy) > 2e-5 else { continue }
 
-                                    let trace = lxx + lyy
-                                    let diff = lxx - lyy
-                                    let disc = sqrt(diff * diff + 4.0 * lxy * lxy)
-                                    let eigA = 0.5 * (trace + disc)
-                                    let eigB = 0.5 * (trace - disc)
+                                                    let trace = lxx + lyy
+                                                    let diff = lxx - lyy
+                                                    let disc = sqrt(diff * diff + 4.0 * lxy * lxy)
+                                                    let eigA = 0.5 * (trace + disc)
+                                                    let eigB = 0.5 * (trace - disc)
 
-                                    let lambda1: Float
-                                    let lambda2: Float
-                                    if abs(eigA) <= abs(eigB) {
-                                        lambda1 = eigA
-                                        lambda2 = eigB
-                                    } else {
-                                        lambda1 = eigB
-                                        lambda2 = eigA
+                                                    let lambda1: Float
+                                                    let lambda2: Float
+                                                    if abs(eigA) <= abs(eigB) {
+                                                        lambda1 = eigA
+                                                        lambda2 = eigB
+                                                    } else {
+                                                        lambda1 = eigB
+                                                        lambda2 = eigA
+                                                    }
+
+                                                    let absL2 = abs(lambda2)
+                                                    guard absL2 > 1e-5 else { continue }
+
+                                                    // Frangi blobness suppression R_B = |lambda1| / |lambda2|
+                                                    let rb = abs(lambda1) / absL2
+                                                    let anisotropy = exp(-(rb * rb) / betaSq2)
+                                                    guard anisotropy > 0.16 else { continue }
+
+                                                    // Principal normal n for eigenvalue lambda2
+                                                    let v1x = lxy
+                                                    let v1y = lambda2 - lxx
+                                                    let v2x = lambda2 - lyy
+                                                    let v2y = lxy
+                                                    let n1Sq = v1x * v1x + v1y * v1y
+                                                    let n2Sq = v2x * v2x + v2y * v2y
+                                                    let nx: Float
+                                                    let ny: Float
+                                                    if n1Sq >= n2Sq && n1Sq > 1e-14 {
+                                                        let inv = 1.0 / sqrt(n1Sq)
+                                                        nx = v1x * inv
+                                                        ny = v1y * inv
+                                                    } else if n2Sq > 1e-14 {
+                                                        let inv = 1.0 / sqrt(n2Sq)
+                                                        nx = v2x * inv
+                                                        ny = v2y * inv
+                                                    } else {
+                                                        nx = 1.0
+                                                        ny = 0.0
+                                                    }
+
+                                                    // Steger subpixel ridge-centerline gate
+                                                    let gradN = lx1 * nx + ly1 * ny
+                                                    let unscaledL2 = absL2 / s2
+                                                    let subpixelOffset = abs(gradN) / max(unscaledL2, 1e-6)
+                                                    guard subpixelOffset <= maxSubpixelOffset else { continue }
+
+                                                    // Bilateral Background Symmetry Check along principal normal n:
+                                                    // Verify both raw luma and lightly smoothed luma stand out on BOTH sides.
+                                                    let fx = Float(x)
+                                                    let fy = Float(y)
+                                                    let lCenter = rf[idx]
+                                                    let lRaw = raw[idx]
+                                                    let lPlus = 0.5 * (
+                                                        sampleBilinear(rf, width: width, height: height, x: fx + d1 * nx, y: fy + d1 * ny)
+                                                        + sampleBilinear(rf, width: width, height: height, x: fx + d2 * nx, y: fy + d2 * ny)
+                                                    )
+                                                    let lMinus = 0.5 * (
+                                                        sampleBilinear(rf, width: width, height: height, x: fx - d1 * nx, y: fy - d1 * ny)
+                                                        + sampleBilinear(rf, width: width, height: height, x: fx - d2 * nx, y: fy - d2 * ny)
+                                                    )
+
+                                                    let isBright = lambda2 < 0
+                                                    let promPlus = isBright ? (lCenter - lPlus) : (lPlus - lCenter)
+                                                    let promMinus = isBright ? (lCenter - lMinus) : (lMinus - lCenter)
+                                                    let rawPromPlus = isBright ? (lRaw - lPlus) : (lPlus - lRaw)
+                                                    let rawPromMinus = isBright ? (lRaw - lMinus) : (lMinus - lRaw)
+
+                                                    let minProm = min(promPlus, promMinus)
+                                                    let maxProm = max(promPlus, promMinus)
+                                                    let minRawProm = min(rawPromPlus, rawPromMinus)
+                                                    let sigmaLoc = max(nf[idx], minNoise)
+                                                    guard minProm > max(minPromAbs, minPromSig * sigmaLoc),
+                                                          minRawProm > max(minRawAbs, minRawSig * sigmaLoc),
+                                                          maxProm > 1e-5 else { continue }
+
+                                                    let sideDiff = abs(lPlus - lMinus)
+                                                    let symRatio = minProm / maxProm
+                                                    guard symRatio >= minSymRatio else { continue }
+
+                                                    let totalProm = promPlus + promMinus
+                                                    let sideBalance = max(0.0, 1.0 - sideDiff / max(1.10 * totalProm, 1e-5))
+                                                    guard sideBalance >= minSideBalance else { continue }
+
+                                                    let bilateralWeight = pow(symRatio, 0.70) * sideBalance
+                                                    let rawRidge = absL2 * anisotropy * bilateralWeight
+                                                    outStr[idx] = rawRidge / sigmaLoc
+                                                    outPol[idx] = isBright ? 1 : -1
+                                                    outTx[idx] = -ny
+                                                    outTy[idx] = nx
+                                                }
+                                            }
+                                        }
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return ScaleEvalResult(sigma: sigma, strength: sStrength, polarity: sPolarity, tx: sTx, ty: sTy)
+        }
 
-                                    let absL2 = abs(lambda2)
-                                    guard absL2 > 1e-5 else { continue }
+        let scaleResults: [ScaleEvalResult]
+        if scales.count > 1 && count >= 65_536 {
+            let slots = (0..<scales.count).map { _ in ScaleSlot() }
+            DispatchQueue.concurrentPerform(iterations: scales.count) { sIdx in
+                slots[sIdx].value = evalSingleScale(scales[sIdx])
+            }
+            scaleResults = slots.compactMap(\.value)
+        } else {
+            scaleResults = scales.map { evalSingleScale($0) }
+        }
 
-                                    // Frangi blobness suppression R_B = |lambda1| / |lambda2|
-                                    let rb = abs(lambda1) / absL2
-                                    let anisotropy = exp(-(rb * rb) / betaSq2)
-                                    guard anisotropy > 0.16 else { continue }
-
-                                    // Principal normal n for eigenvalue lambda2
-                                    let v1x = lxy
-                                    let v1y = lambda2 - lxx
-                                    let v2x = lambda2 - lyy
-                                    let v2y = lxy
-                                    let n1Sq = v1x * v1x + v1y * v1y
-                                    let n2Sq = v2x * v2x + v2y * v2y
-                                    let nx: Float
-                                    let ny: Float
-                                    if n1Sq >= n2Sq && n1Sq > 1e-14 {
-                                        let inv = 1.0 / sqrt(n1Sq)
-                                        nx = v1x * inv
-                                        ny = v1y * inv
-                                    } else if n2Sq > 1e-14 {
-                                        let inv = 1.0 / sqrt(n2Sq)
-                                        nx = v2x * inv
-                                        ny = v2y * inv
-                                    } else {
-                                        nx = 1.0
-                                        ny = 0.0
-                                    }
-
-                                    // Steger subpixel ridge-centerline gate
-                                    let gradN = lx1 * nx + ly1 * ny
-                                    let unscaledL2 = absL2 / s2
-                                    let subpixelOffset = abs(gradN) / max(unscaledL2, 1e-6)
-                                    guard subpixelOffset <= maxSubpixelOffset else { continue }
-
-                                    // Bilateral Background Symmetry Check along principal normal n:
-                                    // Verify both raw luma and lightly smoothed luma stand out on BOTH sides.
-                                    let fx = Float(x)
-                                    let fy = Float(y)
-                                    let lCenter = rf[idx]
-                                    let lRaw = raw[idx]
-                                    let lPlus = 0.5 * (
-                                        sampleBilinear(rf, width: width, height: height, x: fx + d1 * nx, y: fy + d1 * ny)
-                                        + sampleBilinear(rf, width: width, height: height, x: fx + d2 * nx, y: fy + d2 * ny)
-                                    )
-                                    let lMinus = 0.5 * (
-                                        sampleBilinear(rf, width: width, height: height, x: fx - d1 * nx, y: fy - d1 * ny)
-                                        + sampleBilinear(rf, width: width, height: height, x: fx - d2 * nx, y: fy - d2 * ny)
-                                    )
-
-                                    let isBright = lambda2 < 0
-                                    let promPlus = isBright ? (lCenter - lPlus) : (lPlus - lCenter)
-                                    let promMinus = isBright ? (lCenter - lMinus) : (lMinus - lCenter)
-                                    let rawPromPlus = isBright ? (lRaw - lPlus) : (lPlus - lRaw)
-                                    let rawPromMinus = isBright ? (lRaw - lMinus) : (lMinus - lRaw)
-
-                                    let minProm = min(promPlus, promMinus)
-                                    let maxProm = max(promPlus, promMinus)
-                                    let minRawProm = min(rawPromPlus, rawPromMinus)
-                                    let sigmaLoc = max(nf[idx], minNoise)
-                                    guard minProm > max(minPromAbs, minPromSig * sigmaLoc),
-                                          minRawProm > max(minRawAbs, minRawSig * sigmaLoc),
-                                          maxProm > 1e-5 else { continue }
-
-                                    let sideDiff = abs(lPlus - lMinus)
-                                    let symRatio = minProm / maxProm
-                                    guard symRatio >= minSymRatio else { continue }
-
-                                    let totalProm = promPlus + promMinus
-                                    let sideBalance = max(0.0, 1.0 - sideDiff / max(1.10 * totalProm, 1e-5))
-                                    guard sideBalance >= minSideBalance else { continue }
-
-                                    let bilateralWeight = pow(symRatio, 0.70) * sideBalance
-                                    let rawRidge = absL2 * anisotropy * bilateralWeight
-                                    let normStrength = rawRidge / sigmaLoc
-
-                                    if normStrength > bestStrength[idx] {
-                                        bestStrength[idx] = normStrength
-                                        bestPolarity[idx] = isBright ? 1 : -1
-                                        bestTx[idx] = -ny
-                                        bestTy[idx] = nx
-                                        bestScale[idx] = sigma
-                                    }
+        // Reduce in ascending scale order preserving exact strict '>' tie-breaking.
+        for res in scaleResults {
+            let sig = res.sigma
+            res.strength.withUnsafeBufferPointer { stPtr in
+                res.polarity.withUnsafeBufferPointer { poPtr in
+                    res.tx.withUnsafeBufferPointer { txPtr in
+                        res.ty.withUnsafeBufferPointer { tyPtr in
+                            guard let st = stPtr.baseAddress,
+                                  let po = poPtr.baseAddress,
+                                  let tx = txPtr.baseAddress,
+                                  let ty = tyPtr.baseAddress else { return }
+                            for idx in 0..<count {
+                                let normStrength = st[idx]
+                                if normStrength > bestStrength[idx] {
+                                    bestStrength[idx] = normStrength
+                                    bestPolarity[idx] = po[idx]
+                                    bestTx[idx] = tx[idx]
+                                    bestTy[idx] = ty[idx]
+                                    bestScale[idx] = sig
                                 }
                             }
                         }

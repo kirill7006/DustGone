@@ -139,6 +139,10 @@ public struct ProtectionMapSet: Sendable {
 
 public enum ProtectionMaps: Sendable {
 
+    private final class ConcurrentSlot<T>: @unchecked Sendable {
+        var value: T?
+    }
+
     public static func compute(
         from buffer: ImageBuffer16,
         rect: PixelRect? = nil,
@@ -179,17 +183,46 @@ public enum ProtectionMaps: Sendable {
             )
         }
 
-        // 1. Edge Shield: coarse-scale (sigma = 3.5) Scharr gradient magnitude structural boundary band
-        let edgeInfo = computeEdgeShield(luma: luma, width: width, height: height)
+        let edgeInfo: (shield: [Float], band16: [Float], tangentX: [Float], tangentY: [Float])
+        let textShield: [Float]
+        let tex: (coherence: [Float], tangentX: [Float], tangentY: [Float], directionalResidual: [Float], shield: [Float])
+        let specularShield: [Float]
 
-        // 2. Text / Logo / Engraving Shield: 61x61 Sobel stroke-density + shape corner-density
-        let textShield = computeTextShield(luma: luma, width: width, height: height)
+        if count >= 65_536 {
+            let edgeSlot = ConcurrentSlot<(shield: [Float], band16: [Float], tangentX: [Float], tangentY: [Float])>()
+            let textSlot = ConcurrentSlot<[Float]>()
+            let texSlot = ConcurrentSlot<(coherence: [Float], tangentX: [Float], tangentY: [Float], directionalResidual: [Float], shield: [Float])>()
+            let specSlot = ConcurrentSlot<[Float]>()
 
-        // 3. Periodic & Anisotropic Surface Texture Shield (Structure Tensor J_rho + directional residual)
-        let tex = computeTextureShield(luma: luma, width: width, height: height, settings: settings)
+            DispatchQueue.concurrentPerform(iterations: 4) { idx in
+                switch idx {
+                case 0:
+                    edgeSlot.value = computeEdgeShield(luma: luma, width: width, height: height)
+                case 1:
+                    textSlot.value = computeTextShield(luma: luma, width: width, height: height)
+                case 2:
+                    texSlot.value = computeTextureShield(luma: luma, width: width, height: height, settings: settings)
+                default:
+                    specSlot.value = computeSpecularShield(luma: luma, chroma: chroma, width: width, height: height)
+                }
+            }
+            edgeInfo = edgeSlot.value!
+            textShield = textSlot.value!
+            tex = texSlot.value!
+            specularShield = specSlot.value!
+        } else {
+            // 1. Edge Shield: coarse-scale (sigma = 3.5) Scharr gradient magnitude structural boundary band
+            edgeInfo = computeEdgeShield(luma: luma, width: width, height: height)
 
-        // 4. Specular Highlight Shield (L > 0.96, low chroma, smooth halo roll-off)
-        let specularShield = computeSpecularShield(luma: luma, chroma: chroma, width: width, height: height)
+            // 2. Text / Logo / Engraving Shield: 61x61 Sobel stroke-density + shape corner-density
+            textShield = computeTextShield(luma: luma, width: width, height: height)
+
+            // 3. Periodic & Anisotropic Surface Texture Shield (Structure Tensor J_rho + directional residual)
+            tex = computeTextureShield(luma: luma, width: width, height: height, settings: settings)
+
+            // 4. Specular Highlight Shield (L > 0.96, low chroma, smooth halo roll-off)
+            specularShield = computeSpecularShield(luma: luma, chroma: chroma, width: width, height: height)
+        }
 
         return ProtectionMapSet(
             width: width,
