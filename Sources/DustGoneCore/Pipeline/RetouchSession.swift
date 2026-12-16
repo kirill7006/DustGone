@@ -109,6 +109,34 @@ public actor RetouchSession {
 
     public let previewCache: PreviewCache<PreviewCacheKey>
     private var cachedDisplayPreview: (maxDim: Int, width: Int, height: Int, rgba8: [UInt8])?
+    private var isWorkingBufferCheckedOut: Bool = false
+    private var bufferWaiters: [CheckedContinuation<Void, Never>] = []
+
+    private func waitForWorkingBufferReady() async {
+        while isWorkingBufferCheckedOut {
+            await withCheckedContinuation { cont in
+                bufferWaiters.append(cont)
+            }
+        }
+    }
+
+    private func beginWorkingBufferCheckout() async -> ImageBuffer16 {
+        await waitForWorkingBufferReady()
+        isWorkingBufferCheckedOut = true
+        let buf = workingBuffer
+        workingBuffer = Self.emptyPlaceholder(basedOn: originalBuffer)
+        return buf
+    }
+
+    private func endWorkingBufferCheckout(_ buf: ImageBuffer16) {
+        workingBuffer = buf
+        isWorkingBufferCheckedOut = false
+        let waiters = bufferWaiters
+        bufferWaiters.removeAll(keepingCapacity: true)
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
 
     public init(
         id: UUID = UUID(),
@@ -188,7 +216,7 @@ public actor RetouchSession {
         let confirmed = candidates.filter { $0.tier == .confirmed }.count
         let uncertain = candidates.filter { $0.tier == .uncertain }.count
         let enabled = candidates.filter { $0.isEnabled }.count
-        let imageSize = PixelSize(width: workingBuffer.width, height: workingBuffer.height)
+        let imageSize = PixelSize(width: originalBuffer.width, height: originalBuffer.height)
         let coverage = ZoneMaskCombiner.zoneCoverageFraction(
             imageSize: imageSize,
             zones: zones,
@@ -196,9 +224,9 @@ public actor RetouchSession {
         )
         return SessionSnapshot(
             id: id,
-            width: workingBuffer.width,
-            height: workingBuffer.height,
-            sourceBitDepth: workingBuffer.sourceBitDepth,
+            width: originalBuffer.width,
+            height: originalBuffer.height,
+            sourceBitDepth: originalBuffer.sourceBitDepth,
             profile: profile,
             mode: mode,
             settings: settings,
@@ -223,6 +251,8 @@ public actor RetouchSession {
         maxDimension: Int = SubjectIsolator.defaultMaxDimension
     ) async throws -> RetouchZone? {
         try Task.checkCancellation()
+        await waitForWorkingBufferReady()
+        try Task.checkCancellation()
         guard let subject = try SubjectIsolator.isolateSubject(
             in: workingBuffer,
             maxDimension: maxDimension,
@@ -242,6 +272,8 @@ public actor RetouchSession {
     public func autoDetectMaterialZones(
         maxDimension: Int = MaterialZoneClassifier.defaultMaxAnalysisDimension
     ) async throws -> [RetouchZone] {
+        try Task.checkCancellation()
+        await waitForWorkingBufferReady()
         try Task.checkCancellation()
         let subject = zones.first { $0.enabled && $0.kind == .subjectAuto }
         let detected = try MaterialZoneClassifier.classifyZones(
@@ -276,6 +308,8 @@ public actor RetouchSession {
     ) async throws -> RetouchZone? {
         try Task.checkCancellation()
         guard !points.isEmpty else { return nil }
+        await waitForWorkingBufferReady()
+        try Task.checkCancellation()
 
         let before = zones
         let existingIndex = targetZoneID.flatMap { targetID in
@@ -504,6 +538,8 @@ public actor RetouchSession {
     @discardableResult
     public func detect(parameters: DetectParameters) async throws -> DetectionResult {
         try Task.checkCancellation()
+        await waitForWorkingBufferReady()
+        try Task.checkCancellation()
         let result = try await DefectDetector.detect(
             in: workingBuffer,
             parameters: parameters
@@ -555,8 +591,8 @@ public actor RetouchSession {
         guard hasCachedDetection else { return nil }
         let result = DefectDetector.rethresholdFromCache(
             cachedCandidates: cachedCandidatesPool,
-            width: workingBuffer.width,
-            height: workingBuffer.height,
+            width: originalBuffer.width,
+            height: originalBuffer.height,
             settings: self.settings,
             probabilityCache: lastProbabilityCache,
             diagnostics: cachedDetectionDiagnostics
@@ -637,7 +673,7 @@ public actor RetouchSession {
         let hasInclusion = useZoneMasking && activeZones.contains { $0.enabled && $0.kind != .protect }
         guard hasProtect || hasInclusion else { return input }
 
-        let imageSize = PixelSize(width: workingBuffer.width, height: workingBuffer.height)
+        let imageSize = PixelSize(width: originalBuffer.width, height: originalBuffer.height)
         var kept: [DefectCandidate] = []
         kept.reserveCapacity(input.count)
         for cand in input {
@@ -752,6 +788,9 @@ public actor RetouchSession {
         enabled: Bool,
         options: RestorationOptions
     ) async throws -> PixelRect {
+        try Task.checkCancellation()
+        await waitForWorkingBufferReady()
+        try Task.checkCancellation()
         let w = workingBuffer.width
         let h = workingBuffer.height
         guard w > 0, h > 0, !indices.isEmpty else { return .zero }
@@ -792,8 +831,7 @@ public actor RetouchSession {
             )
             if !filtered.isEmpty {
                 let router = RestorationRouter()
-                var buf = workingBuffer
-                workingBuffer = Self.emptyPlaceholder(basedOn: originalBuffer)
+                var buf = await beginWorkingBufferCheckout()
                 let result: RestorationResult
                 do {
                     result = try await router.restore(
@@ -807,9 +845,9 @@ public actor RetouchSession {
                         defocusMap: lastDetectionResult?.defocusMap,
                         zones: zones
                     )
-                    workingBuffer = buf
+                    endWorkingBufferCheckout(buf)
                 } catch {
-                    workingBuffer = buf
+                    endWorkingBufferCheckout(buf)
                     throw error
                 }
                 changedMask.union(result.changedMask)
@@ -968,6 +1006,8 @@ public actor RetouchSession {
     ) async throws -> PixelRect {
         try Task.checkCancellation()
         guard !points.isEmpty else { return .zero }
+        await waitForWorkingBufferReady()
+        try Task.checkCancellation()
 
         let dirtyRect = MaskProcessor.rasterizeBrushStroke(
             points: points,
@@ -1041,9 +1081,11 @@ public actor RetouchSession {
         points: [MaskPoint],
         radius: Float = 8.0,
         restoreOriginalPixels: Bool = true
-    ) throws -> PixelRect {
+    ) async throws -> PixelRect {
         try Task.checkCancellation()
         guard !points.isEmpty else { return .zero }
+        await waitForWorkingBufferReady()
+        try Task.checkCancellation()
 
         let dirtyRect = MaskProcessor.rasterizeBrushStroke(
             points: points,
@@ -1125,6 +1167,8 @@ public actor RetouchSession {
         recordFeedback: Bool = true
     ) async throws -> PixelRect {
         try Task.checkCancellation()
+        await waitForWorkingBufferReady()
+        try Task.checkCancellation()
         let spot = MaskProcessor.spotHealMask(
             in: workingBuffer,
             center: center,
@@ -1168,6 +1212,8 @@ public actor RetouchSession {
         options: RestorationOptions = RestorationOptions(),
         recordFeedback: Bool = true
     ) async throws -> PixelRect {
+        try Task.checkCancellation()
+        await waitForWorkingBufferReady()
         try Task.checkCancellation()
         let spot = MaskProcessor.smartSmudgeSpotMask(
             in: workingBuffer,
@@ -1218,6 +1264,8 @@ public actor RetouchSession {
         recordFeedback: Bool = true
     ) async throws -> PixelRect {
         try Task.checkCancellation()
+        await waitForWorkingBufferReady()
+        try Task.checkCancellation()
         let trace = MaskProcessor.hairTraceMask(
             in: workingBuffer,
             guidePoints: guidePoints,
@@ -1263,6 +1311,8 @@ public actor RetouchSession {
         algorithm: RestorationAlgorithm,
         options: RestorationOptions
     ) async throws {
+        await waitForWorkingBufferReady()
+        try Task.checkCancellation()
         let imageSize = PixelSize(width: workingBuffer.width, height: workingBuffer.height)
         let roiMask = MaskProcessor.buildROIMask(
             localMask: localMask,
@@ -1319,8 +1369,7 @@ public actor RetouchSession {
         let before8 = workingBuffer.sliceRGB8(rect: roiMask.rect)
 
         let router = RestorationRouter()
-        var buf = workingBuffer
-        workingBuffer = Self.emptyPlaceholder(basedOn: originalBuffer)
+        var buf = await beginWorkingBufferCheckout()
         let result: RestorationResult
         do {
             result = try await router.restore(
@@ -1332,9 +1381,9 @@ public actor RetouchSession {
                 defocusMap: lastDetectionResult?.defocusMap,
                 zones: zones
             )
-            workingBuffer = buf
+            endWorkingBufferCheckout(buf)
         } catch {
-            workingBuffer = buf
+            endWorkingBufferCheckout(buf)
             throw error
         }
         changedMask.union(result.changedMask)
@@ -1357,6 +1406,8 @@ public actor RetouchSession {
         options: RestorationOptions = RestorationOptions(),
         progress: (@Sendable (Float) -> Void)? = nil
     ) async throws -> RestorationResult {
+        try Task.checkCancellation()
+        await waitForWorkingBufferReady()
         try Task.checkCancellation()
 
         let imageSize = PixelSize(width: workingBuffer.width, height: workingBuffer.height)
@@ -1420,8 +1471,7 @@ public actor RetouchSession {
         }
 
         let router = RestorationRouter()
-        var buf = workingBuffer
-        workingBuffer = Self.emptyPlaceholder(basedOn: originalBuffer)
+        var buf = await beginWorkingBufferCheckout()
         let result: RestorationResult
         do {
             result = try await router.restore(
@@ -1436,9 +1486,9 @@ public actor RetouchSession {
                 zones: zones,
                 progress: progress
             )
-            workingBuffer = buf
+            endWorkingBufferCheckout(buf)
         } catch {
-            workingBuffer = buf
+            endWorkingBufferCheckout(buf)
             throw error
         }
 
@@ -1466,7 +1516,8 @@ public actor RetouchSession {
     // MARK: - Undo / Redo / Reset
 
     @discardableResult
-    public func undo() -> Bool {
+    public func undo() async -> Bool {
+        await waitForWorkingBufferReady()
         if let action = sessionUndoStack.popLast() {
             switch action {
             case .pixelEdit:
@@ -1491,7 +1542,8 @@ public actor RetouchSession {
     }
 
     @discardableResult
-    public func redo() -> Bool {
+    public func redo() async -> Bool {
+        await waitForWorkingBufferReady()
         if let action = sessionRedoStack.popLast() {
             switch action {
             case .pixelEdit:
@@ -1515,7 +1567,8 @@ public actor RetouchSession {
         return true
     }
 
-    public func resetToOriginal(clearZones: Bool = false) {
+    public func resetToOriginal(clearZones: Bool = false) async {
+        await waitForWorkingBufferReady()
         workingBuffer = originalBuffer
         manualBrushMask.clearAll()
         manualEraserMask.clearAll()
@@ -1539,7 +1592,8 @@ public actor RetouchSession {
     /// Samples local perceptual CIE L*, tangent SNR, and ANE score at a user-clicked missed
     /// speck, promotes any nearby uncertain/disabled candidate, and raises local detection sensitivity.
     @discardableResult
-    public func sampleDustAtPoint(_ point: MaskPoint) -> SampleDustCalibrationResult {
+    public func sampleDustAtPoint(_ point: MaskPoint) async -> SampleDustCalibrationResult {
+        await waitForWorkingBufferReady()
         let cal = DefectDetector.sampleDustCalibration(
             at: point,
             in: workingBuffer,
@@ -1620,7 +1674,7 @@ public actor RetouchSession {
         replayDetectionAndEdits: Bool = true
     ) async throws {
         try Task.checkCancellation()
-        resetToOriginal(clearZones: true)
+        await resetToOriginal(clearZones: true)
 
         self.profile = state.profile
         self.mode = state.mode
@@ -1648,7 +1702,8 @@ public actor RetouchSession {
         maskExpansion: Int = 0,
         restorationIntensity: Float = 1.0,
         allowML: Bool = false
-    ) -> (editState: ImageEditState, detection: DetectionResult, deltaData: Data, appliedDefectCount: Int, changedPixelCount: Int) {
+    ) async -> (editState: ImageEditState, detection: DetectionResult, deltaData: Data, appliedDefectCount: Int, changedPixelCount: Int) {
+        await waitForWorkingBufferReady()
         let state = exportEditState(
             maskExpansion: maskExpansion,
             restorationIntensity: restorationIntensity,
@@ -1673,8 +1728,8 @@ public actor RetouchSession {
                 uncertainMask: uncertain
             )
         } else {
-            var confirmed = BitMask(width: workingBuffer.width, height: workingBuffer.height)
-            var uncertain = BitMask(width: workingBuffer.width, height: workingBuffer.height)
+            var confirmed = BitMask(width: originalBuffer.width, height: originalBuffer.height)
+            var uncertain = BitMask(width: originalBuffer.width, height: originalBuffer.height)
             for cand in candidates {
                 if cand.tier == .confirmed {
                     confirmed.union(cand.localMask, offsetX: cand.bounds.x, offsetY: cand.bounds.y)
@@ -1683,8 +1738,8 @@ public actor RetouchSession {
                 }
             }
             det = DetectionResult(
-                width: workingBuffer.width,
-                height: workingBuffer.height,
+                width: originalBuffer.width,
+                height: originalBuffer.height,
                 candidates: candidates,
                 confirmedMask: confirmed,
                 uncertainMask: uncertain
@@ -1702,8 +1757,8 @@ public actor RetouchSession {
         detection: DetectionResult,
         deltaData: Data,
         appliedDefectCount: Int
-    ) throws {
-        resetToOriginal(clearZones: true)
+    ) async throws {
+        await resetToOriginal(clearZones: true)
 
         self.profile = editState.profile
         self.mode = editState.mode
@@ -1795,7 +1850,7 @@ public actor RetouchSession {
                     restoreImmediately: true
                 )
             case .eraser:
-                _ = try applyEraserStroke(
+                _ = try await applyEraserStroke(
                     points: pts,
                     radius: action.radius,
                     restoreOriginalPixels: true
@@ -1847,7 +1902,7 @@ public actor RetouchSession {
 
     // MARK: - Fast Preview Rendering (LRU <= 128 MB + Incremental Dirty-Rect Buffer)
 
-    public func renderPreview(maxDimension: Int = 1600, showOriginal: Bool = false) throws -> CGImage {
+    public func renderPreview(maxDimension: Int = 1600, showOriginal: Bool = false) async throws -> CGImage {
         let clampedDim = max(64, maxDimension)
         let key = PreviewCacheKey(
             documentID: id,
@@ -1864,6 +1919,9 @@ public actor RetouchSession {
             previewCache.insert(cgImage, forKey: key)
             return cgImage
         }
+
+        await waitForWorkingBufferReady()
+        try Task.checkCancellation()
 
         if cachedDisplayPreview == nil || cachedDisplayPreview?.maxDim != clampedDim {
             rebuildDisplayPreview(maxDimension: clampedDim)
@@ -1997,7 +2055,7 @@ public actor RetouchSession {
         maxDimension: Int = 1600,
         strength: Float = 1.0,
         showOriginal: Bool = false
-    ) throws -> CGImage {
+    ) async throws -> CGImage {
         let clampedDim = max(64, maxDimension)
         let s = min(max(strength, 0.0), 1.0)
         let variant = "spotcheck_\(showOriginal ? "orig" : "rest")_\(Int((s * 100).rounded()))"
@@ -2011,6 +2069,10 @@ public actor RetouchSession {
             return cached
         }
 
+        if !showOriginal {
+            await waitForWorkingBufferReady()
+            try Task.checkCancellation()
+        }
         let source = showOriginal ? originalBuffer : workingBuffer
         let cgImage = try Self.makeSpotCheckCGImage(from: source, maxDimension: clampedDim, strength: s)
         previewCache.insert(cgImage, forKey: key)
@@ -2171,6 +2233,8 @@ public actor RetouchSession {
         format: ImageFormat,
         bitDepth: Int? = nil
     ) async throws {
+        try Task.checkCancellation()
+        await waitForWorkingBufferReady()
         try Task.checkCancellation()
         try PrecisionImageIO.save(
             workingBuffer,

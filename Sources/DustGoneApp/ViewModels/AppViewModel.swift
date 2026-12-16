@@ -477,6 +477,7 @@ public final class AppViewModel {
     private var prepareTask: Task<Void, Never>?
     private var batchTask: Task<Void, Never>?
     private var prefetchTask: Task<Void, Never>?
+    private var manualEditTailTask: Task<Void, Never>?
     private var prefetchedSession: (url: URL, session: RetouchSession, origPreview: CGImage)?
     private var editStatesByURL: [String: ImageEditState] = [:]
     private var cancelledQueueItemIDs: Set<UUID> = []
@@ -2033,6 +2034,15 @@ public final class AppViewModel {
 
     // MARK: - Manual Interactive Tools
 
+    private func enqueueManualEdit(_ operation: @escaping @MainActor () async -> Void) {
+        let previous = manualEditTailTask
+        manualEditTailTask = Task { @MainActor [weak self] in
+            await previous?.value
+            guard self != nil else { return }
+            await operation()
+        }
+    }
+
     public func applyBrushStroke(points: [MaskPoint]) {
         guard let session, !points.isEmpty else { return }
         let radius = brushRadius
@@ -2042,8 +2052,8 @@ public final class AppViewModel {
         let gen = sessionGeneration
         let opts = currentRestorationOptions()
         let algo = effectiveManualAlgorithm()
-        Task { [weak self] in
-            guard let self else { return }
+        enqueueManualEdit { [weak self] in
+            guard let self, self.sessionGeneration == gen else { return }
             do {
                 _ = try await session.applyBrushStroke(
                     points: points,
@@ -2051,6 +2061,7 @@ public final class AppViewModel {
                     algorithm: algo,
                     options: opts
                 )
+                guard self.sessionGeneration == gen else { return }
                 await self.refreshSessionOutputs(session: session, generation: gen)
                 if let itemID = self.activeItemID, let snap = self.snapshot {
                     self.updateGalleryCounts(id: itemID, snapshot: snap)
@@ -2068,14 +2079,15 @@ public final class AppViewModel {
         recordedManualActions.append(.eraser(points: points, radius: radius))
 
         let gen = sessionGeneration
-        Task { [weak self] in
-            guard let self else { return }
+        enqueueManualEdit { [weak self] in
+            guard let self, self.sessionGeneration == gen else { return }
             do {
                 _ = try await session.applyEraserStroke(
                     points: points,
                     radius: radius,
                     restoreOriginalPixels: true
                 )
+                guard self.sessionGeneration == gen else { return }
                 await self.refreshSessionOutputs(session: session, generation: gen)
                 if let itemID = self.activeItemID, let snap = self.snapshot {
                     self.updateGalleryCounts(id: itemID, snapshot: snap)
@@ -2095,8 +2107,8 @@ public final class AppViewModel {
         let gen = sessionGeneration
         let opts = currentRestorationOptions()
         let algo = effectiveManualAlgorithm()
-        Task { [weak self] in
-            guard let self else { return }
+        enqueueManualEdit { [weak self] in
+            guard let self, self.sessionGeneration == gen else { return }
             do {
                 _ = try await session.applySpotHeal(
                     at: point,
@@ -2104,6 +2116,7 @@ public final class AppViewModel {
                     algorithm: algo,
                     options: opts
                 )
+                guard self.sessionGeneration == gen else { return }
                 await self.refreshSessionOutputs(session: session, generation: gen)
                 if let itemID = self.activeItemID, let snap = self.snapshot {
                     self.updateGalleryCounts(id: itemID, snapshot: snap)
@@ -2122,14 +2135,15 @@ public final class AppViewModel {
 
         let gen = sessionGeneration
         let opts = currentRestorationOptions()
-        Task { [weak self] in
-            guard let self else { return }
+        enqueueManualEdit { [weak self] in
+            guard let self, self.sessionGeneration == gen else { return }
             do {
                 _ = try await session.applySmartSmudgeSpot(
                     at: point,
                     radius: radius,
                     options: opts
                 )
+                guard self.sessionGeneration == gen else { return }
                 await self.refreshSessionOutputs(session: session, generation: gen)
                 if let itemID = self.activeItemID, let snap = self.snapshot {
                     self.updateGalleryCounts(id: itemID, snapshot: snap)
@@ -2148,8 +2162,8 @@ public final class AppViewModel {
 
         let gen = sessionGeneration
         let opts = currentRestorationOptions()
-        Task { [weak self] in
-            guard let self else { return }
+        enqueueManualEdit { [weak self] in
+            guard let self, self.sessionGeneration == gen else { return }
             do {
                 _ = try await session.applyHairTrace(
                     guidePoints: guidePoints,
@@ -2158,6 +2172,7 @@ public final class AppViewModel {
                     algorithm: .directional,
                     options: opts
                 )
+                guard self.sessionGeneration == gen else { return }
                 await self.refreshSessionOutputs(session: session, generation: gen)
                 if let itemID = self.activeItemID, let snap = self.snapshot {
                     self.updateGalleryCounts(id: itemID, snapshot: snap)
@@ -2174,9 +2189,10 @@ public final class AppViewModel {
     public func undo() {
         guard let session else { return }
         let gen = sessionGeneration
-        Task { [weak self] in
-            guard let self else { return }
+        enqueueManualEdit { [weak self] in
+            guard let self, self.sessionGeneration == gen else { return }
             let ok = await session.undo()
+            guard self.sessionGeneration == gen else { return }
             if ok {
                 await self.refreshSessionOutputs(session: session, generation: gen)
                 await self.saveCurrentEditState()
@@ -2187,9 +2203,10 @@ public final class AppViewModel {
     public func redo() {
         guard let session else { return }
         let gen = sessionGeneration
-        Task { [weak self] in
-            guard let self else { return }
+        enqueueManualEdit { [weak self] in
+            guard let self, self.sessionGeneration == gen else { return }
             let ok = await session.redo()
+            guard self.sessionGeneration == gen else { return }
             if ok {
                 await self.refreshSessionOutputs(session: session, generation: gen)
                 await self.saveCurrentEditState()
@@ -2206,9 +2223,12 @@ public final class AppViewModel {
         let gen = sessionGeneration
         let url = activeItem?.url
         let itemID = activeItemID
-        Task { [weak self] in
-            guard let self else { return }
+        enqueueManualEdit { [weak self] in
+            guard let self, self.sessionGeneration == gen else { return }
+            self.recordedManualActions.removeAll()
+            self.manualCandidateOverrides.removeAll()
             await session.resetToOriginal()
+            guard self.sessionGeneration == gen else { return }
             if let url {
                 self.clearSavedEditState(for: url, itemID: itemID)
             }

@@ -381,4 +381,97 @@ final class V130BatchCacheAndPerfTests: XCTestCase {
             XCTAssertEqual(z1.materialOverride, z2.materialOverride)
         }
     }
+
+    func testConcurrentManualEditsAndCapturePreparedStateAreReentrancySafe() async throws {
+        let w = 256
+        let h = 256
+        let orig = makeSyntheticBuffer16(width: w, height: h)
+        var settings = MaterialProfile.mattePlastic.defaultSettings
+        settings.useANECascade = false
+        settings.detectorBackend = .classicalPhysics
+
+        let session = RetouchSession(buffer: orig, profile: .mattePlastic, mode: .automatic, settings: settings)
+        _ = try await session.detect(includeProtectionMaps: false)
+        _ = try await session.restore(options: RestorationOptions(allowML: false, maskExpansion: 1))
+
+        // Stress actor re-entrancy across overlapping buffer checkouts (brush/spotHeal)
+        // and concurrent readers/mutators (eraser, capturePreparedState, renderPreview, undo/redo).
+        for round in 0..<3 {
+            let offset = Float(round * 6)
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    _ = try await session.applyBrushStroke(
+                        points: [MaskPoint(x: 80 + offset, y: 80), MaskPoint(x: 108 + offset, y: 92)],
+                        radius: 6.0,
+                        options: RestorationOptions(allowML: false)
+                    )
+                }
+                group.addTask {
+                    _ = try await session.applyEraserStroke(
+                        points: [MaskPoint(x: 80 + offset, y: 80), MaskPoint(x: 96 + offset, y: 86)],
+                        radius: 5.0,
+                        restoreOriginalPixels: true
+                    )
+                }
+                group.addTask {
+                    _ = try await session.applySpotHeal(
+                        at: MaskPoint(x: 140 + offset, y: 140),
+                        searchRadius: 16.0,
+                        options: RestorationOptions(allowML: false)
+                    )
+                }
+                group.addTask {
+                    let captured = await session.capturePreparedState(
+                        maskExpansion: 1,
+                        restorationIntensity: 1.0,
+                        allowML: false
+                    )
+                    var verifyBuf = orig
+                    let appliedMask = try SparseDelta16.apply(data: captured.deltaData, onto: &verifyBuf)
+                    XCTAssertEqual(verifyBuf.width, w)
+                    XCTAssertEqual(verifyBuf.height, h)
+                    var outsideDiffs = 0
+                    for y in 0..<h {
+                        for x in 0..<w where !appliedMask[x, y] {
+                            let idx = (y * w + x) * 3
+                            if verifyBuf.pixels[idx] != orig.pixels[idx] ||
+                               verifyBuf.pixels[idx + 1] != orig.pixels[idx + 1] ||
+                               verifyBuf.pixels[idx + 2] != orig.pixels[idx + 2] {
+                                outsideDiffs += 1
+                            }
+                        }
+                    }
+                    XCTAssertEqual(outsideDiffs, 0)
+                }
+                group.addTask {
+                    let cg = try await session.renderPreview(maxDimension: 256, showOriginal: false)
+                    XCTAssertEqual(cg.width, w)
+                    XCTAssertEqual(cg.height, h)
+                }
+                group.addTask {
+                    _ = await session.undo()
+                    _ = await session.redo()
+                }
+                try await group.waitForAll()
+            }
+        }
+
+        // Verify final session state remains consistent with 0 outside-mask pixel diffs.
+        let finalWork = await session.workingBuffer
+        let finalMask = await session.changedMask
+        XCTAssertEqual(finalWork.width, w)
+        XCTAssertEqual(finalWork.height, h)
+        var finalOutsideDiffs = 0
+        for y in 0..<h {
+            for x in 0..<w where !finalMask[x, y] {
+                let idx = (y * w + x) * 3
+                if finalWork.pixels[idx] != orig.pixels[idx] ||
+                   finalWork.pixels[idx + 1] != orig.pixels[idx + 1] ||
+                   finalWork.pixels[idx + 2] != orig.pixels[idx + 2] {
+                    finalOutsideDiffs += 1
+                }
+            }
+        }
+        XCTAssertEqual(finalOutsideDiffs, 0)
+    }
 }
