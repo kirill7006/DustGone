@@ -4672,7 +4672,9 @@ public enum DefectDetector: Sendable {
                     : finalConf
             }
         } else {
-            baseCalibratedConf = cached.baseConfidence
+            baseCalibratedConf = (cand.type != .hairOrLint && cached.meanRawContrast < 0.058)
+                ? min(cached.baseConfidence, 0.83)
+                : cached.baseConfidence
         }
 
         let calDelta = settings.sessionCalibration?.confidenceDelta(for: cached.featureVector) ?? 0.0
