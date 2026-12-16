@@ -76,6 +76,7 @@ public struct BatchItemResult: Codable, Sendable, Identifiable {
     public let elapsedSeconds: Double
     public let errorMessage: String?
     public let skipped: Bool
+    public let usedPreparedCache: Bool
 
     public init(
         id: UUID,
@@ -87,7 +88,8 @@ public struct BatchItemResult: Codable, Sendable, Identifiable {
         usedLaMa: Bool,
         elapsedSeconds: Double,
         errorMessage: String? = nil,
-        skipped: Bool = false
+        skipped: Bool = false,
+        usedPreparedCache: Bool = false
     ) {
         self.id = id
         self.inputPath = inputPath
@@ -99,6 +101,7 @@ public struct BatchItemResult: Codable, Sendable, Identifiable {
         self.elapsedSeconds = elapsedSeconds
         self.errorMessage = errorMessage
         self.skipped = skipped
+        self.usedPreparedCache = usedPreparedCache
     }
 
     public init(from decoder: Decoder) throws {
@@ -113,6 +116,7 @@ public struct BatchItemResult: Codable, Sendable, Identifiable {
         self.elapsedSeconds = try c.decode(Double.self, forKey: .elapsedSeconds)
         self.errorMessage = try c.decodeIfPresent(String.self, forKey: .errorMessage)
         self.skipped = try c.decodeIfPresent(Bool.self, forKey: .skipped) ?? false
+        self.usedPreparedCache = try c.decodeIfPresent(Bool.self, forKey: .usedPreparedCache) ?? false
     }
 }
 
@@ -206,6 +210,8 @@ public actor BatchQueueManager {
         restorationOptions: RestorationOptions = RestorationOptions(),
         requestedMaxConcurrency: Int? = nil,
         includeUncertainInBatch: Bool = false,
+        preparedCache: SessionPreparedCache? = nil,
+        inMemorySessionsByPath: [String: RetouchSession] = [:],
         onStatus: (@Sendable (UUID, BatchItemStatus, BatchItemResult?) -> Void)? = nil,
         onProgress: (@Sendable (BatchProgress) -> Void)? = nil
     ) async -> BatchSummary {
@@ -254,6 +260,8 @@ public actor BatchQueueManager {
             restorationOptions: restorationOptions,
             requestedMaxConcurrency: requestedMaxConcurrency,
             includeUncertainInBatch: includeUncertainInBatch,
+            preparedCache: preparedCache,
+            inMemorySessionsByPath: inMemorySessionsByPath,
             onStatus: onStatus,
             onProgress: onProgress
         )
@@ -267,6 +275,8 @@ public actor BatchQueueManager {
         restorationOptions: RestorationOptions = RestorationOptions(),
         requestedMaxConcurrency: Int? = nil,
         includeUncertainInBatch: Bool = false,
+        preparedCache: SessionPreparedCache? = nil,
+        inMemorySessionsByPath: [String: RetouchSession] = [:],
         onStatus: (@Sendable (UUID, BatchItemStatus, BatchItemResult?) -> Void)? = nil,
         onProgress: (@Sendable (BatchProgress) -> Void)? = nil
     ) async -> BatchSummary {
@@ -296,13 +306,17 @@ public actor BatchQueueManager {
                     onStatus?(spec.id, .processing, nil)
 
                     group.addTask {
+                        let stdPath = spec.inputURL.standardizedFileURL.path
+                        let memSession = inMemorySessionsByPath[stdPath]
                         let itemResult = await Self.processSingleItem(
                             spec: spec,
                             profile: profile,
                             mode: mode,
                             settings: settings,
                             restorationOptions: restorationOptions,
-                            includeUncertainInBatch: includeUncertainInBatch
+                            includeUncertainInBatch: includeUncertainInBatch,
+                            preparedCache: preparedCache,
+                            inMemorySession: memSession
                         )
                         return (spec.id, itemResult)
                     }
@@ -390,7 +404,9 @@ public actor BatchQueueManager {
         mode: ProcessingMode,
         settings: RetouchSettings?,
         restorationOptions: RestorationOptions,
-        includeUncertainInBatch: Bool
+        includeUncertainInBatch: Bool,
+        preparedCache: SessionPreparedCache?,
+        inMemorySession: RetouchSession?
     ) async -> BatchItemResult {
         let start = CFAbsoluteTimeGetCurrent()
         if let preErr = spec.preResolutionError {
@@ -423,6 +439,102 @@ public actor BatchQueueManager {
 
         do {
             try Task.checkCancellation()
+
+            let effProfile = spec.editState?.profile ?? profile
+            let effMode = spec.editState?.mode ?? mode
+            let effSettings = spec.editState?.settings ?? (settings ?? effProfile.defaultSettings)
+            let effZones = spec.editState?.zones ?? []
+            let effOverrides = spec.editState?.candidateOverrides ?? []
+            let effManual = spec.editState?.manualActions ?? []
+            let effAllowML = (spec.editState?.allowML ?? false) || restorationOptions.allowML
+            let effMaskExp = max(restorationOptions.maskExpansion, spec.editState?.maskExpansion ?? 0)
+            let effIntensity = spec.editState?.restorationIntensity ?? restorationOptions.restorationIntensity
+            let effBoost = spec.editState?.sampleDustSensitivityBoost ?? 0.0
+            let effIncludeUncertain = (spec.editState == nil) && includeUncertainInBatch
+
+            var expectedResultFP: String?
+            if let sourceFP = SourceFileFingerprint.capture(for: spec.inputURL) {
+                let detFP = PreparedCacheKey.detectionFingerprint(
+                    source: sourceFP,
+                    profile: effProfile,
+                    mode: effMode,
+                    settings: effSettings,
+                    zones: effZones,
+                    sampleDustSensitivityBoost: effBoost
+                )
+                expectedResultFP = PreparedCacheKey.resultFingerprint(
+                    detectionFingerprint: detFP,
+                    candidateOverrides: effOverrides,
+                    manualActions: effManual,
+                    maskExpansion: effMaskExp,
+                    restorationIntensity: effIntensity,
+                    allowML: effAllowML,
+                    includeUncertain: effIncludeUncertain
+                )
+            }
+
+            // Fast Path 1: Active open session in memory matches the effective recipe
+            if let memSession = inMemorySession, let expFP = expectedResultFP,
+               let sourceFP = SourceFileFingerprint.capture(for: spec.inputURL) {
+                let memState = await memSession.exportEditState(
+                    maskExpansion: effMaskExp,
+                    restorationIntensity: effIntensity,
+                    allowML: effAllowML
+                )
+                let memDetFP = PreparedCacheKey.detectionFingerprint(
+                    source: sourceFP,
+                    profile: memState.profile,
+                    mode: memState.mode,
+                    settings: memState.settings,
+                    zones: memState.zones,
+                    sampleDustSensitivityBoost: memState.sampleDustSensitivityBoost
+                )
+                let memResFP = PreparedCacheKey.resultFingerprint(
+                    detectionFingerprint: memDetFP,
+                    candidateOverrides: memState.candidateOverrides,
+                    manualActions: memState.manualActions,
+                    maskExpansion: memState.maskExpansion,
+                    restorationIntensity: memState.restorationIntensity,
+                    allowML: memState.allowML,
+                    includeUncertain: effIncludeUncertain
+                )
+                if memResFP == expFP {
+                    let buffer = await memSession.workingBuffer
+                    let snap = await memSession.snapshot()
+                    try await exportFinalBuffer(buffer, session: memSession, spec: spec)
+                    return BatchItemResult(
+                        id: spec.id,
+                        inputPath: spec.inputURL.path,
+                        outputPath: spec.outputURL.path,
+                        status: .completed,
+                        detectedCount: snap.candidateCount,
+                        appliedCount: snap.enabledCount,
+                        usedLaMa: false,
+                        elapsedSeconds: CFAbsoluteTimeGetCurrent() - start,
+                        usedPreparedCache: true
+                    )
+                }
+            }
+
+            // Fast Path 2: Ephemeral sparse 16-bit delta cache hit -> zero detect/restore recomputation
+            if let preparedCache, let expFP = expectedResultFP,
+               let cached = preparedCache.loadEntry(for: spec.inputURL, expectedResultFingerprint: expFP) {
+                var buffer = try PrecisionImageIO.load(url: spec.inputURL)
+                _ = try SparseDelta16.apply(data: cached.deltaData, onto: &buffer)
+                try await exportFinalBuffer(buffer, session: nil, spec: spec)
+                return BatchItemResult(
+                    id: spec.id,
+                    inputPath: spec.inputURL.path,
+                    outputPath: spec.outputURL.path,
+                    status: .completed,
+                    detectedCount: cached.detection.candidates.count,
+                    appliedCount: cached.appliedDefectCount,
+                    usedLaMa: false,
+                    elapsedSeconds: CFAbsoluteTimeGetCurrent() - start,
+                    usedPreparedCache: true
+                )
+            }
+
             let session: RetouchSession
             let detection: DetectionResult
             let restoration: RestorationResult
@@ -469,31 +581,25 @@ public actor BatchQueueManager {
                 restoration = try await session.restore(options: restorationOptions)
             }
 
-            if spec.convertToSRGB {
-                let buffer = await session.workingBuffer
-                if !ColorSpaceManager.areEquivalent(buffer.colorSpace, ColorSpaceManager.sRGB) {
-                    let srgbBuffer = try convertBufferToSRGB(buffer)
-                    try PrecisionImageIO.save(
-                        srgbBuffer,
-                        to: spec.outputURL,
-                        format: spec.format,
-                        sourceURL: spec.inputURL,
-                        bitDepth: spec.bitDepth
-                    )
-                } else {
-                    try await session.export(
-                        to: spec.outputURL,
-                        format: spec.format,
-                        bitDepth: spec.bitDepth
-                    )
-                }
-            } else {
-                try await session.export(
-                    to: spec.outputURL,
-                    format: spec.format,
-                    bitDepth: spec.bitDepth
+            if let preparedCache {
+                let captured = await session.capturePreparedState(
+                    maskExpansion: effMaskExp,
+                    restorationIntensity: effIntensity,
+                    allowML: effAllowML
+                )
+                preparedCache.store(
+                    url: spec.inputURL,
+                    editState: captured.editState,
+                    detection: captured.detection,
+                    deltaData: captured.deltaData,
+                    appliedDefectCount: captured.appliedDefectCount,
+                    changedPixelCount: captured.changedPixelCount,
+                    includeUncertain: effIncludeUncertain
                 )
             }
+
+            let finalBuffer = await session.workingBuffer
+            try await exportFinalBuffer(finalBuffer, session: session, spec: spec)
 
             return BatchItemResult(
                 id: spec.id,
@@ -503,7 +609,8 @@ public actor BatchQueueManager {
                 detectedCount: detection.candidates.count,
                 appliedCount: restoration.appliedDefectCount,
                 usedLaMa: restoration.usedLaMa,
-                elapsedSeconds: CFAbsoluteTimeGetCurrent() - start
+                elapsedSeconds: CFAbsoluteTimeGetCurrent() - start,
+                usedPreparedCache: false
             )
         } catch is CancellationError {
             return BatchItemResult(
@@ -528,6 +635,37 @@ public actor BatchQueueManager {
                 usedLaMa: false,
                 elapsedSeconds: CFAbsoluteTimeGetCurrent() - start,
                 errorMessage: error.localizedDescription
+            )
+        }
+    }
+
+    private static func exportFinalBuffer(
+        _ buffer: ImageBuffer16,
+        session: RetouchSession?,
+        spec: BatchItemSpec
+    ) async throws {
+        if spec.convertToSRGB && !ColorSpaceManager.areEquivalent(buffer.colorSpace, ColorSpaceManager.sRGB) {
+            let srgbBuffer = try convertBufferToSRGB(buffer)
+            try PrecisionImageIO.save(
+                srgbBuffer,
+                to: spec.outputURL,
+                format: spec.format,
+                sourceURL: spec.inputURL,
+                bitDepth: spec.bitDepth
+            )
+        } else if let session {
+            try await session.export(
+                to: spec.outputURL,
+                format: spec.format,
+                bitDepth: spec.bitDepth
+            )
+        } else {
+            try PrecisionImageIO.save(
+                buffer,
+                to: spec.outputURL,
+                format: spec.format,
+                sourceURL: spec.inputURL,
+                bitDepth: spec.bitDepth
             )
         }
     }

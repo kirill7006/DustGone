@@ -80,6 +80,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         enqueueOrOpen(urls)
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        viewModel?.cleanupSessionCacheSync()
+    }
+
     func enqueueOrOpen(_ urls: [URL]) {
         if let viewModel {
             viewModel.openURLs(urls)

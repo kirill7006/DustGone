@@ -91,6 +91,44 @@ public struct MainWorkspaceView: View {
                     .labelsHidden()
                     .controlSize(.small)
                     .accessibilityIdentifier("sidebar.filter_picker")
+
+                    if viewModel.isPreparingGallery {
+                        HStack(spacing: 6) {
+                            ProgressView(
+                                value: Double(viewModel.prepareCompletedCount),
+                                total: Double(max(1, viewModel.prepareTotalCount))
+                            )
+                            .progressViewStyle(.linear)
+                            Text(LF("sidebar.preparing_progress", viewModel.prepareCompletedCount, viewModel.prepareTotalCount))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            Button {
+                                viewModel.cancelGalleryPreparation()
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityIdentifier("sidebar.cancel_prepare_button")
+                        }
+                    } else if viewModel.unpreparedGalleryCount > 0 {
+                        Button {
+                            viewModel.prepareUnprocessedGalleryItems()
+                        } label: {
+                            Label(LF("sidebar.clean_unprocessed", viewModel.unpreparedGalleryCount), systemImage: "sparkles")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.bordered)
+                        .disabled(viewModel.isBatchRunning)
+                        .accessibilityIdentifier("sidebar.clean_unprocessed_button")
+                    } else {
+                        Label(L("sidebar.all_prepared"), systemImage: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .accessibilityIdentifier("sidebar.all_prepared_label")
+                    }
                 }
             }
             .padding(.horizontal, 12)
@@ -234,10 +272,28 @@ public struct MainWorkspaceView: View {
                     }
                     if let exportStatus = item.exportStatus {
                         galleryExportBadge(exportStatus)
-                    } else if let applied = item.appliedCount {
-                        Text(LF("sidebar.defects_badge", applied))
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                    } else {
+                        if item.preparationStatus == .preparing {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else if item.preparationStatus == .queued {
+                            Image(systemName: "clock")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        } else if item.preparationStatus == .prepared {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.green)
+                        } else if item.preparationStatus == .failed {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        }
+                        if let applied = item.appliedCount {
+                            Text(LF("sidebar.defects_badge", applied))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
             }

@@ -286,6 +286,115 @@ public struct ImageBuffer16: @unchecked Sendable {
         }
     }
 
+    // MARK: - Sparse 16-bit Delta Extraction & Application
+
+    /// Extracts packed `[R, G, B]` UInt16 triplets strictly at set bits of `mask` in row-major order.
+    public func extractSparseRGB16(mask: BitMask) -> [UInt16] {
+        precondition(mask.width == width && mask.height == height, "Mask dimensions must match buffer dimensions")
+        let changedCount = mask.setPixelCount
+        guard changedCount > 0 else { return [] }
+
+        var packed = [UInt16](repeating: 0, count: changedCount * 3)
+        let totalPixels = width * height
+        pixels.withUnsafeBufferPointer { pxPtr in
+            packed.withUnsafeMutableBufferPointer { dstPtr in
+                mask.words.withUnsafeBufferPointer { wPtr in
+                    guard let src = pxPtr.baseAddress,
+                          let dst = dstPtr.baseAddress,
+                          let words = wPtr.baseAddress else { return }
+                    var outIdx = 0
+                    for wordIdx in 0..<mask.words.count {
+                        var w = words[wordIdx]
+                        if w == 0 { continue }
+                        let basePixel = wordIdx << 6
+                        while w != 0 {
+                            let bit = w.trailingZeroBitCount
+                            let pixelIdx = basePixel + bit
+                            if pixelIdx >= totalPixels { break }
+                            let sBase = pixelIdx * 3
+                            let dBase = outIdx * 3
+                            dst[dBase] = src[sBase]
+                            dst[dBase + 1] = src[sBase + 1]
+                            dst[dBase + 2] = src[sBase + 2]
+                            outIdx += 1
+                            w &= (w &- 1)
+                        }
+                    }
+                }
+            }
+        }
+        return packed
+    }
+
+    /// Writes packed `[R, G, B]` UInt16 triplets at set bits of `mask`, leaving all other pixels bit-identical.
+    public mutating func applySparseRGB16(_ packed: [UInt16], mask: BitMask) {
+        precondition(mask.width == width && mask.height == height, "Mask dimensions must match buffer dimensions")
+        let changedCount = mask.setPixelCount
+        precondition(packed.count == changedCount * 3, "Packed sparse pixel count mismatch")
+        guard changedCount > 0 else { return }
+
+        let totalPixels = width * height
+        let hasPx8 = pixels8 != nil
+        pixels.withUnsafeMutableBufferPointer { pxPtr in
+            packed.withUnsafeBufferPointer { srcPtr in
+                mask.words.withUnsafeBufferPointer { wPtr in
+                    guard let dst = pxPtr.baseAddress,
+                          let src = srcPtr.baseAddress,
+                          let words = wPtr.baseAddress else { return }
+                    if hasPx8 {
+                        pixels8!.withUnsafeMutableBufferPointer { px8Ptr in
+                            guard let dst8 = px8Ptr.baseAddress else { return }
+                            var inIdx = 0
+                            let scale255 = 255.0 / 65535.0
+                            for wordIdx in 0..<mask.words.count {
+                                var w = words[wordIdx]
+                                if w == 0 { continue }
+                                let basePixel = wordIdx << 6
+                                while w != 0 {
+                                    let bit = w.trailingZeroBitCount
+                                    let pixelIdx = basePixel + bit
+                                    if pixelIdx >= totalPixels { break }
+                                    let dBase = pixelIdx * 3
+                                    let sBase = inIdx * 3
+                                    let r16 = src[sBase]
+                                    let g16 = src[sBase + 1]
+                                    let b16 = src[sBase + 2]
+                                    dst[dBase] = r16
+                                    dst[dBase + 1] = g16
+                                    dst[dBase + 2] = b16
+                                    dst8[dBase] = UInt8((Double(r16) * scale255).rounded())
+                                    dst8[dBase + 1] = UInt8((Double(g16) * scale255).rounded())
+                                    dst8[dBase + 2] = UInt8((Double(b16) * scale255).rounded())
+                                    inIdx += 1
+                                    w &= (w &- 1)
+                                }
+                            }
+                        }
+                    } else {
+                        var inIdx = 0
+                        for wordIdx in 0..<mask.words.count {
+                            var w = words[wordIdx]
+                            if w == 0 { continue }
+                            let basePixel = wordIdx << 6
+                            while w != 0 {
+                                let bit = w.trailingZeroBitCount
+                                let pixelIdx = basePixel + bit
+                                if pixelIdx >= totalPixels { break }
+                                let dBase = pixelIdx * 3
+                                let sBase = inIdx * 3
+                                dst[dBase] = src[sBase]
+                                dst[dBase + 1] = src[sBase + 1]
+                                dst[dBase + 2] = src[sBase + 2]
+                                inIdx += 1
+                                w &= (w &- 1)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: - ROI Slice Helpers for Undo/Redo
 
     public func sliceRGB16(rect: PixelRect) -> [UInt16] {

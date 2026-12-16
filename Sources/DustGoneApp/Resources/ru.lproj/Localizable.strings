@@ -39,6 +39,9 @@
 "sidebar.badge.queued" = "В очереди";
 "sidebar.badge.exporting" = "Экспорт";
 "sidebar.badge.done" = "Готово ✓";
+"sidebar.clean_unprocessed" = "Очистить необработанные (%d)";
+"sidebar.all_prepared" = "Все готовы к просмотру и экспорту";
+"sidebar.preparing_progress" = "%d/%d";
 
 /* Empty Canvas */
 "canvas.empty.title" = "Перетащите фото товара для очистки";
@@ -338,3 +341,5 @@
 "copy_apply.target.selected" = "Выбранные";
 "copy_apply.target.all" = "Вся галерея";
 "copy_apply.apply_button" = "Применить";
+"status.preparing_gallery" = "Очистка фото %d из %d…";
+"status.prepared_gallery_done" = "Очищено фото: %d (готовы к просмотру и экспорту)";

@@ -1642,6 +1642,93 @@ public actor RetouchSession {
         try await replayManualActions(state.manualActions)
     }
 
+    /// Exports detection candidates, recipe state, and an LZFSE-compressed sparse 16-bit delta
+    /// for instant session hydration and zero-recompute batch export.
+    public func capturePreparedState(
+        maskExpansion: Int = 0,
+        restorationIntensity: Float = 1.0,
+        allowML: Bool = false
+    ) -> (editState: ImageEditState, detection: DetectionResult, deltaData: Data, appliedDefectCount: Int, changedPixelCount: Int) {
+        let state = exportEditState(
+            maskExpansion: maskExpansion,
+            restorationIntensity: restorationIntensity,
+            allowML: allowML
+        )
+        let det: DetectionResult
+        if let last = lastDetectionResult {
+            var confirmed = BitMask(width: last.width, height: last.height)
+            var uncertain = BitMask(width: last.width, height: last.height)
+            for cand in candidates {
+                if cand.tier == .confirmed {
+                    confirmed.union(cand.localMask, offsetX: cand.bounds.x, offsetY: cand.bounds.y)
+                } else {
+                    uncertain.union(cand.localMask, offsetX: cand.bounds.x, offsetY: cand.bounds.y)
+                }
+            }
+            det = DetectionResult(
+                width: last.width,
+                height: last.height,
+                candidates: candidates,
+                confirmedMask: confirmed,
+                uncertainMask: uncertain
+            )
+        } else {
+            var confirmed = BitMask(width: workingBuffer.width, height: workingBuffer.height)
+            var uncertain = BitMask(width: workingBuffer.width, height: workingBuffer.height)
+            for cand in candidates {
+                if cand.tier == .confirmed {
+                    confirmed.union(cand.localMask, offsetX: cand.bounds.x, offsetY: cand.bounds.y)
+                } else {
+                    uncertain.union(cand.localMask, offsetX: cand.bounds.x, offsetY: cand.bounds.y)
+                }
+            }
+            det = DetectionResult(
+                width: workingBuffer.width,
+                height: workingBuffer.height,
+                candidates: candidates,
+                confirmedMask: confirmed,
+                uncertainMask: uncertain
+            )
+        }
+        let deltaData = SparseDelta16.capture(workingBuffer: workingBuffer, changedMask: changedMask)
+        let applied = lastRestorationResult?.appliedDefectCount ?? candidates.filter(\.isEnabled).count
+        return (state, det, deltaData, applied, changedMask.setPixelCount)
+    }
+
+    /// Hydrates this session directly from cached detection results and a sparse 16-bit pixel delta
+    /// with zero `detect()` or `restore()` recomputation.
+    public func hydrateFromPrepared(
+        editState: ImageEditState,
+        detection: DetectionResult,
+        deltaData: Data,
+        appliedDefectCount: Int
+    ) throws {
+        resetToOriginal(clearZones: true)
+
+        self.profile = editState.profile
+        self.mode = editState.mode
+        self.settings = editState.settings
+        self.zones = editState.zones
+        self.sampleDustSensitivityBoost = editState.sampleDustSensitivityBoost
+        self.recordedManualActions = editState.manualActions
+        self.candidates = detection.candidates
+        self.lastDetectionResult = detection
+
+        var buf = workingBuffer
+        let appliedMask = try SparseDelta16.apply(data: deltaData, onto: &buf)
+        self.workingBuffer = buf
+        self.changedMask = appliedMask
+        self.lastRestorationResult = RestorationResult(
+            changedMask: appliedMask,
+            appliedDefectCount: appliedDefectCount,
+            algorithmsUsed: [:],
+            usedLaMa: false,
+            elapsedSeconds: 0.0
+        )
+        rebuildDisplayPreview(maxDimension: cachedDisplayPreview?.maxDim ?? 1600)
+        bumpRevision()
+    }
+
     /// Matches saved `CandidateSpatialOverride`s by UUID first, then by spatial overlap / centroid proximity.
     public func applyCandidateOverrides(_ overrides: [CandidateSpatialOverride]) {
         guard !overrides.isEmpty, !candidates.isEmpty else { return }

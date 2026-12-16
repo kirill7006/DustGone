@@ -235,6 +235,14 @@ public enum BatchExportFormatOption: String, CaseIterable, Identifiable, Sendabl
     }
 }
 
+public enum GalleryPreparationStatus: String, Equatable, Sendable {
+    case unprepared
+    case queued
+    case preparing
+    case prepared
+    case failed
+}
+
 public struct GalleryItem: Identifiable, Equatable, @unchecked Sendable {
     public let id: UUID
     public let url: URL
@@ -249,6 +257,7 @@ public struct GalleryItem: Identifiable, Equatable, @unchecked Sendable {
     public var isSelectedForBatch: Bool
     public var hasEdits: Bool
     public var exportStatus: BatchItemStatus?
+    public var preparationStatus: GalleryPreparationStatus
 
     public init(
         id: UUID = UUID(),
@@ -262,7 +271,8 @@ public struct GalleryItem: Identifiable, Equatable, @unchecked Sendable {
         appliedCount: Int? = nil,
         isSelectedForBatch: Bool = true,
         hasEdits: Bool = false,
-        exportStatus: BatchItemStatus? = nil
+        exportStatus: BatchItemStatus? = nil,
+        preparationStatus: GalleryPreparationStatus = .unprepared
     ) {
         self.id = id
         self.url = url
@@ -277,6 +287,7 @@ public struct GalleryItem: Identifiable, Equatable, @unchecked Sendable {
         self.isSelectedForBatch = isSelectedForBatch
         self.hasEdits = hasEdits
         self.exportStatus = exportStatus
+        self.preparationStatus = preparationStatus
     }
 
     public static func == (lhs: GalleryItem, rhs: GalleryItem) -> Bool {
@@ -290,6 +301,7 @@ public struct GalleryItem: Identifiable, Equatable, @unchecked Sendable {
         lhs.isSelectedForBatch == rhs.isSelectedForBatch &&
         lhs.hasEdits == rhs.hasEdits &&
         lhs.exportStatus == rhs.exportStatus &&
+        lhs.preparationStatus == rhs.preparationStatus &&
         (lhs.thumbnail != nil) == (rhs.thumbnail != nil)
     }
 }
@@ -452,11 +464,17 @@ public final class AppViewModel {
     public var batchSummary: BatchSummary?
     public private(set) var calibrationSampleCount: (positives: Int, negatives: Int) = (0, 0)
 
+    public var isPreparingGallery: Bool = false
+    public var prepareCompletedCount: Int = 0
+    public var prepareTotalCount: Int = 0
+
     // MARK: - Internal Coordination
+    public let preparedCache = SessionPreparedCache()
     private let previewCache = PreviewCache<PreviewCacheKey>()
     private let batchManager = BatchQueueManager()
     private var activeTask: Task<Void, Never>?
     private var settingsDebounceTask: Task<Void, Never>?
+    private var prepareTask: Task<Void, Never>?
     private var batchTask: Task<Void, Never>?
     private var prefetchTask: Task<Void, Never>?
     private var prefetchedSession: (url: URL, session: RetouchSession, origPreview: CGImage)?
@@ -641,6 +659,9 @@ public final class AppViewModel {
     }
 
     public func removeGalleryItem(id: UUID) {
+        if let removed = galleryItems.first(where: { $0.id == id }) {
+            preparedCache.invalidate(for: removed.url)
+        }
         selectedGalleryIDs.remove(id)
         galleryItems.removeAll(where: { $0.id == id })
         if activeItemID == id {
@@ -774,6 +795,10 @@ public final class AppViewModel {
         let currentSettings = settings
         let cache = previewCache
         let savedEditState = editState(for: item.url)
+        let cachedPrepared = preparedCache.loadLatestEntry(for: item.url)
+        if isPreparingGallery && cachedPrepared == nil {
+            cancelGalleryPreparation()
+        }
 
         // Take ownership of prefetched session if it matches
         var matchedPrefetch: (session: RetouchSession, origPreview: CGImage)?
@@ -791,12 +816,14 @@ public final class AppViewModel {
                 }
             }
             if let departingSession, let departingURL {
-                let state = await departingSession.exportEditState(
+                await self.persistSessionToPreparedCache(
+                    departingSession,
+                    url: departingURL,
+                    itemID: departingItemID,
                     maskExpansion: departingMaskExpansion,
                     restorationIntensity: departingIntensity,
                     allowML: departingAllowML
                 )
-                self.storeEditState(state, for: departingURL, itemID: departingItemID)
             }
 
             do {
@@ -835,7 +862,35 @@ public final class AppViewModel {
                 self.updateGalleryMetadata(id: item.id, snapshot: snap, colorSpace: csName)
 
                 self.isLoading = false
-                if let savedEditState {
+                if let cachedPrepared,
+                   (savedEditState == nil || cachedPrepared.editState == savedEditState) {
+                    self.profile = cachedPrepared.editState.profile
+                    self.mode = cachedPrepared.editState.mode
+                    self.settings = cachedPrepared.editState.settings
+                    self.maskExpansion = cachedPrepared.editState.maskExpansion
+                    self.restorationIntensity = cachedPrepared.editState.restorationIntensity
+                    self.allowML = cachedPrepared.editState.allowML
+                    self.detectBrightDust = cachedPrepared.editState.settings.dustLightDetection
+                    self.detectDarkDust = cachedPrepared.editState.settings.dustDarkDetection
+
+                    try await loadedSession.hydrateFromPrepared(
+                        editState: cachedPrepared.editState,
+                        detection: cachedPrepared.detection,
+                        deltaData: cachedPrepared.deltaData,
+                        appliedDefectCount: cachedPrepared.appliedDefectCount
+                    )
+                    guard self.sessionGeneration == gen else { return }
+                    await self.refreshSessionOutputs(session: loadedSession, generation: gen)
+                    if let snapAfter = self.snapshot {
+                        self.updateGalleryCounts(id: item.id, snapshot: snapAfter)
+                    }
+                    if let gIdx = self.galleryItems.firstIndex(where: { $0.id == item.id }) {
+                        self.galleryItems[gIdx].preparationStatus = .prepared
+                    }
+                    self.isProcessing = false
+                    self.processingProgress = 1.0
+                    self.statusMessage = LF("status.done", self.snapshot?.enabledCount ?? 0)
+                } else if let savedEditState {
                     self.isProcessing = true
                     self.statusMessage = L("status.restoring")
                     self.profile = savedEditState.profile
@@ -853,6 +908,7 @@ public final class AppViewModel {
                     if let snapAfter = self.snapshot {
                         self.updateGalleryCounts(id: item.id, snapshot: snapAfter)
                     }
+                    await self.saveCurrentEditState()
                     self.isProcessing = false
                     self.processingProgress = 1.0
                     self.statusMessage = LF("status.done", self.snapshot?.enabledCount ?? 0)
@@ -2222,12 +2278,264 @@ public final class AppViewModel {
 
     public func saveCurrentEditState() async {
         guard let session, let url = activeItem?.url else { return }
+        await persistSessionToPreparedCache(
+            session,
+            url: url,
+            itemID: activeItemID,
+            maskExpansion: maskExpansion,
+            restorationIntensity: restorationIntensity,
+            allowML: allowML
+        )
+    }
+
+    private func persistSessionToPreparedCache(
+        _ session: RetouchSession,
+        url: URL,
+        itemID: UUID?,
+        maskExpansion: Int,
+        restorationIntensity: Float,
+        allowML: Bool
+    ) async {
+        let hasDet = await session.lastDetectionResult != nil
+        let changedPx = await session.changedMask.setPixelCount
         let state = await session.exportEditState(
             maskExpansion: maskExpansion,
             restorationIntensity: restorationIntensity,
             allowML: allowML
         )
-        storeEditState(state, for: url, itemID: activeItemID)
+        storeEditState(state, for: url, itemID: itemID)
+
+        guard hasDet || changedPx > 0 || !state.manualActions.isEmpty else { return }
+
+        let captured = await session.capturePreparedState(
+            maskExpansion: maskExpansion,
+            restorationIntensity: restorationIntensity,
+            allowML: allowML
+        )
+        preparedCache.store(
+            url: url,
+            editState: captured.editState,
+            detection: captured.detection,
+            deltaData: captured.deltaData,
+            appliedDefectCount: captured.appliedDefectCount,
+            changedPixelCount: captured.changedPixelCount,
+            includeUncertain: false
+        )
+        if let itemID, let idx = galleryItems.firstIndex(where: { $0.id == itemID }) {
+            galleryItems[idx].preparationStatus = .prepared
+        } else {
+            let stdURL = url.standardizedFileURL
+            if let idx = galleryItems.firstIndex(where: { $0.url.standardizedFileURL == stdURL }) {
+                galleryItems[idx].preparationStatus = .prepared
+            }
+        }
+    }
+
+    public var unpreparedGalleryCount: Int {
+        galleryItems.reduce(into: 0) { count, item in
+            if item.preparationStatus != .prepared || !preparedCache.hasValidEntry(for: item.url) {
+                count += 1
+            }
+        }
+    }
+
+    public func prepareUnprocessedGalleryItems() {
+        guard !isPreparingGallery, !isBatchRunning, !galleryItems.isEmpty else { return }
+
+        let activeSess = session
+        let activeURL = activeItem?.url
+        let actID = activeItemID
+        let activeMaskExp = maskExpansion
+        let activeIntensity = restorationIntensity
+        let activeAllowML = allowML
+        let workspaceProfile = profile
+        let workspaceMode: ProcessingMode = (mode == .manual) ? .automatic : mode
+        let workspaceSettings = settings
+        let workspaceOptions = currentRestorationOptions()
+
+        prepareTask = Task { [weak self] in
+            guard let self else { return }
+            if let activeSess, let activeURL {
+                await self.persistSessionToPreparedCache(
+                    activeSess,
+                    url: activeURL,
+                    itemID: actID,
+                    maskExpansion: activeMaskExp,
+                    restorationIntensity: activeIntensity,
+                    allowML: activeAllowML
+                )
+            }
+
+            let targets = self.galleryItems.filter { item in
+                item.preparationStatus != .prepared || !self.preparedCache.hasValidEntry(for: item.url)
+            }
+            guard !targets.isEmpty else { return }
+
+            self.isPreparingGallery = true
+            self.prepareCompletedCount = 0
+            self.prepareTotalCount = targets.count
+            for t in targets {
+                if let idx = self.galleryItems.firstIndex(where: { $0.id == t.id }) {
+                    self.galleryItems[idx].preparationStatus = .queued
+                }
+            }
+
+            defer {
+                self.isPreparingGallery = false
+                self.prepareTask = nil
+            }
+
+            for target in targets {
+                if Task.isCancelled { break }
+                if let idx = self.galleryItems.firstIndex(where: { $0.id == target.id }) {
+                    self.galleryItems[idx].preparationStatus = .preparing
+                }
+                self.statusMessage = LF("status.preparing_gallery", self.prepareCompletedCount + 1, targets.count)
+
+                let existingState = self.editState(for: target.url)
+                let cacheRef = self.preparedCache
+                let pCache = self.previewCache
+
+                do {
+                    let preparedMeta = try await Self.prepareSingleItemOffMain(
+                        url: target.url,
+                        savedEditState: existingState,
+                        fallbackProfile: workspaceProfile,
+                        fallbackMode: workspaceMode,
+                        fallbackSettings: workspaceSettings,
+                        fallbackOptions: workspaceOptions,
+                        previewCache: pCache,
+                        preparedCache: cacheRef
+                    )
+                    if Task.isCancelled { break }
+                    self.storeEditState(preparedMeta.editState, for: target.url, itemID: target.id)
+                    if let idx = self.galleryItems.firstIndex(where: { $0.id == target.id }) {
+                        self.galleryItems[idx].preparationStatus = .prepared
+                        self.galleryItems[idx].width = preparedMeta.snapshot.width
+                        self.galleryItems[idx].height = preparedMeta.snapshot.height
+                        self.galleryItems[idx].bitDepth = preparedMeta.snapshot.sourceBitDepth
+                        self.galleryItems[idx].colorSpaceName = preparedMeta.colorSpaceName
+                        self.galleryItems[idx].detectedCount = preparedMeta.snapshot.candidateCount
+                        self.galleryItems[idx].appliedCount = preparedMeta.snapshot.enabledCount
+                    }
+                    if target.id == self.activeItemID,
+                       let liveSession = self.session,
+                       let entry = self.preparedCache.loadLatestEntry(for: target.url) {
+                        self.profile = entry.editState.profile
+                        self.mode = entry.editState.mode
+                        self.settings = entry.editState.settings
+                        try? await liveSession.hydrateFromPrepared(
+                            editState: entry.editState,
+                            detection: entry.detection,
+                            deltaData: entry.deltaData,
+                            appliedDefectCount: entry.appliedDefectCount
+                        )
+                        await self.refreshSessionOutputs(session: liveSession, generation: self.sessionGeneration)
+                    }
+                    self.prepareCompletedCount += 1
+                } catch is CancellationError {
+                    if let idx = self.galleryItems.firstIndex(where: { $0.id == target.id }),
+                       self.galleryItems[idx].preparationStatus == .preparing {
+                        self.galleryItems[idx].preparationStatus = .unprepared
+                    }
+                    break
+                } catch {
+                    if let idx = self.galleryItems.firstIndex(where: { $0.id == target.id }) {
+                        self.galleryItems[idx].preparationStatus = .failed
+                    }
+                    self.prepareCompletedCount += 1
+                }
+            }
+
+            if Task.isCancelled {
+                for idx in self.galleryItems.indices {
+                    if self.galleryItems[idx].preparationStatus == .queued || self.galleryItems[idx].preparationStatus == .preparing {
+                        self.galleryItems[idx].preparationStatus = .unprepared
+                    }
+                }
+                self.statusMessage = L("status.cancelled")
+            } else {
+                self.statusMessage = LF("status.prepared_gallery_done", self.prepareCompletedCount)
+            }
+        }
+    }
+
+    private static func prepareSingleItemOffMain(
+        url: URL,
+        savedEditState: ImageEditState?,
+        fallbackProfile: MaterialProfile,
+        fallbackMode: ProcessingMode,
+        fallbackSettings: RetouchSettings,
+        fallbackOptions: RestorationOptions,
+        previewCache: PreviewCache<PreviewCacheKey>,
+        preparedCache: SessionPreparedCache
+    ) async throws -> (editState: ImageEditState, snapshot: SessionSnapshot, colorSpaceName: String) {
+        try await Task.detached(priority: .utility) {
+            try Task.checkCancellation()
+            let effProfile = savedEditState?.profile ?? fallbackProfile
+            let effMode = savedEditState?.mode ?? fallbackMode
+            let effSettings = savedEditState?.settings ?? fallbackSettings
+            let effZones = savedEditState?.zones ?? []
+            let session = try await RetouchSession.load(
+                url: url,
+                profile: effProfile,
+                mode: effMode,
+                settings: effSettings,
+                zones: effZones,
+                previewCache: previewCache
+            )
+            try Task.checkCancellation()
+            if let savedEditState {
+                try await session.applyEditState(savedEditState, replayDetectionAndEdits: true)
+            } else {
+                _ = try await session.detect(includeProtectionMaps: false)
+                try Task.checkCancellation()
+                _ = try await session.restore(options: fallbackOptions)
+            }
+            try Task.checkCancellation()
+
+            let exp = savedEditState?.maskExpansion ?? fallbackOptions.maskExpansion
+            let inten = savedEditState?.restorationIntensity ?? fallbackOptions.restorationIntensity
+            let ml = savedEditState?.allowML ?? fallbackOptions.allowML
+            let captured = await session.capturePreparedState(
+                maskExpansion: exp,
+                restorationIntensity: inten,
+                allowML: ml
+            )
+            preparedCache.store(
+                url: url,
+                editState: captured.editState,
+                detection: captured.detection,
+                deltaData: captured.deltaData,
+                appliedDefectCount: captured.appliedDefectCount,
+                changedPixelCount: captured.changedPixelCount,
+                includeUncertain: false
+            )
+            let snap = await session.snapshot()
+            let csName = await Self.colorSpaceDisplayName(session.originalBuffer.colorSpace)
+            return (captured.editState, snap, csName)
+        }.value
+    }
+
+    public func cancelGalleryPreparation() {
+        prepareTask?.cancel()
+        prepareTask = nil
+        isPreparingGallery = false
+        for idx in galleryItems.indices {
+            if galleryItems[idx].preparationStatus == .queued || galleryItems[idx].preparationStatus == .preparing {
+                galleryItems[idx].preparationStatus = .unprepared
+            }
+        }
+    }
+
+    public func cleanupSessionCacheSync() {
+        prepareTask?.cancel()
+        prepareTask = nil
+        isPreparingGallery = false
+        preparedCache.clearAllSync()
+        for idx in galleryItems.indices {
+            galleryItems[idx].preparationStatus = .unprepared
+        }
     }
 
     public func editState(for url: URL) -> ImageEditState? {
@@ -2256,8 +2564,10 @@ public final class AppViewModel {
     public func clearSavedEditState(for url: URL, itemID: UUID?) {
         let stdURL = url.standardizedFileURL
         editStatesByURL.removeValue(forKey: stdURL.path)
+        preparedCache.invalidate(for: stdURL)
         if let itemID, let idx = galleryItems.firstIndex(where: { $0.id == itemID }) {
             galleryItems[idx].hasEdits = false
+            galleryItems[idx].preparationStatus = .unprepared
         }
         if let cacheFile = sessionCacheURL(for: stdURL) {
             try? FileManager.default.removeItem(at: cacheFile)
@@ -2360,6 +2670,10 @@ public final class AppViewModel {
                 baseState.zones = clipboard.zones
             }
             storeEditState(baseState, for: item.url, itemID: item.id)
+            preparedCache.invalidate(for: item.url)
+            if let gIdx = galleryItems.firstIndex(where: { $0.id == item.id }) {
+                galleryItems[gIdx].preparationStatus = .unprepared
+            }
 
             if item.id == activeItemID, let session {
                 if scope == .settings || scope == .both {
@@ -2571,6 +2885,7 @@ public final class AppViewModel {
 
     public func startRecipeBatch(scope: ExportQueueScope) {
         guard !isBatchRunning else { return }
+        if isPreparingGallery { cancelGalleryPreparation() }
         syncBatchItemsWithGallery()
 
         let chosenUIItems: [BatchUIItem]
@@ -2602,6 +2917,13 @@ public final class AppViewModel {
         let currentOptions = useFullAutoForUntouched ? RestorationOptions(allowML: allowML) : currentRestorationOptions()
         let includeUncertain = batchIncludeUncertain
         let manager = batchManager
+        let prepCache = preparedCache
+        let memSessions: [String: RetouchSession] = {
+            if let s = session, let url = activeItem?.url {
+                return [url.standardizedFileURL.path: s]
+            }
+            return [:]
+        }()
 
         cancelledQueueItemIDs.removeAll()
         isBatchRunning = true
@@ -2635,7 +2957,7 @@ public final class AppViewModel {
 
             for (index, ui) in chosenUIItems.enumerated() {
                 let rawState = self.editState(for: ui.inputURL)
-                let state = (!useFullAutoForUntouched || self.hasExplicitUserEdits(rawState)) ? rawState : nil
+                let state = (!useFullAutoForUntouched || self.hasExplicitUserEdits(rawState) || self.preparedCache.hasValidEntry(for: ui.inputURL)) ? rawState : nil
                 let itemProfile = state?.profile ?? currentProfile
                 do {
                     let res = try recipeSnapshot.resolveOutputURL(
@@ -2675,6 +2997,8 @@ public final class AppViewModel {
                 restorationOptions: currentOptions,
                 requestedMaxConcurrency: nil,
                 includeUncertainInBatch: includeUncertain,
+                preparedCache: prepCache,
+                inMemorySessionsByPath: memSessions,
                 onStatus: { [weak self] itemID, status, result in
                     Task { @MainActor [weak self] in
                         guard let self else { return }
@@ -2730,6 +3054,7 @@ public final class AppViewModel {
 
     public func startBatch(selectedOnly: Bool) {
         guard !isBatchRunning else { return }
+        if isPreparingGallery { cancelGalleryPreparation() }
         syncBatchItemsWithGallery()
 
         let chosenItems = selectedOnly ? batchItems.filter { $0.isIncluded } : batchItems
@@ -2770,9 +3095,17 @@ public final class AppViewModel {
         let currentOptions = currentRestorationOptions()
         let includeUncertain = batchIncludeUncertain
         let manager = batchManager
+        let prepCache = preparedCache
+        let memSessions: [String: RetouchSession] = {
+            if let s = session, let url = activeItem?.url {
+                return [url.standardizedFileURL.path: s]
+            }
+            return [:]
+        }()
 
         batchTask = Task { [weak self] in
             guard let self else { return }
+            await self.saveCurrentEditState()
             let summary = await manager.processBatch(
                 items: specs,
                 profile: currentProfile,
@@ -2781,6 +3114,8 @@ public final class AppViewModel {
                 restorationOptions: currentOptions,
                 requestedMaxConcurrency: nil,
                 includeUncertainInBatch: includeUncertain,
+                preparedCache: prepCache,
+                inMemorySessionsByPath: memSessions,
                 onStatus: { [weak self] itemID, status, result in
                     Task { @MainActor [weak self] in
                         guard let self else { return }

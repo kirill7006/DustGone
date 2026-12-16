@@ -39,6 +39,9 @@
 "sidebar.badge.queued" = "Queued";
 "sidebar.badge.exporting" = "Exporting";
 "sidebar.badge.done" = "Done ✓";
+"sidebar.clean_unprocessed" = "Clean Unprocessed (%d)";
+"sidebar.all_prepared" = "All Ready for Preview & Export";
+"sidebar.preparing_progress" = "%d/%d";
 
 /* Empty Canvas */
 "canvas.empty.title" = "Drop Product Photos to Clean";
@@ -338,3 +341,5 @@
 "copy_apply.target.selected" = "Selected";
 "copy_apply.target.all" = "All Gallery";
 "copy_apply.apply_button" = "Apply";
+"status.preparing_gallery" = "Cleaning photo %d of %d…";
+"status.prepared_gallery_done" = "Cleaned %d photos (ready for instant preview & export)";
